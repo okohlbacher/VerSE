@@ -61,6 +61,8 @@ namespace OpenMS
 
       map_[TDE("PeakPicker", ListUtils::create<std::string>("wavelet"))] = TDE("PeakPickerWavelet", ListUtils::create<std::string>(""));
       map_[TDE("PeakPicker", ListUtils::create<std::string>("high_res"))] = TDE("PeakPickerHiRes", ListUtils::create<std::string>(""));
+
+      map_[TDE("ProSE", StringList())] = TDE("VerSE", StringList());
     }
 
     return map_;

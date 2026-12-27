@@ -106,6 +106,18 @@ namespace OpenMS
 #endif
     }
 
+    /// VerSE takes the parameter files of ProSE: moves the sections "ProSE:" and "common:ProSE:" to those of VerSE.
+    /// Where the file has a section of VerSE, that one is used and the one of ProSE dropped.
+    void adoptParametersOfProSE(const std::string& tool_name, Param& ini)
+    {
+      if (tool_name != "VerSE") { return; }
+      for (const std::string parent : {"", "common:"})
+      {
+        if (!ini.hasSection(parent + "VerSE")) { ini.insert(parent + "VerSE:", ini.copy(parent + "ProSE:", true)); }
+        ini.removeAll(parent + "ProSE:");
+      }
+    }
+
     /// The command line of the process as UTF-8 strings, and the argv-style array pointing into them.
     struct Utf8Arguments
     {
@@ -584,11 +596,7 @@ namespace OpenMS
           } else {
             ParamXMLFile().load(value_ini, param_inifile_);
           }
-          // VerSE continues ProSE and takes its parameter files, too (they would only cause a warning and a search with the defaults)
-          if (tool_name_ == "VerSE" && !param_inifile_.hasSection("VerSE") && param_inifile_.hasSection("ProSE"))
-          {
-            param_inifile_.insert("VerSE:", param_inifile_.copy("ProSE:", true));
-          }
+          adoptParametersOfProSE(tool_name_, param_inifile_);
           checkIfIniParametersAreApplicable_(param_inifile_);
 
           // dissect loaded INI parameters
@@ -3014,6 +3022,7 @@ namespace OpenMS
             ParamXMLFile().load(in_ini_path, ini_params);
           }
 
+          adoptParametersOfProSE(tool_name_, ini_params);
           // check if ini parameters are applicable to this tool
           checkIfIniParametersAreApplicable_(ini_params);
           // update default params with outdated params given in -ini and be verbose

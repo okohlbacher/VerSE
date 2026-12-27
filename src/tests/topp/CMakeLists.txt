@@ -6663,10 +6663,18 @@ ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML -out_idxml ${TESTS_TEMP_DIR}/VerSE_1_
 add_test("TOPP_VerSE_1_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/VerSE_1_out.tmp.idXML -in2 ${DATA_DIR_TOPP}/VerSE_1_out.idXML -whitelist "IdentificationRun date" "SearchParameters id=\"SP_0\" db=" "name=\"fragment_annotation\"")
 set_tests_properties("TOPP_VerSE_1_out" PROPERTIES DEPENDS
 "TOPP_VerSE_1")
-# A parameter file of ProSE is taken as one of VerSE (its settings, not the defaults)
+# A parameter file of ProSE, with the sections "ProSE:" and "common:ProSE:", is taken as one of VerSE (its settings, not the defaults)
 add_test(NAME "TOPP_VerSE_ini_of_ProSE" COMMAND ${CMAKE_COMMAND}
   "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-ini;${DATA_DIR_TOPP}/VerSE_ini_of_ProSE.ini;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_ini_of_ProSE.tmp.idXML"
   -DEXPECTED_CODE=0 "-DEXPECTED_OUTPUT_REGEX=Config +: Lys-C, 0 MC" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
+# -write_ini turns it into a parameter file of VerSE: the settings of ProSE, the version of VerSE
+add_test(NAME "TOPP_VerSE_ini_of_ProSE_upgrade" COMMAND ${CMAKE_COMMAND}
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-ini;${DATA_DIR_TOPP}/VerSE_ini_of_ProSE.ini;-write_ini;${TESTS_TEMP_DIR}/VerSE_ini_of_ProSE_upgrade.tmp.ini"
+  -DEXPECTED_CODE=0 "-DABSENT_OUTPUT_REGEX=does not contain any parameters specific for this tool" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
+add_test(NAME "TOPP_VerSE_ini_of_ProSE_upgraded" COMMAND ${CMAKE_COMMAND}
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-ini;${TESTS_TEMP_DIR}/VerSE_ini_of_ProSE_upgrade.tmp.ini;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_ini_of_ProSE_upgraded.tmp.idXML"
+  -DEXPECTED_CODE=0 "-DEXPECTED_OUTPUT_REGEX=Config +: Lys-C, 0 MC" "-DABSENT_OUTPUT_REGEX=does not match the version of this tool" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
+set_tests_properties("TOPP_VerSE_ini_of_ProSE_upgraded" PROPERTIES DEPENDS "TOPP_VerSE_ini_of_ProSE_upgrade")
 # Unspecific cleavage with generated decoys: each decoy is its reversed target (it used to be the concatenated
 # reversal of every subsequence of the target, far over the 65535 residues the fragment index takes)
 add_test("TOPP_VerSE_unspecific_decoys" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false

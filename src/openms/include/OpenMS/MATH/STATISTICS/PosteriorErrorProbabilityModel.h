@@ -115,7 +115,7 @@ public:
        *         [1] and [2] are empty if no hit is annotated as decoy.
        *         Groups with very few scores are included as well (unlike in the deprecated overload), although they might be too small to fit a model.
        * @note Supported engines (i.e. with a dedicated score selection) are: XTandem, OMSSA, Mascot, SpectraST, MyriMatch, SimTandem,
-       *       MSGFPlus/MS-GF+, Comet, MSFragger, Sage, SimpleSearchEngine and VerSE. For other engines, the main score
+       *       MSGFPlus/MS-GF+, Comet, MSFragger, Sage, SimpleSearchEngine, ProSE and VerSE. For other engines, the main score
        *       of the identifications is used, if it is not on a probability scale (e.g. q-values or PEPs).
        */
       static std::map<std::string, std::vector<std::vector<double>>> extractAndTransformScores(

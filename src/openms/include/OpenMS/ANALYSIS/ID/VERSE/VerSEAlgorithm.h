@@ -640,7 +640,7 @@ class OPENMS_DLLAPI VerSEAlgorithm :
      * @brief The enzyme argument of PercolatorInfile (store(), the in-process rescoring) for the enzN/enzC/enzInt features
      * of the search's @p enzyme: its Percolator name (pinEnzymeName(); a ProteaseDB enzyme without one keeps its name,
      * so that PercolatorInfile uses its cleavage rule) with "+termini" (@p fixed_enzyme_termini: protein termini and the
-     * position after an initial Met are cleavage sites) or "+keep_termini" (the features of VerSE int15, the default).
+     * position after an initial Met are cleavage sites) or "+keep_termini" (the features of ProSE int15, the default).
      */
     static std::string pinFeatureEnzyme(const std::string& enzyme, bool fixed_enzyme_termini);
 

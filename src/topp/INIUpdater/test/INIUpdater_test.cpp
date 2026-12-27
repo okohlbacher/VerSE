@@ -82,6 +82,9 @@ START_SECTION((bool getNewToolName(const std::string &old_name, const std::strin
   i.getNewToolName("PeakPicker", "wavelet", new_name);
   TEST_EQUAL(new_name, "PeakPickerWavelet");
 
+  i.getNewToolName("ProSE", "", new_name);
+  TEST_EQUAL(new_name, "VerSE");
+
   i.getNewToolName("FileInfo", "", new_name);
   TEST_EQUAL(new_name, "FileInfo");
 

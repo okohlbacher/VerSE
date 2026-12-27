@@ -10,7 +10,7 @@
 # executable links mimalloc's import library ahead of every other library (/INCLUDE:mi_version keeps
 # the import), and mimalloc.dll and mimalloc-redirect.dll sit next to it. At load time the redirect
 # patches the heap entry points of the UCRT, so the allocations of OpenMS.dll and of the static
-# dependencies go to mimalloc as well, not only the executable's own. Measured with VerSE (HeLa,
+# dependencies go to mimalloc as well, not only the executable's own. Measured with ProSE (HeLa,
 # 3 files, Ryzen 9 7900X, MSVC 14.44): 12 threads 57 -> 42 s (-26 %, the NT heap's page faults and
 # system time under contention), 1 thread -5 %, outputs identical.
 #

@@ -222,7 +222,7 @@ refuses a step at equal knots), `LogisticRegression::setData` merges equal knots
 pads distinctly, and `PackedMatrix` is gone. The class tests of the former patches
 (`PercolatorPosteriorEstimator_test`: fewer than 4 bins, bin medians closer than the spline resolves,
 scores between 0 and 1; `Percolator_test`: nonparametric PEP with fewer than 4 distinct scores) pass
-without them. On synthetic PINs (`perc_bench`, VerSE's configuration, 100,000 and 1,000,000 PSMs) the
+without them. On synthetic PINs (`perc_bench`, ProSE's configuration, 100,000 and 1,000,000 PSMs) the
 scores and q-values are bit-identical to those of a90106b with the four patches, the PEPs differ by at
 most 1.3e-14, and `Percolator::rescore` is not slower (1M PSMs: 3.38-3.44 s against 3.65-3.74 s).
 

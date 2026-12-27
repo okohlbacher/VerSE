@@ -14,6 +14,7 @@ The repository contains the development version of OpenMS (commit [`9a411ee438`]
 |---|---|---|---|---|---|
 | Server | NVIDIA H200, 141 GB | 96 | 813 | 12.3 | 66× |
 | Server | NVIDIA H100, 80 GB | 64 | 1,039 | 21.2 | 49× |
+| Server | NVIDIA A100, 80 GB | 32 | 3,821 | 32.6 | 117× |
 | Server | NVIDIA A30, 24 GB | 64 | 3,253 | 50.8 | 64× |
 | Mac Studio | Apple M3 Ultra | 32 | 1,567 | 44.6 | 35× |
 | Windows PC | NVIDIA RTX 5070, 12 GB | 12 | 8,119 | 274 | 30× |
@@ -32,7 +33,7 @@ The [releases](https://github.com/okohlbacher/VerSE/releases) contain the progra
 | macOS 15 or later, Apple silicon | the GPU of the processor | nothing else |
 | Linux, ARM (as above) | none, searches on the CPU | nothing else |
 
-Tested with NVIDIA A30, H100, H200, and RTX 5070 and with Apple M3 Ultra and M4 Max. The CUDA toolkit is needed only to build the program. Without a usable GPU, VerSE searches on the CPU.
+Tested with NVIDIA A30, A100, H100, H200, and RTX 5070 and with Apple M3 Ultra and M4 Max. The CUDA toolkit is needed only to build the program. Without a usable GPU, VerSE searches on the CPU.
 
 Unpack the archive; the program is `bin/VerSE` in the folder `verse`.
 
@@ -45,7 +46,7 @@ Unpack the archive; the program is `bin/VerSE` in the folder `verse`.
 
 - **Give all files of a study to one call.** The fragment index is then built once, and the next file is read during a search; with 12 or more threads, several files are also searched and rescored at the same time.
 - **`-threads 0`** uses all CPU cores; the default is one thread. The CPU cores still do the reading, the final scoring, and the rescoring, so their number matters with a GPU as well.
-- **Coming from ProSE:** replace `ProSE` by `VerSE` in the command. The options are the same, and VerSE takes parameter files (`-ini`) of ProSE. In the results, the search engine is named VerSE.
+- **Coming from ProSE:** replace `ProSE` by `VerSE` in the command. The options are the same, and VerSE takes parameter files (`-ini`) of ProSE. In the results, `VerSE` takes the place of `ProSE`: as the search engine of runs without rescoring, and in the meta value `percolator` of rescored runs (the default), whose search engine is `Percolator`.
 - **Output:** `-out` writes one idXML file per run. `-out_qpx DIR` writes the results as Parquet tables in the [QPX](https://github.com/bigbio/qpx) format instead, in less than a tenth of the space.
 - **`-Search:gpu auto`** is the default: open searches and large closed searches use the GPU, small closed searches the CPU. NVIDIA cards of the GTX and RTX 20 series cannot run open searches; the CPU does these. `always` uses the GPU for every search and stops with an error if there is none; `off` searches on the CPU.
 - **Several GPUs:** by default, VerSE uses one NVIDIA card, the one with the most free memory. To use several cards for a closed search, list them in `CUDA_VISIBLE_DEVICES`; cards whose memory another program uses are left out.
