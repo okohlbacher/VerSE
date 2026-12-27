@@ -13,6 +13,7 @@
 
 #include <OpenMS/ANALYSIS/ID/PeptDeepRescoring.h>
 #include <OpenMS/ML/PEPTDEEP/PeptDeepMS2Inference.h>
+#include <OpenMS/ML/PEPTDEEP/PeptDeepRTInference.h>
 #include <OpenMS/ML/PEPTDEEP/PeptDeepUtils.h>
 #include <OpenMS/CONCEPT/Constants.h>
 #include <OpenMS/KERNEL/MSExperiment.h>
@@ -23,6 +24,7 @@
 #include <OpenMS/SYSTEM/File.h>
 
 #include <cmath>
+#include <thread>
 
 ///////////////////////////
 
@@ -256,6 +258,103 @@ START_SECTION([EXTRA] annotate() writes every feature and registers them per run
       const double rt_err = pi.getHits()[0].getMetaValue(Constants::UserParam::RT_ABS_ERROR);
       TEST_EQUAL(rt_err >= 0.0, true)
     }
+  }
+}
+END_SECTION
+
+START_SECTION((void annotate(const PeakMap& spectra, std::vector<ProteinIdentification>& protein_ids, PeptideIdentificationList& peptide_ids, PeptDeepMS2Inference& ms2_inference, PeptDeepRTInference& rt_inference)))
+{
+  if (!File::exists(ms2_model_path) || !File::exists(rt_model_path))
+  {
+    STATUS("PeptDeep ONNX models not found next to the test; skipping the section of annotate() with the caller's sessions.")
+  }
+  else
+  {
+    // A caller that loads the models once for all its inputs (ProSE, for the files of a search): the same features and
+    // NCE as annotate() with sessions of its own, bit for bit, also when several threads annotate at the same time.
+    const std::vector<std::pair<std::string, double>> peaks =
+      {{"b2", 400.0}, {"y3", 900.0}, {"y4", 650.0}, {"b3", 280.0}, {"y5", 520.0}};
+    const std::vector<std::string> seqs =
+      {"PEPTIDEK", "TESTPEPTIDER", "ELVISLIVESK", "LNGGKPVDEK", "VATVSLPRK", "AGGDLSTVEK", "YLDGTSLSPK", "IADPEHLVK",
+       "GFTVSGNLTK", "SLYPQEDVK", "NVLDTGAPIK", "TFSDLPHLDK", "QALEGSVTLK", "MDSTEPPYSQK", "HVLTSIGEK", "WGADLSPVEK"};
+    PeptideIdentificationList peps;
+    for (Size i = 0; i < seqs.size(); ++i)
+    {
+      peps.push_back(makeId_("run_A", 200.0 + 30.0 * i, makeHit_(seqs[i], 2, 40.0 - i, peaks)));
+    }
+    std::vector<ProteinIdentification> prot(1);
+    prot[0].setIdentifier("run_A");
+    PeakMap exp;
+
+    PeptDeepRescoring own;
+    Param p = own.getParameters();
+    p.setValue("ms2_model", ms2_model_path);
+    p.setValue("rt_model", rt_model_path);
+    p.setValue("rt_model_type", "linear");
+    own.setParameters(p);
+    std::vector<ProteinIdentification> expected_prot = prot;
+    PeptideIdentificationList expected = peps;
+    own.annotate(exp, expected_prot, expected); // (the automatic NCE: the grid is predicted, too)
+
+    // threads 0: each calling thread runs its batches on its own OpenMP threads
+    PeptDeepMS2Inference ms2(ms2_model_path, 0, 4);
+    PeptDeepRTInference rt(rt_model_path, 0, 4);
+    const Size callers = 3;
+    std::vector<std::vector<ProteinIdentification>> prots(callers, prot);
+    std::vector<PeptideIdentificationList> annotated(callers, peps);
+    std::vector<double> nce(callers, 0.0), rt_error(callers, 0.0);
+    std::vector<Size> predicted(callers, 0);
+    std::vector<int> failed(callers, 0);
+    std::vector<std::thread> threads;
+    for (Size c = 0; c < callers; ++c)
+    {
+      threads.emplace_back([&, c]()
+      {
+        try
+        {
+          PeptDeepRescoring shared; // no model paths: the sessions are the caller's
+          Param sp = shared.getParameters();
+          sp.setValue("rt_model_type", "linear");
+          shared.setParameters(sp);
+          shared.annotate(exp, prots[c], annotated[c], ms2, rt);
+          nce[c] = shared.getUsedNCE();
+          rt_error[c] = shared.getRTCalibrationError();
+          predicted[c] = shared.getNumPredictedPSMs();
+        }
+        catch (...) { failed[c] = 1; }
+      });
+    }
+    for (std::thread& t : threads) { t.join(); }
+    for (Size c = 0; c < callers; ++c)
+    {
+      TEST_EQUAL(failed[c], 0)
+      TEST_EQUAL(nce[c], own.getUsedNCE())
+      TEST_EQUAL(rt_error[c], own.getRTCalibrationError())
+      TEST_EQUAL(predicted[c], seqs.size())
+      TEST_EQUAL(double(prots[c][0].getMetaValue(PeptDeepRescoring::NCE_META_VALUE)),
+                 double(expected_prot[0].getMetaValue(PeptDeepRescoring::NCE_META_VALUE)))
+      TEST_EQUAL(prots[c][0].getSearchParameters().getMetaValue("extra_features").toString(),
+                 expected_prot[0].getSearchParameters().getMetaValue("extra_features").toString())
+      Size equal = 0;
+      for (Size i = 0; i < seqs.size(); ++i)
+      {
+        for (const std::string& f : PeptDeepRescoring::featureNames())
+        {
+          if (annotated[c][i].getHits()[0].metaValueExists(f)
+              && double(annotated[c][i].getHits()[0].getMetaValue(f)) == double(expected[i].getHits()[0].getMetaValue(f))) { ++equal; }
+        }
+      }
+      TEST_EQUAL(equal, seqs.size() * PeptDeepRescoring::featureNames().size())
+    }
+
+    // no PSMs: nothing to do; PSMs without peak annotations are refused as by annotate()
+    PeptDeepRescoring shared;
+    PeptideIdentificationList none;
+    shared.annotate(exp, prot, none, ms2, rt);
+    TEST_EQUAL(shared.getNumPSMs(), 0)
+    PeptideIdentificationList unannotated;
+    unannotated.push_back(makeId_("run_A", 100.0, makeHit_("PEPTIDEK", 2, 20.0, {})));
+    TEST_EXCEPTION(Exception::MissingInformation, shared.annotate(exp, prot, unannotated, ms2, rt))
   }
 }
 END_SECTION
@@ -598,6 +697,55 @@ START_SECTION([EXTRA] automatic NCE selection scans the grid and reports its cho
     TEST_EQUAL(used >= 24.0 && used <= 36.0, true)
     // And it must be a grid point, not an interpolation.
     TEST_REAL_SIMILAR(std::fmod(used - 24.0, 2.0), 0.0)
+  }
+}
+END_SECTION
+
+START_SECTION([EXTRA] the NCE scan scores each candidate with its own predictions)
+{
+  if (!File::exists(ms2_model_path) || !File::exists(rt_model_path))
+  {
+    STATUS("PeptDeep ONNX models not found next to the test; skipping.")
+  }
+  else
+  {
+    // The scan predicts the sample at all candidate energies in one call. PSMs whose peaks are the model's prediction
+    // at NCE 34 select 34 out of 24, 26, ... 36: neither the first nor the last candidate nor the centre of the grid.
+    // Peptides of several lengths, one of them identified by two PSMs (the sample is longer than its peptides), and
+    // batches of four, so that model runs hold peptides of several candidates.
+    const std::vector<std::string> seqs = {"ELVISLIVESK", "QYDGRPLEEGIAR", "ELVISLIVESK", "IFAMDGPKPASYLSVSFCNR", "PEPTIDEK", "TESTPEPTIDER",
+                                           "LNGGKPVDEK", "VATVSLPRK", "AGGDLSTVEK", "YLDGTSLSPK", "EGDPNLGVIAETLTEHGTR", "IADPEHLVK"};
+    PeptDeepMS2Inference ms2(ms2_model_path, 2, 4);
+    const int64_t qe = ML::instrumentIndex("QE"); // PeptDeepRescoring's default instrument
+    PeptideIdentificationList peps;
+    for (Size i = 0; i < seqs.size(); ++i)
+    {
+      const Size length = AASequence::fromString(seqs[i]).size();
+      const std::vector<float> pred = ms2.predictMS2({seqs[i]}, {1.0f}, {34.0f}, {qe}).front();
+      std::vector<std::pair<std::string, double>> peaks;
+      for (Size ordinal = 1; ordinal < length; ++ordinal)
+      {
+        for (const char type : {'b', 'y'})
+        {
+          const float v = pred[PeptDeepMS2Inference::ionIndex(length, type, ordinal, 1)];
+          if (v > 0.0f) { peaks.emplace_back(std::string(1, type) + std::to_string(ordinal) + "+", v); }
+        }
+      }
+      peps.push_back(makeId_("run_A", 100.0 + 40.0 * i, makeHit_(seqs[i], 1, 20.0 - i, peaks)));
+    }
+    std::vector<ProteinIdentification> prot(1);
+    prot[0].setIdentifier("run_A");
+    PeptDeepRescoring r;
+    Param p = r.getParameters();
+    p.setValue("nce_fallback", 30.0); // no collision energy in the (empty) PeakMap: the centre of the grid
+    p.setValue("nce_grid_halfwidth", 6.0);
+    p.setValue("nce_grid_step", 2.0);
+    p.setValue("calibration_quantile", 0.0); // every PSM is in the sample
+    r.setParameters(p);
+    PeakMap exp;
+    r.selectNCE(exp, prot, peps, ms2);
+    TEST_REAL_SIMILAR(r.getUsedNCE(), 34.0)
+    TEST_REAL_SIMILAR(double(prot[0].getMetaValue(PeptDeepRescoring::NCE_META_VALUE)), 34.0)
   }
 }
 END_SECTION

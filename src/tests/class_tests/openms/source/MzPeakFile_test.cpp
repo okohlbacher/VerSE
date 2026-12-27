@@ -1609,6 +1609,119 @@ START_SECTION([EXTRA] the chunked layout of the reference implementation)
 }
 END_SECTION
 
+START_SECTION(([EXTRA] point columns read in blocks: several row groups and record batches, a null, an ion mobility array))
+{
+  // The reader copies the m/z and the intensities of a spectrum straight from the decoded row groups where the peak
+  // member holds them as plain float64 and float32 point columns, declares its index column sorted, and the rows read
+  // hold no null (the direct path); any other spectrum is selected and decoded column by column, a chunk without nulls
+  // as one block and one with nulls value by value. MzPeakFile_1.mzpeak (one row group: the direct path) gives the
+  // peaks of MzMLFile_1.mzML (load() above), and so must its two twins:
+  // - MzPeakFile_row_groups.mzpeak: its peak member rewritten with pyarrow in row groups of 7 rows (index column
+  //   declared sorted, statistics, page index), so that spectrum 0 (15 points) lies in three row groups, spectrum 1
+  //   (10) in two and spectrum 2 (15) in three, and with a null intensity for the 13th point of spectrum 2, in the
+  //   last group; the member checksum updated. Spectra 0 and 1 take the direct path across groups. Spectrum 2 starts
+  //   on it, meets the null and is decoded from the selection: two chunks without a null and one with it, which is
+  //   read as intensity 0. Spectrum 3 has no points.
+  // - MzPeakFile_im_scan_term.mzpeak: with an ion mobility of 5.0 + 0.1 * row per point (and no sorted index column):
+  //   three arrays decoded from the selection, in blocks.
+  PeakMap with_null = reference;
+  ABORT_IF(with_null.getNrSpectra() != 4 || with_null[2].size() != 15)
+  TEST_EQUAL(with_null[2][12].getMZ(), 12.0)
+  TEST_EQUAL(with_null[2][12].getIntensity(), 3.0f)
+  with_null[2][12].setIntensity(0.0f);
+  const std::string groups = OPENMS_GET_TEST_DATA_PATH("MzPeakFile_row_groups.mzpeak");
+  PeakMap exp;
+  MzPeakFile().load(groups, exp);
+  compareSpectra(with_null, exp);
+  // each spectrum alone and in pairs: a read that starts in any of the row groups
+  for (const std::vector<Size>& indices : std::vector<std::vector<Size>>{{0}, {1}, {2}, {3}, {2, 0}, {1, 3}, {2, 1}})
+  {
+    MzPeakFile file;
+    file.setSpectrumIndices(indices);
+    file.load(groups, exp);
+    TEST_EQUAL(exp.getNrSpectra(), indices.size())
+    ABORT_IF(exp.getNrSpectra() != indices.size())
+    std::vector<Size> ascending = indices;
+    std::sort(ascending.begin(), ascending.end());
+    for (Size k = 0; k < ascending.size(); ++k)
+    {
+      const MSSpectrum& e = with_null[ascending[k]];
+      TEST_STRING_EQUAL(exp[k].getNativeID(), e.getNativeID())
+      TEST_EQUAL(exp[k].size(), e.size())
+      Size differ = exp[k].size() != e.size();
+      for (Size i = 0; differ == 0 && i < e.size(); ++i)
+      {
+        differ += exp[k][i].getMZ() != e[i].getMZ() || exp[k][i].getIntensity() != e[i].getIntensity();
+      }
+      TEST_EQUAL(differ, 0)
+    }
+  }
+
+  MzPeakFile().load(OPENMS_GET_TEST_DATA_PATH("MzPeakFile_im_scan_term.mzpeak"), exp);
+  TEST_EQUAL(exp.getNrSpectra(), reference.getNrSpectra())
+  ABORT_IF(exp.getNrSpectra() != reference.getNrSpectra())
+  Size row = 0, wrong = 0, mobilities = 0;
+  for (Size s = 0; s < reference.getNrSpectra(); ++s)
+  {
+    TEST_EQUAL(exp[s].size(), reference[s].size())
+    if (exp[s].size() != reference[s].size()) { continue; }
+    TEST_EQUAL(exp[s].containsIMData(), !reference[s].empty())
+    const bool im = exp[s].containsIMData() && exp[s].getFloatDataArrays()[exp[s].getIMData().first].size() == exp[s].size();
+    for (Size i = 0; i < reference[s].size(); ++i, ++row)
+    {
+      wrong += exp[s][i].getMZ() != reference[s][i].getMZ() || exp[s][i].getIntensity() != reference[s][i].getIntensity();
+      if (!im) { continue; }
+      ++mobilities;
+      wrong += exp[s].getFloatDataArrays()[exp[s].getIMData().first][i] != static_cast<float>(5.0 + 0.1 * static_cast<double>(row));
+    }
+  }
+  TEST_EQUAL(row, 40)
+  TEST_EQUAL(mobilities, 40)
+  TEST_EQUAL(wrong, 0)
+
+  // Spectra longer than a record batch of the decoded row group (65536 rows, Arrow's default): spectrum 0 lies in batches 0 and 1,
+  // spectrum 1 within batch 1, spectrum 2 has no points, spectrum 3 lies in batches 1 to 3 and ends with the group.
+  std::string tmp;
+  NEW_TMP_FILE_EXT(tmp, ".mzpeak");
+  PeakMap run;
+  const Size sizes[] = {70000, 5, 0, 130000};
+  for (Size s = 0; s < 4; ++s)
+  {
+    MSSpectrum spectrum;
+    spectrum.setRT(1.0 + static_cast<double>(s));
+    spectrum.setNativeID("scan=" + std::to_string(s + 1));
+    spectrum.setMSLevel(1);
+    spectrum.resize(sizes[s]);
+    for (Size i = 0; i < sizes[s]; ++i)
+    {
+      spectrum[i].setMZ(100.0 + 0.01 * static_cast<double>(i) + static_cast<double>(s)); // (ascending, as the writer sorts)
+      spectrum[i].setIntensity(static_cast<float>((i * 7919 + s * 104729) % 1000003) + 0.5f);
+    }
+    run.addSpectrum(spectrum);
+  }
+  MzPeakFile().store(tmp, run);
+  for (const std::vector<Size>& indices : std::vector<std::vector<Size>>{{0, 1, 2, 3}, {3}, {1}})
+  {
+    MzPeakFile file;
+    file.setSpectrumIndices(indices);
+    file.load(tmp, exp);
+    TEST_EQUAL(exp.getNrSpectra(), indices.size())
+    ABORT_IF(exp.getNrSpectra() != indices.size())
+    for (Size k = 0; k < indices.size(); ++k)
+    {
+      const MSSpectrum& e = run[indices[k]];
+      TEST_EQUAL(exp[k].size(), e.size())
+      Size differ = exp[k].size() != e.size();
+      for (Size i = 0; differ == 0 && i < e.size(); ++i)
+      {
+        differ += exp[k][i].getMZ() != e[i].getMZ() || exp[k][i].getIntensity() != e[i].getIntensity();
+      }
+      TEST_EQUAL(differ, 0)
+    }
+  }
+}
+END_SECTION
+
 START_SECTION([EXTRA] CV parameter values are numbers in any C locale)
 {
   // MzPeakFile_cv_numbers.mzpeak: MzPeakFile_1.mzpeak with a parameters column (of the reference writer's type) added to

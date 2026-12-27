@@ -30,7 +30,8 @@ function(openms_link_mimalloc target)
   if(NOT _active)
     return()
   endif()
-  target_link_libraries(${target} mimalloc) # build order
+  ## build order; not target_link_libraries(), whose plain signature a target with the keyword one (OpenDIA) refuses
+  set_property(TARGET ${target} APPEND PROPERTY LINK_LIBRARIES mimalloc)
   ## Link options precede the libraries on the link line, so mimalloc.dll becomes the first import of
   ## the executable, as the override requires (check with mimalloc's minject -l <exe>).
   target_link_options(${target} PRIVATE /INCLUDE:mi_version $<TARGET_LINKER_FILE:mimalloc>)

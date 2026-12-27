@@ -11,7 +11,7 @@
 
 #include <OpenMS/ANALYSIS/ID/CoIsolationDetector.h>
 #include <OpenMS/ANALYSIS/ID/FragmentIndex.h>
-#include <OpenMS/ANALYSIS/ID/PeptideIndexing.h>
+#include <OpenMS/ANALYSIS/ID/PROSE/ProSEResources.h>
 #include <OpenMS/ANALYSIS/ID/OpenSearchModificationAnalysis.h>
 // Not guarded: header-only constants with no ONNX dependency, needed to register the same
 // 'peptdeep:instrument' values in either build.
@@ -41,11 +41,14 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <deque>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -315,10 +318,10 @@ namespace OpenMS
     defaults_.setValue("peptide:protein_mapping", "index",
                        "How the hits are mapped to their proteins (peptide evidences, target_decoy, protein_references, protein hits). "
                        "'index': from the digest of the fragment index, which holds every protein occurrence of a candidate (with a "
-                       "protein-terminal modification: from a pass over the database for the hits' sequences); the result is "
-                       "that of PeptideIndexing, which runs instead wherever the index cannot reproduce it exactly (e.g. low_memory, a specificity "
-                       "other than full, a chunked database, symbols other than letters or long stretches "
-                       "of ambiguous residues in the database). 'PeptideIndexing': always search every hit in the whole database "
+                       "protein-terminal modification or a chunked database: from a pass over the database for the hits' sequences); the result is "
+                       "that of PeptideIndexing, which runs instead wherever this cannot reproduce it exactly (e.g. low_memory or semi-specific "
+                       "digestion without a chunked database, symbols other than letters in the "
+                       "database). 'PeptideIndexing': always search every hit in the whole database "
                        "(Aho-Corasick), as before.",
                        {"advanced"});
     defaults_.setValidStrings("peptide:protein_mapping", {"index", "PeptideIndexing"});
@@ -335,6 +338,23 @@ namespace OpenMS
     defaults_.setSectionDescription("peptide", "Peptide Options");
 
     // forwarded to FragmentIndex
+    defaults_.setValue("gpu", "auto",
+      "Find the candidates on the GPU, if ProSE was built with a GPU backend (CUDA: an NVIDIA GPU, the device with the most "
+      "free memory; if CUDA_VISIBLE_DEVICES is set, among those it names, in a closed search with the others of them that nobody "
+      "else uses; Metal: the GPU of an Apple silicon Mac). The results are the same "
+      "as on the CPU. 'auto': open searches, and closed searches with at least 3.5*10^8 fragments, or that divided by the number "
+      "of files (at most 8), by an upper bound (length - 1 ions per ion series of every peptide); on the CPU if no device "
+      "has the memory (with a warning, unless there is no device at all), and after every device has failed. The device holds a fragment index of a closed search if its "
+      "memory does and the ions and the fragment tolerance suit one; the database is searched in parts where each part "
+      "then has one and the files pay for the builds (from three files on, up to 16 parts; with a calibration up to 8). Else it "
+      "generates the fragments of the candidates, and the CPU cores search spectra of several files as well, with a "
+      "fragment index of their own, once the time left is longer than its build and if the main memory holds it. "
+      "'always': the device alone, for every closed search; an error if no device has the memory, there is none, or it fails. "
+      "'off': never. The log names the plan of a search and its reason. Whether the GPU or the CPU builds "
+      "the device's fragment index follows from the machine (CUDA: the GPU; Metal: the GPU up to 16 performance cores), "
+      "with a fallback to the CPU in the same run.");
+    defaults_.setValidStrings("gpu", {"auto", "always", "off"});
+
     defaults_.setValue("low_memory", "false",
       "Non-specific searches (peptide:enzyme_specificity=none; ignored otherwise): index the peptide masses, as the "
       "prefixes of one mother peptide per protein position, instead of the fragments of every peptidoform, and "
@@ -830,25 +850,26 @@ namespace OpenMS
 
     defaults_.setValue("database:chunk_size", 0,
       "Split the protein database into chunks of at most this many proteins for fragment index "
-      "building. 0 = disabled (load entire database at once). Enable for very large databases "
-      "(e.g. MHC-II immunopeptidomics with variants) that exceed available memory. Each chunk "
-      "builds its own fragment index. Fragment-index searches merge candidates across chunks "
+      "building. 0 = automatic: the entire database at once if the available memory (and that of the GPU, "
+      "if it searches) holds its index, else the fewest chunks that fit (whole on the CPU rather than in more than 8 for the GPU); for "
+      "several files also those whose fragment index the GPU holds, if it does not hold that of the entire database. The size is estimated from a sample "
+      "of the database. In searches of files only (not of spectra in memory); not with chimeric:enabled, low_memory or rescore_reuse:mode 'joint' and 'static', "
+      "which need the entire database at once. A number of at least the database size (with decoys) always "
+      "loads it at once. Each chunk builds its own fragment index. Fragment-index searches merge candidates across chunks "
       "before detailed scoring, applying scoring:max_candidates_per_spectrum once per spectrum. "
       "Nonspecific peptide-mass searches retain per-chunk scoring. "
-      "Calibration (when enabled) runs on a strided, size-bounded sample of the full "
-      "decoy-augmented database — sample size is tied to chunk_size so calibration memory "
-      "respects the same budget as main-search chunks. In multi-file mode (-in a.mzML b.mzML), "
-      "the chunk-major path builds each chunk's fragment index once and queries all files "
-      "against it before moving to the next chunk. Note that chunk_size bounds only the "
-      "fragment-index memory: the chunk-major schedule holds ALL input files' preprocessed "
-      "MS2 spectra and retained candidates in memory. Allow about 24 bytes per retained candidate "
-      "(up to scoring:max_candidates_per_spectrum per spectrum), plus container overhead, or split "
-      "very large cohorts across separate ProSE invocations.");
+      "Calibration (when enabled) searches its spectra against every chunk as well; with more than 8 chunks or "
+      "calibration:recalibrate curve, against a sample of the database of the size of a chunk, which changes about 1 % "
+      "of the PSMs. In multi-file mode (-in a.mzML b.mzML), "
+      "each chunk's fragment index is built once and all files are searched "
+      "against it before the next chunk is indexed. The preprocessed MS2 spectra and retained candidates of these files "
+      "(about 32 bytes per candidate, up to scoring:max_candidates_per_spectrum per spectrum) stay in memory meanwhile: "
+      "if it does not hold those of all files, the files are searched in groups, each against all chunks.");
     defaults_.setValue("database:partition_strategy", "protein",
       "Experimental multi-file closed-search partitioning. Mass strategies spool peptide records to temporary disk "
       "and use chunk_size for digest batches only. Requires simple specific digestion, deduplication, calibration off "
       "and no active protein-terminal variable modifications. compact adds evidence spill, exact peptide keys and "
-      "a match-count bound. scheduled adds a bucket directory and smaller scheduling blocks.",
+      "a match-count bound. scheduled adds smaller scheduling blocks.",
       {"advanced"});
     defaults_.setValidStrings("database:partition_strategy", {"protein", "mass", "compact", "scheduled"});
     defaults_.setValue("database:mass_bin_width", 64,
@@ -1179,17 +1200,22 @@ namespace OpenMS
     calibration_recalibrate_rt_chunks_ = static_cast<Size>(static_cast<Int>(param_.getValue("calibration:recalibrate_rt_chunks")));
   }
 
+  Size& ProSEAlgorithm::filesPerGroup_()
+  {
+    static Size files = 0;
+    return files;
+  }
+
   // =====================================================================
   // In-memory search: thin wrapper that builds a fresh SearchContext per call.
   // For repeated searches against the same database, prefer the
   // context-taking overload below.
   //
   // When database:chunk_size > 0 and the DB exceeds that size, the database
-  // is split into chunks: each chunk builds its own FragmentIndex, all spectra
-  // are scored against each chunk, and hits are accumulated across chunks
-  // before a single postProcessHits_ + PeptideIndexing + FDR pass. This
-  // trades speed (N × spectrum-scoring passes) for memory (only one chunk's
-  // FragmentIndex in memory at a time).
+  // is split into chunks (DatabaseParts_): each chunk builds its own FragmentIndex, all spectra
+  // are searched against each chunk, and their candidates are merged across chunks and scored
+  // once, before a single postProcessHits_ + PeptideIndexing + FDR pass. This trades speed
+  // (N × queries of the spectra) for memory (only one chunk's FragmentIndex in memory at a time).
   // =====================================================================
   ProSEAlgorithm::ExitCodes ProSEAlgorithm::search(
       PeakMap& spectra,
@@ -1199,12 +1225,6 @@ namespace OpenMS
   {
     if (param_.getValue("database:partition_strategy").toString() != "protein")
       throw Exception::InvalidParameter(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, "Mass routing requires the multi-file search interface");
-    // Reset per-run stats here so the chunked single-file path (searchChunked_,
-    // which does not route through search(spectra, ctx, ...)) starts clean too.
-    last_run_stats_ = RunStatistics{};
-    last_percolator_ = PercolatorRescoring{};
-    inference_only_peptide_ids_ = PeptideIdentificationList();
-
     // Chunking disabled → take the existing single-context path (decoys built
     // lazily by prepareContext). The ctx is locally owned and not reused,
     // so opt in to eager FI release (M1) before PeptideIndexing.
@@ -1227,25 +1247,31 @@ namespace OpenMS
     // chunking and built a full FI 2× the user's declared memory budget.
     const DecoyStrategy_ strategy = resolveDecoyStrategy_(fasta_db);
     auto full_db = buildDecoyAugmentedDB_(fasta_db, strategy);
-    if (full_db.size() <= database_chunk_size_)
+    SearchContext ctx;
+    ctx.db = std::move(full_db);
+    ctx.decoy_string = strategy.decoy_string;
+    ctx.decoy_is_prefix = strategy.is_prefix;
+    ctx.have_decoys = strategy.have_decoys;
+    ctx.release_fragment_index_after_scoring = true; // single-use ctx (M1)
+    if (ctx.db.size() <= database_chunk_size_)
     {
       // Augmented DB fits in one chunk — use the single-context path but skip
       // prepareContext's internal decoy re-generation by building ctx inline.
-      SearchContext ctx;
-      ctx.db = std::move(full_db);
-      ctx.decoy_string = strategy.decoy_string;
-      ctx.decoy_is_prefix = strategy.is_prefix;
-      ctx.have_decoys = strategy.have_decoys;
-      ctx.release_fragment_index_after_scoring = true; // single-use ctx (M1)
       startProgress(0, 1, "Building fragment index...");
       ctx.fragment_index.setParameters(fragmentIndexParameters_(electron_ions));
       ctx.fragment_index.build(ctx.db);
       ctx.electron_ions = electron_ions;
       endProgress();
+      logPlan_(ctx.fragment_index, "the whole database");
       reportDecoyParity_(ctx);
       return search(spectra, ctx, protein_ids, peptide_ids);
     }
-    return searchChunked_(spectra, full_db, strategy, protein_ids, peptide_ids);
+    SharedSearchStats stats;
+    DatabaseParts_ parts(*this, ctx, stats, {std::string()}, 1); // (this thread searches, with its threads)
+    parts.search(0, [&spectra](Size) { return std::move(spectra); }, {}, 1);
+    in_parts_ = parts.take(0);
+    spectra = std::move(in_parts_->spectra);
+    return search(spectra, ctx, protein_ids, peptide_ids);
   }
 
   // =====================================================================
@@ -1267,10 +1293,12 @@ namespace OpenMS
     last_percolator_ = PercolatorRescoring{};
     pre_fdr_peptide_ids_ = PeptideIdentificationList();
     inference_only_peptide_ids_ = PeptideIdentificationList();
+    // A file of a search in parts of the database: prepared, calibrated and searched against all parts but the last one
+    const std::shared_ptr<FileInParts_> in_parts = std::move(in_parts_);
 
     // chimeric:enabled: find the precursors co-isolated with the selected one in the survey scans, which are not
     // searched themselves
-    if (chimeric_enabled_ && !chimericSearch_())
+    if (chimeric_enabled_ && !chimericSearch_() && !in_parts)
     {
       OPENMS_LOG_WARN << "[ProSE] chimeric:enabled is not supported with database:chunk_size > 0 and is ignored." << std::endl;
     }
@@ -1310,8 +1338,15 @@ namespace OpenMS
     PeakMap* query_ptr = query_raw_spectrum_ ? &query_spectra : nullptr;
     PeakMap* evidence_ptr = param_.getValue("annotate:local_fragment_evidence").toBool() ? &evidence_spectra : nullptr;
     PeakCharges_ peak_charges; // calibration:recalibrate curve: the correction in place (applyRecalibration_())
-    preprocessSearchedSpectra_(spectra, "", ion_evidence, evidence_ptr, query_ptr, &peak_charges);
+    if (in_parts)
+    {
+      ion_evidence = std::move(in_parts->ion_evidence);
+      evidence_spectra = std::move(in_parts->evidence_spectra);
+      query_spectra = std::move(in_parts->query_spectra);
+    }
+    else { preprocessSearchedSpectra_(spectra, "", ion_evidence, evidence_ptr, query_ptr, &peak_charges); }
     endProgress();
+    if (context_ready_) { context_ready_(); }
 
     // ions:by_activation: electron-activated spectra are also scored with c and z+1 ions, so the
     // index must hold them. A context without them is left unchanged, as other searches may share
@@ -1339,6 +1374,8 @@ namespace OpenMS
     // Reference the prepared (decoy-augmented) database and the fragment index to search.
     std::vector<FASTAFile::FASTAEntry>& db = ctx.db;
     FragmentIndex& fragment_index_ = *index;
+    // (read now: the multi-file search sets it for the next file while this one may still run)
+    const bool release_index_after_scoring = ctx.release_fragment_index_after_scoring;
 
     // Effective tolerances: may be overridden by calibration pass below.
     // The precursor scalar passed to postProcessHits_ is the widest bound
@@ -1348,34 +1385,14 @@ namespace OpenMS
                                               precursor_mass_tolerance_upper_);
     double effective_fragment_tol = fragment_mass_tolerance_;
 
-    // Save original FragmentIndex parameters AND algo-level tolerance members so we
-    // can restore them after the search if calibration modifies query-time tolerances.
-    // This avoids persistent mutation of the shared SearchContext and the algorithm
-    // instance across multi-file calls (the multi-file wrapper reuses a single
-    // ProSEAlgorithm instance, so member leaks corrupt later runs).
-    const Param fi_params_original = fragment_index_.getParameters();
-    const double orig_precursor_mass_tolerance_lower = precursor_mass_tolerance_lower_;
-    const double orig_precursor_mass_tolerance_upper = precursor_mass_tolerance_upper_;
-    bool fi_params_modified = false;
-    // Restores the FragmentIndex parameters AND the algo-level tolerance members if calibration modified them, so the
-    // shared SearchContext and the algorithm instance are both clean for subsequent per-file searches in the
-    // multi-file wrapper: on the return paths below, and when an exception leaves this function (e.g. a worker
-    // exception that the scoring or calibration loop rethrows) for a caller that catches it.
-    bool index_restored = false; // front_done_: the index parameters are restored before the next search may change them
-    auto restore_fi_params = [&]()
+    // The tolerances of the queries, which calibration may narrow. Not set in the index: the searches of other files
+    // query it at the same time with theirs.
+    FragmentIndex::Tolerances tolerances = fragment_index_.getTolerances();
+    // Calibration also changes the tolerance members, which must not leak into the next search of this instance.
+    const OnScopeExit restore_tolerances([this, lower = precursor_mass_tolerance_lower_, upper = precursor_mass_tolerance_upper_]() noexcept
     {
-      if (fi_params_modified)
-      {
-        fi_params_modified = false;
-        precursor_mass_tolerance_lower_ = orig_precursor_mass_tolerance_lower;
-        precursor_mass_tolerance_upper_ = orig_precursor_mass_tolerance_upper;
-        if (!index_restored) { fragment_index_.setParameters(fi_params_original); }
-      }
-    };
-    const OnScopeExit restore_on_exit([&restore_fi_params]() noexcept
-    {
-      try { restore_fi_params(); }
-      catch (...) {} // only after another exception (e.g. std::bad_alloc copying the parameters): the members are restored
+      precursor_mass_tolerance_lower_ = lower;
+      precursor_mass_tolerance_upper_ = upper;
     });
 
     // --- Optional calibration pass ---
@@ -1386,7 +1403,8 @@ namespace OpenMS
       StopWatch sw_cal; sw_cal.start();
       {
         OnScopeExit end_progress([this]() { endProgress(); }); // also when the calibration loop rethrows
-        last_calibration_result_ = runCalibrationPass_(spectra, fragment_index_, db, query_ptr,
+        const CalibrationResult_* const given = calibrationGiven_(file_index_);
+        last_calibration_result_ = in_parts ? std::move(in_parts->calibration) : given != nullptr ? *given : runCalibrationPass_(spectra, fragment_index_, db, query_ptr,
           ctx.have_decoys ? ctx.decoy_string : std::string(), ctx.decoy_is_prefix, &peak_charges);
       }
       sw_cal.stop();
@@ -1397,20 +1415,14 @@ namespace OpenMS
       {
         // Fragment-side calibration is independent of the precursor positive-magnitude
         // representability check — always apply it when calibration succeeds.
-        Param fi_params = fi_params_original;
-        fi_params.setValue("fragment:mass_tolerance", cal.fragment_tolerance);
+        cal.narrow(tolerances);
         effective_fragment_tol = cal.fragment_tolerance;
 
         if (!cal.extreme_bias)
         {
-          // Precursor calibration is representable in the positive-magnitude schema —
-          // apply the calibrated bounds.
-          fi_params.setValue("precursor:mass_tolerance_lower", cal.cal_lower);
-          fi_params.setValue("precursor:mass_tolerance_upper", cal.cal_upper);
-
           // Refresh algo-level member copies — OpenSearchModificationAnalysis reads them
           // via computeModMatchTolerance_() and would otherwise see stale pre-calibration
-          // values. Restored to originals by restore_fi_params() below on return paths.
+          // values.
           precursor_mass_tolerance_lower_ = cal.cal_lower;
           precursor_mass_tolerance_upper_ = cal.cal_upper;
           effective_precursor_tol = std::max(cal.cal_lower, cal.cal_upper);
@@ -1429,9 +1441,7 @@ namespace OpenMS
           // Precursor bounds unchanged; fragment_tolerance applied above.
         }
 
-        fragment_index_.setParameters(fi_params);
-        fi_params_modified = true;
-        applyRecalibration_(cal, spectra, query_ptr, evidence_ptr, &ion_evidence, &peak_charges);
+        if (!in_parts) { applyRecalibration_(cal, spectra, query_ptr, evidence_ptr, &ion_evidence, &peak_charges); }
       }
     }
 
@@ -1441,7 +1451,7 @@ namespace OpenMS
     // calibration wiring reaches the helper regardless of search mode. search()
     // itself does not run OSMA: the searchWithModificationAnalysis wrappers run it
     // on the PSMs returned here and read this field instead of re-computing (by
-    // then restore_fi_params() has reset the members to user-configured values).
+    // then the members are reset to user-configured values).
     last_mod_match_tolerance_used_ = computeModMatchTolerance_();
 
     // spectrum generators with the ion series of the FragmentIndex
@@ -1450,14 +1460,27 @@ namespace OpenMS
     // storage for the PSMs of every spectrum (each grows on the thread that scores the spectrum)
     vector<vector<AnnotatedHit_> > annotated_hits(spectra.size(), vector<AnnotatedHit_>());
     std::vector<CandidatePoolStats_> pool_stats(spectra.size());
+    if (in_parts)
+    {
+      annotated_hits = std::move(in_parts->hits);
+      pool_stats = std::move(in_parts->pool_stats);
+    }
 
     bool open_search_mode = open_search;
 
     StopWatch sw_search; sw_search.start();
-    scoreSpectraAgainstIndex_(spectra, fragment_index_, db, generators,
-                              effective_fragment_tol, fragment_mass_tolerance_unit_ppm,
-                              open_search_mode, annotated_hits, pool_stats,
-                              "Scoring peptide models against spectra...", query_ptr);
+    if (!in_parts || in_parts->last_part != nullptr) // (else searched already)
+    {
+      scoreSpectraAgainstIndex_(spectra, fragment_index_, in_parts ? *in_parts->last_part : db, generators,
+                                effective_fragment_tol, fragment_mass_tolerance_unit_ppm,
+                                open_search_mode, annotated_hits, pool_stats,
+                                "Scoring peptide models against spectra...", query_ptr, in_parts ? &db : nullptr,
+                                in_parts ? in_parts->offset : 0, nullptr, &tolerances);
+    }
+    // No file searches after this one: a host index beside the device that is not ready yet is not needed any more
+    if (release_index_after_scoring) { fragment_index_.abandonHost(); }
+    // The search of the next file may start
+    if (index_kept_) { index_kept_(); }
     freeInParallel(query_spectra);
 
     // chimeric:enabled: search the co-isolated precursors in what the other PSMs of their spectrum leave of it. Their
@@ -1471,7 +1494,7 @@ namespace OpenMS
       std::vector<std::vector<AnnotatedHit_>> coisolated_hits;
       std::vector<CandidatePoolStats_> coisolated_stats;
       searchCoIsolated_(spectra, annotated_hits, fragment_index_, db, generators, effective_fragment_tol,
-                        fragment_mass_tolerance_unit_ppm, open_search_mode, coisolated, coisolated_hits, coisolated_stats);
+                        fragment_mass_tolerance_unit_ppm, open_search_mode, tolerances, coisolated, coisolated_hits, coisolated_stats);
       annotated_hits.reserve(annotated_hits.size() + coisolated.size());
       pool_stats.reserve(pool_stats.size() + coisolated.size());
       coisolated_parent.reserve(coisolated.size());
@@ -1483,34 +1506,20 @@ namespace OpenMS
       }
     }
 
-    // The PeptideIndexing that maps the hits to their proteins below.
-    // The PeptideIndexer drops peptides whose termini do not match the configured
-    // specificity, so it must agree with the search-time setting — otherwise
-    // semi-specific / non-specific PSMs would be silently filtered out here.
-    PeptideIndexing indexer;
-    {
-      Param param_pi = indexer.getParameters();
-      // Use the effective decoy marker/position recorded in the context (the same
-      // decoys that were searched), avoiding PeptideIndexing's own auto-detection.
-      param_pi.setValue("decoy_string", ctx.decoy_string.empty() ? decoy_prefix_ : ctx.decoy_string);
-      param_pi.setValue("decoy_string_position", ctx.decoy_is_prefix ? "prefix" : "suffix");
-      param_pi.setValue("enzyme:name", enzyme_);
-      param_pi.setValue("enzyme:specificity",
-                        EnzymaticDigestion::NamesOfSpecificity[peptide_enzyme_specificity_]);
-      param_pi.setValue("missing_decoy_action", "silent");
-      indexer.setParameters(param_pi);
-    }
+    // The parameters of the PeptideIndexing that maps the hits to their proteins below: the decoys as recorded in the
+    // context (the same that were searched)
+    const Param indexer_parameters = indexerParameters_(ctx.decoy_string, ctx.decoy_is_prefix);
     // peptide:protein_mapping = index: the protein occurrences of the hits' candidates are read from the index
     // while it is still there (the index holds them all, PeptideIndexing searches the whole database for them)
     ProteinMapping_ protein_mapping;
-    if (protein_mapping_from_index_)
+    if (protein_mapping_from_index_ && !in_parts)
     {
       std::vector<UInt32> candidates;
       for (const auto& hits : annotated_hits)
       {
         for (const auto& ah : hits) candidates.push_back(ah.index_peptide);
       }
-      protein_mapping = buildProteinMapping_(fragment_index_, db, std::move(candidates), indexer.getParameters());
+      protein_mapping = buildProteinMapping_(fragment_index_, db, std::move(candidates), indexer_parameters, ctx.protein_mapping_cache.get());
     }
 
     // M1: release the fragment index eagerly when the caller opted in (single-
@@ -1521,18 +1530,28 @@ namespace OpenMS
     // hundreds of MB of steady-state peak on human-proteome runs.
     // Not unconditional: external callers building ctx via prepareContext()
     // and calling search(spectra, ctx, ...) multiple times would break.
-    if (ctx.release_fragment_index_after_scoring)
+    if (release_index_after_scoring)
     {
+      if (before_index_release_)
+      {
+        sw_search.stop(); // (as the wait in front_done_())
+        before_index_release_();
+        sw_search.resume();
+      }
       fragment_index_.clear();
     }
     // The index is not used from here on: the search of the next file may start (see the multi-file search)
     if (front_done_)
     {
-      if (fi_params_modified) { fragment_index_.setParameters(fi_params_original); }
-      index_restored = true;
       sw_search.stop(); // (the wait in front_done_() is not search time)
       front_done_();
       sw_search.resume();
+    }
+    if (protein_mapping_from_index_ && in_parts) // no index holds the whole database: from one pass over it
+    {
+      std::vector<std::string> sequences;
+      appendSequences_(annotated_hits, sequences);
+      protein_mapping = buildProteinMapping_(std::move(sequences), db, indexer_parameters, ctx.protein_mapping_cache.get());
     }
 
     takeBackThreadsOfEndedRead();
@@ -1622,43 +1641,14 @@ namespace OpenMS
     last_run_stats_.seconds_search = sw_search.getClockTime();
 
     // map the hits to their proteins: from the index, or with PeptideIndexing (the same result)
-    PeptideIndexing::ExitCodes indexer_exit = PeptideIndexing::ExitCodes::EXECUTION_OK;
-    std::string fallback_reason;
-    if (protein_mapping_from_index_
-        && applyProteinMapping_(protein_mapping, db, indexer.getParameters(), protein_ids, peptide_ids, fallback_reason))
-    {
-      OPENMS_LOG_INFO << "[ProSE] Protein mapping from the fragment index: " << protein_mapping.sequences.size()
-                      << " sequences, " << protein_ids[0].getHits().size() << " proteins." << std::endl;
-    }
-    else
-    {
-      if (protein_mapping_from_index_)
-      {
-        OPENMS_LOG_INFO << "[ProSE] Protein mapping with PeptideIndexing (" << fallback_reason << ")." << std::endl;
-      }
-      indexer_exit = indexer.run(db, protein_ids, peptide_ids);
-    }
+    const ExitCodes mapping_exit = mapProteins_(protein_mapping, db, indexer_parameters, protein_ids, peptide_ids);
     protein_mapping = ProteinMapping_(); // released before the FDR
-
-    if ((indexer_exit != PeptideIndexing::ExitCodes::EXECUTION_OK) &&
-        (indexer_exit != PeptideIndexing::ExitCodes::PEPTIDE_IDS_EMPTY))
+    if (mapping_exit != ExitCodes::EXECUTION_OK)
     {
       // (the hits returned with the error carry their fragment annotations, as before the deferral)
       if (defer_peak_annotations) annotateFragmentPeaks_(spectra, peptide_ids, effective_fragment_tol, fragment_mass_tolerance_unit_,
                                                      last_calibration_result_.appliedFragmentRecalibration());
-      restore_fi_params();
-      if (indexer_exit == PeptideIndexing::ExitCodes::DATABASE_EMPTY)
-      {
-        return ExitCodes::INPUT_FILE_EMPTY;
-      }
-      else if (indexer_exit == PeptideIndexing::ExitCodes::UNEXPECTED_RESULT)
-      {
-        return ExitCodes::UNEXPECTED_RESULT;
-      }
-      else
-      {
-        return ExitCodes::UNKNOWN_ERROR;
-      }
+      return mapping_exit;
     }
 
     // PSM-level FDR filtering. The context records whether decoys are present
@@ -1670,6 +1660,7 @@ namespace OpenMS
     takeBackThreadsOfEndedRead();
     if (self_trained_ion_priors_)
     {
+      if (in_parts && !in_parts->ion_evidence_file.empty()) { ion_evidence.restore(in_parts->ion_evidence_file); }
       annotateIonPriors_(spectra, ion_evidence, protein_ids, peptide_ids);
       ion_evidence.clear();
     }
@@ -1700,10 +1691,9 @@ namespace OpenMS
       last_run_stats_.seconds_search += sw_annotations.getClockTime();
     }
 
-    restore_fi_params();
-
     takeBackThreadsOfEndedRead();
     collectRunStatistics_(spectra, protein_ids, peptide_ids, last_run_stats_);
+    if (in_parts) { last_run_stats_.seconds_search = 0.0; } // (most of it took place before, for all files together)
 
     return ExitCodes::EXECUTION_OK;
   }
@@ -1851,6 +1841,7 @@ namespace OpenMS
           buildFragmentIndex_(ctx, fragmentIndexParameters_(true), searched_spectra);
           ctx.electron_ions = true;
           endProgress();
+          logPlan_(ctx.fragment_index, "the whole database");
         }
       }
       ctx.release_fragment_index_after_scoring = true; // single-use ctx (M1)
@@ -1936,8 +1927,8 @@ namespace OpenMS
       }
 
       // Read the post-calibration value captured during the internal search()
-      // call. Do NOT re-compute here — by now search()'s restore_fi_params() has
-      // reset the tolerance members to user-configured values.
+      // call. Do NOT re-compute here — by now search() has reset the tolerance
+      // members to user-configured values.
       result.modification_analysis = mod_analyzer.analyzeModificationsWithStatistics(
         result.peptide_ids,
         last_mod_match_tolerance_used_,
@@ -1965,6 +1956,14 @@ namespace OpenMS
     result.inference_only_peptide_ids = PeptideIdentificationList(); // used by the protein FDR only
 
     return result;
+  }
+
+  int ProSEAlgorithm::consumerHelperThreads_(const int threads, const int cores, const int cpus, const int wanted_threads, const bool queued,
+                                             bool& lend)
+  {
+    // (readBorrowsThreads() and helpersOversubscribe() with threadsGiven() = threads)
+    const bool oversubscribe = threads >= cpus;
+    return consumerHelperThreads(threads, true, threads < cores || oversubscribe, oversubscribe, wanted_threads, queued, lend);
   }
 
   // =====================================================================
@@ -1998,6 +1997,42 @@ namespace OpenMS
       const std::string& aggregate_base_name,
       bool build_pooled_aggregate) const
   {
+    // The parts of the database are decided before the GPU has a context: from its total memory, where a quarter of it
+    // holds the search. If other processes hold so much of the device that the index does not fit after all, its build
+    // says so before any file is searched: the search then starts again with the parts decided from the free memory, as
+    // every search was planned before (what was read until then is read again). If the device is lost, or its free memory
+    // changes again, and the host does not hold the index either, the parts are decided for the CPU. The files searched until
+    // then are searched again; the consumer, which takes each result once, keeps those it has. These files keep their calibration,
+    // which can depend on the parts (calibratesOnSample_()): their results are the same.
+    const OnScopeExit reset_without_gpu([this]() { without_gpu_ = false; });
+    std::vector<std::shared_ptr<const CalibrationResult_>> results_given(in_spectra_locations.size());
+    results_given_ = &results_given;
+    const OnScopeExit reset_results_given([this]() { results_given_ = nullptr; });
+    for (bool parts_by_free_memory = false;; parts_by_free_memory = true)
+    {
+      try
+      {
+        return searchWithPlannedParts_(in_spectra_locations, fasta_db_given, in_db, output_base_names, aggregate_base_name,
+                                       build_pooled_aggregate, parts_by_free_memory);
+      }
+      catch (const FragmentIndex::GPUMemoryTaken& taken) // (not without_gpu_: at most two of them)
+      {
+        OPENMS_LOG_INFO << "[ProSE] " << taken.what() << " The search starts again." << std::endl;
+        without_gpu_ = taken.lost || parts_by_free_memory;
+      }
+    }
+  }
+
+  ProSEAlgorithm::MultiFileSearchResult
+  ProSEAlgorithm::searchWithPlannedParts_(
+      const std::vector<std::string>& in_spectra_locations,
+      const std::vector<FASTAFile::FASTAEntry>& fasta_db_given,
+      const std::string* in_db,
+      const std::vector<std::string>& output_base_names,
+      const std::string& aggregate_base_name,
+      bool build_pooled_aggregate,
+      bool parts_by_free_memory) const
+  {
     // The names of the spectrum files, as they are logged and stored: of a remote location (e.g. s3://...) without
     // its credentials and query (FileHandler::displayName()). in_spectra_locations is what the readers are given.
     std::vector<std::string> in_spectra_files;
@@ -2025,6 +2060,9 @@ namespace OpenMS
     pool_rescoring_ = rescore_ && in_spectra_files.size() > 1;
     pool_files_ = in_spectra_files.size();
     const OnScopeExit end_pool_rescoring([this]() { pool_rescoring_ = false; pool_files_ = 0; });
+    // PeptDeep's models are loaded once for all files (annotatePeptDeepFeatures_()) and released with this search
+    peptdeep_sessions_ = peptdeep_enable_ ? std::make_shared<PeptDeepSessions_>() : nullptr;
+    const OnScopeExit release_peptdeep_sessions([this]() { peptdeep_sessions_.reset(); });
 
     if (in_spectra_files.empty())
     {
@@ -2034,8 +2072,8 @@ namespace OpenMS
     }
 
     // Multi-threaded: a helper thread reads the spectra of an mzML file while this thread works, the
-    // first file from here on while the database is prepared and the index built, and, in the
-    // unchunked search below, file i + 1 while file i is searched. The OpenMP threads of this thread
+    // first file from here on while the database is prepared and the index built, and, with the
+    // whole database in one index, file i + 1 while file i is searched. The OpenMP threads of this thread
     // are started first, as in search(file).
     // Registry order: idXML writes the UserParams of an object in the order in which their names were
     // registered. The mzML reader registers names (CV terms and user parameters of the file, and its
@@ -2045,10 +2083,33 @@ namespace OpenMS
     // features, target_decoy, PeptideIndexer:*, spectra_data, ...); if the reader of file i + 1
     // registers names in between, these keep their order relative to each other. ProSE writes none
     // of the reader's names, unless a file carries a user parameter that is named like one of them.
+    // Reading ahead (see read_next below), the readers of files i + 1 and i + 2 may register names next to each other
+    // and to the search of file i; with the argument above (a reader registers only names that ProSE does not write, and
+    // only those that no file before had, as file 0 is read before any search), the names ProSE writes keep their order.
+    const Size startable = SysInfo::getAvailableThreads();
+#ifdef _OPENMP
+    const int threads_given = omp_get_max_threads();
+    const int threads_within = static_cast<int>(ProSEResources::threadsWithin(static_cast<Size>(threads_given), startable));
+    if (threads_within < threads_given)
+    {
+      OPENMS_LOG_WARN << "[ProSE] Only " << startable << " threads can be started (ulimit -u, or the pids.max of a container): searching with "
+                      << threads_within << " instead of " << threads_given << " threads." << std::endl;
+      omp_set_num_threads(threads_within); // (for good: what follows the search, as writing the last file, cannot start more either)
+    }
+#endif
     const Size threads_started = startOpenMPThreads();
-    const bool read_in_background = threads_started > 1;
+    bool read_in_background = threads_started > 1;
     const auto is_mzml = [&in_spectra_files](Size i) { return FileHandler::getTypeByFileName(in_spectra_files[i]) == FileTypes::MZML; };
+    // The files after file 0 are read in the background as well if they are mzPeak (MzPeakFile, whole, with the reader's
+    // threads). File 0 stays in the foreground: the index build checks the mzML head of the file read next to it for an
+    // electron-based activation.
+    const auto reads_in_background = [&in_spectra_files, &is_mzml](Size i)
+    {
+      return is_mzml(i) || (i > 0 && FileHandler::getTypeByFileName(in_spectra_files[i]) == FileTypes::MZPEAK);
+    };
     BackgroundSpectra next_spectra; // the spectra of the next file to search, if read in the background
+    // Several reads at a time (with overlap_files below): the files after file 0 instead
+    std::optional<ReadAhead> reads_ahead;
     // A single file is the only search of the context (r3 merge of WP7 and WP10): as in search(file), the index
     // holds only the peptides its spectra can reach if they are read by the time the peptides are generated, or
     // if waiting for them pays off (see MAX_THREADS_WAITING_FOR_SPECTRA); the spectra taken for that are searched.
@@ -2056,9 +2117,13 @@ namespace OpenMS
     // With more threads than MAX_THREADS_WAITING_FOR_SPECTRA, the index build waits for the spectra of such a file
     // (and helps to read them, see BackgroundSpectra::get()).
     const bool wait_for_first_spectra = restrict_index && threads_started > MAX_THREADS_WAITING_FOR_SPECTRA;
+    // Whether the search of a file runs next to the post-processing of the file before (see below; set before file 1):
+    // the next file's read then starts right away, as the files in flight would otherwise wait for it
+    bool overlap_files = false;
+    bool overlap_in_parts = false; // with a database in parts: several files at a time through all parts but the last one
     const auto read_next = [&](Size i)
     {
-      if (read_in_background && i < in_spectra_files.size() && is_mzml(i))
+      if (!reads_ahead && read_in_background && i < in_spectra_files.size() && reads_in_background(i))
       {
         // File 0 next to the index build. A later one next to the search of the file before: from its rescoring on if
         // Percolator, which trains on at most 9 threads, leaves the reader's threads (a quarter) idle; otherwise from the
@@ -2066,7 +2131,7 @@ namespace OpenMS
         // slower, as more of the read is left for get()). The reader then registers the names of the file's meta values
         // after the protein mapping of the file before (see the registry order above).
         if (i == 0) { next_spectra.start(in_spectra_locations[i], wait_for_first_spectra, 0, chimericSearch_()); }
-        else if (rescore_ && threads_started >= 12) { next_spectra.startDeferred(in_spectra_locations[i], chimericSearch_()); }
+        else if (rescore_ && threads_started >= 12 && !overlap_files) { next_spectra.startDeferred(in_spectra_locations[i], chimericSearch_()); }
         else { next_spectra.start(in_spectra_locations[i], false, readerThreads(true, false), chimericSearch_()); }
       }
     };
@@ -2083,7 +2148,7 @@ namespace OpenMS
     if (in_db != nullptr) { loadFASTA(*in_db, fasta_db_read); }
 
     // Resolve decoy handling once from the shared input FASTA; reused for the
-    // chunk-major path, the single-context path, and the downstream FDR steps.
+    // database, in parts or whole, and the downstream FDR steps.
     const DecoyStrategy_ strategy = resolveDecoyStrategy_(fasta_db);
     // Surface the effective marker so a caller doing merged-PSM protein FDR
     // (e.g. ProSE -out_merged) recognises the same decoys that were searched.
@@ -2144,6 +2209,17 @@ namespace OpenMS
       if (isOpenSearchMode_()) throw Exception::InvalidParameter(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, "Mass routing requires a closed search");
       if (!database_chunk_size_) throw Exception::InvalidParameter(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, "Mass routing requires positive database:chunk_size");
     }
+    const OnScopeExit reset_chunk_size([this, configured = database_chunk_size_]() { database_chunk_size_ = configured; });
+    size_t index_memory = 0; // that the index will take (0: not estimated)
+    std::string parts_reason = "database:chunk_size"; // of the plan
+    bool parts_on_gpu = false; // (as estimated) a GPU searches the parts of the database
+    size_t one_part_by_total = 0; // the memory of the GPU that a decision without its free memory counts on: the build of the index checks it
+    const bool choose_parts = database_chunk_size_ == 0;
+    if (choose_parts)
+    {
+      database_chunk_size_ = chooseChunkSize_(fasta_db, strategy.generate, in_spectra_locations, index_memory,
+                                              parts_by_free_memory ? nullptr : &one_part_by_total, parts_reason);
+    }
     bool use_chunked = false;
     if (database_chunk_size_ > 0)
     {
@@ -2151,451 +2227,230 @@ namespace OpenMS
       use_chunked = routed || (full_db.size() > database_chunk_size_);
     }
 
-    if (use_chunked)
-    {
-      if (decoy_parity_report_)
-      {
-        OPENMS_LOG_WARN << "[ProSE] decoy_parity_report omits per-label candidate counts for chunked searches. "
-                        << "Use database:partition_strategy=protein and database:chunk_size=0 for full counts." << std::endl;
-      }
-      // ================================================================
-      // Chunk-major multi-file path (MSFragger-style): build each chunk's
-      // FragmentIndex ONCE and score ALL files against it before moving
-      // to the next chunk. This gives C FI builds instead of N×C.
-      // No file is searched on its own here, so there is no "Searching <file>" progress step per file as in the
-      // non-chunked path below; the steps of the phases and chunks are reported as before.
-      // ================================================================
-      // full_db already built above.
-      if (rescore_ && (reuse_mode_ == "joint" || reuse_mode_ == "static"))
-      {
-        OPENMS_LOG_WARN << "[ProSE] rescore_reuse:mode " << reuse_mode_ << " needs an unchunked search: every file is "
-                        << "rescored by Percolator trained on it ('per_file')." << std::endl;
-      }
-      const bool fragment_mass_tolerance_unit_ppm = (fragment_mass_tolerance_unit_ == "ppm");
-      const bool open_search_mode = isOpenSearchMode_();
-
-      // Shared report stats: chunk-major builds C indices (one per chunk),
-      // reused across all files — count/time them once, not per file.
-      mfres.shared.chunked = true;
-      // Count by the RESOLVED decoy marker (prefix OR suffix), not the hardcoded decoy_prefix_: otherwise reused
-      // external/suffix decoys (decoy_mode "external") would be miscounted as targets. have_decoys is false for
-      // target-only (ignore), where decoys are stripped and decoy_string is empty.
-      mfres.shared.db_decoy_proteins = strategy.have_decoys ? countDecoyEntries_(full_db, strategy.decoy_string, strategy.is_prefix) : 0;
-      mfres.shared.db_target_proteins = full_db.size() - mfres.shared.db_decoy_proteins;
-
-      OPENMS_LOG_INFO << "[ProSE] open_search=" << (open_search_mode ? "true" : "false")
-                      << " (precursor tolerance [-" << precursor_mass_tolerance_lower_
-                      << ", +" << precursor_mass_tolerance_upper_ << "] "
-                      << precursor_mass_tolerance_unit_ << ")" << std::endl;
-
-      if (routed)
-      {
-        FragmentIndex preflight;
-        preflight.setParameters(fragmentIndexParameters_(false));
-        preflight.validatePartition(full_db, database_chunk_size_, static_cast<int>(param_.getValue("database:mass_bin_width")));
-      }
-      // Phase 1: Load + preprocess all files.
-      std::unique_ptr<TempDir> temporary;
-      const bool compact = partition == "compact" || partition == "scheduled";
-      if (routed) temporary = std::make_unique<TempDir>();
-      const auto evidence_path = [&](Size i) { return temporary->getPath() + "/ions-" + std::to_string(i); };
-      std::vector<PeakMap> all_spectra(in_spectra_files.size());
-      // annotate:self_trained_ion_priors: the compact peak lists of every file, until its PSMs are annotated
-      std::vector<FragmentIonLikelihoodModel::PeakLists> all_ion_evidence(in_spectra_files.size());
-      const bool retain_evidence = param_.getValue("annotate:local_fragment_evidence").toBool();
-      std::vector<PeakMap> all_evidence_spectra(retain_evidence ? in_spectra_files.size() : 0);
-      std::vector<PeakMap> all_query_spectra(query_raw_spectrum_ ? in_spectra_files.size() : 0);
-      std::vector<PeakCharges_> all_peak_charges(in_spectra_files.size()); // calibration:recalibrate curve
-      for (Size i = 0; i < in_spectra_files.size(); ++i)
-      {
-        OPENMS_LOG_INFO << "[ProSE] Loading " << in_spectra_files[i] << std::endl;
-        all_spectra[i] = next_spectra.valid() ? next_spectra.get() : loadMS2Spectra(in_spectra_locations[i], readerThreads(false), nullptr, 0, chimericSearch_());
-        preprocessSearchedSpectra_(all_spectra[i], in_spectra_files[i], all_ion_evidence[i],
-                                   retain_evidence ? &all_evidence_spectra[i] : nullptr,
-                                   query_raw_spectrum_ ? &all_query_spectra[i] : nullptr, &all_peak_charges[i]);
-        if (compact)
-        {
-          for (auto& scan : all_spectra[i]) scan.shrink_to_fit();
-          if (self_trained_ion_priors_) all_ion_evidence[i].spill(evidence_path(i));
-        }
-      }
-
-      // ions:by_activation: the chunk indices, shared by all files, hold c and z+1 ions if any file has
-      // electron-activated spectra. Only those spectra are matched against them (see
-      // scoreSpectraAgainstIndex_), so the other files get the results they would get alone.
-      bool electron_ions = false;
-      for (Size i = 0; i < in_spectra_files.size(); ++i)
-      {
-        const Size n_electron_activated = countElectronActivated_(all_spectra[i]);
-        if (n_electron_activated == 0) continue;
-        electron_ions = true;
-        OPENMS_LOG_INFO << "[ProSE] " << in_spectra_files[i] << ": " << n_electron_activated << " of "
-                        << all_spectra[i].size() << " spectra are electron-activated (ETD, ECD, EThcD or ETciD)"
-                        << " and are also scored with c and z+1 ions." << std::endl;
-      }
-
-      // Per-file calibration: build a strided calibration FI once, run calibration per file.
-      // Stores per-file effective tolerances (asymmetric lower/upper preserved — see #9180)
-      // for use during scoring.
-      const Size chunk_size = database_chunk_size_;
-      const Size n_chunks = (full_db.size() + chunk_size - 1) / chunk_size;
-      struct PerFileCalibration
-      {
-        double effective_precursor_tol_lower;
-        double effective_precursor_tol_upper;
-        double effective_fragment_tol;
-        double mod_match_tol;  // for open-search mod analysis
-      };
-      std::vector<PerFileCalibration> per_file_cal(in_spectra_files.size());
-      std::vector<CalibrationResult_> per_file_result(in_spectra_files.size()); // (the recalibration, recorded per file below)
-
-      // Default: user-configured tolerances.
-      for (auto& cal : per_file_cal)
-      {
-        cal.effective_precursor_tol_lower = precursor_mass_tolerance_lower_;
-        cal.effective_precursor_tol_upper = precursor_mass_tolerance_upper_;
-        cal.effective_fragment_tol = fragment_mass_tolerance_;
-        cal.mod_match_tol = computeModMatchTolerance_();
-      }
-
-      if (calibration_enabled_ && !open_search_mode)
-      {
-        // Build a strided-sample calibration FI once, reused across files.
-        std::vector<FASTAFile::FASTAEntry> cal_db = buildCalibrationSample_(full_db);
-        FragmentIndex cal_fi;
-        cal_fi.setParameters(fragmentIndexParameters_(electron_ions));
-        StopWatch sw_cal_idx; sw_cal_idx.start();
-        cal_fi.build(cal_db);
-        sw_cal_idx.stop();
-        mfres.shared.seconds_index_build += sw_cal_idx.getClockTime();
-
-        for (Size i = 0; i < in_spectra_files.size(); ++i)
-        {
-          OPENMS_LOG_INFO << "[ProSE] Calibration for " << in_spectra_files[i]
-                          << " (strided sample, " << cal_db.size() << " proteins)" << std::endl;
-          CalibrationResult_& cal = per_file_result[i];
-          cal = runCalibrationPass_(all_spectra[i], cal_fi, cal_db, query_raw_spectrum_ ? &all_query_spectra[i] : nullptr,
-            strategy.have_decoys ? strategy.decoy_string : std::string(), strategy.is_prefix, &all_peak_charges[i]);
-          if (cal.success)
-          {
-            applyRecalibration_(cal, all_spectra[i], query_raw_spectrum_ ? &all_query_spectra[i] : nullptr,
-                                retain_evidence ? &all_evidence_spectra[i] : nullptr, &all_ion_evidence[i], &all_peak_charges[i]);
-            per_file_cal[i].effective_fragment_tol = cal.fragment_tolerance;
-            if (!cal.extreme_bias)
-            {
-              per_file_cal[i].effective_precursor_tol_lower = cal.cal_lower;
-              per_file_cal[i].effective_precursor_tol_upper = cal.cal_upper;
-              OPENMS_LOG_INFO << "[ProSE] Calibration: shift=" << cal.precursor_shift
-                              << " " << precursor_mass_tolerance_unit_
-                              << " -> window [-" << cal.cal_lower << ", +" << cal.cal_upper << "]"
-                              << " fragment=" << cal.fragment_tolerance << std::endl;
-            }
-            else
-            {
-              OPENMS_LOG_WARN << "[ProSE] Calibration for " << in_spectra_files[i]
-                              << ": extreme bias, precursor calibration discarded. Fragment calibration applied." << std::endl;
-            }
-            // Recompute mod-match tolerance with calibrated values.
-            // Temporarily set member variables, compute, then restore.
-            const double orig_lower = precursor_mass_tolerance_lower_;
-            const double orig_upper = precursor_mass_tolerance_upper_;
-            if (!cal.extreme_bias)
-            {
-              precursor_mass_tolerance_lower_ = cal.cal_lower;
-              precursor_mass_tolerance_upper_ = cal.cal_upper;
-            }
-            per_file_cal[i].mod_match_tol = computeModMatchTolerance_();
-            precursor_mass_tolerance_lower_ = orig_lower;
-            precursor_mass_tolerance_upper_ = orig_upper;
-          }
-          else
-          {
-            OPENMS_LOG_INFO << "[ProSE] Calibration failed for " << in_spectra_files[i]
-                            << ", using configured tolerances." << std::endl;
-          }
-        }
-        // cal_fi freed here.
-      }
-      else if (calibration_enabled_ && open_search_mode)
-      {
-        OPENMS_LOG_WARN << "Warning: calibration not applicable in open-search mode." << std::endl;
-      }
-
-      // Prepare spectrum generators (once).
-      const SpectrumGenerators_ generators = spectrumGenerators_();
-
-      // Per-file hit accumulators.
-      std::vector<std::vector<std::vector<AnnotatedHit_>>> per_file_hits(in_spectra_files.size());
-      // One pool summary per spectrum per file; accumulates across chunks.
-      std::vector<std::vector<CandidatePoolStats_>> per_file_pool_stats(in_spectra_files.size());
-      for (Size i = 0; i < in_spectra_files.size(); ++i)
-      {
-        per_file_hits[i].resize(all_spectra[i].size());
-        per_file_pool_stats[i].resize(all_spectra[i].size());
-      }
-      if (chimeric_enabled_)
-      {
-        OPENMS_LOG_WARN << "[ProSE] chimeric:enabled is not supported with database:chunk_size > 0 and is ignored." << std::endl;
-      }
-      OPENMS_LOG_INFO << "[ProSE] Chunk-major multi-file: " << full_db.size()
-                      << " proteins, " << n_chunks << " chunks, "
-                      << in_spectra_files.size() << " files." << std::endl;
-
-      FragmentIndex::MassBins bins;
-      std::vector<std::vector<ScanRoute_>> routes;
-      if (routed)
-      {
-        StopWatch prep;
-        prep.start();
-        bins.width = static_cast<float>(static_cast<int>(param_.getValue("database:mass_bin_width")));
-        bins.compact = compact;
-        bins.scheduled = partition == "scheduled";
-        bins.directory = temporary->getPath();
-        FragmentIndex planner;
-        planner.setParameters(fragmentIndexParameters_(electron_ions));
-        planner.partition(full_db, chunk_size, bins);
-        routes.resize(bins.counts.size(), std::vector<ScanRoute_>(all_spectra.size()));
-        for (Size i = 0; i < all_spectra.size(); ++i)
-        {
-          const auto* raw = query_raw_spectrum_ ? &all_query_spectra[i] : nullptr;
-          for (auto scan : scoringOrder_(all_spectra[i], raw))
-          {
-            const auto visits = planner.routes(raw ? (*raw)[scan] : all_spectra[i][scan], bins);
-            for (Size b : visits)
-            {
-              routes[b][i].scheduled = bins.scheduled;
-              routes[b][i].order.push_back(scan);
-              routes[b][i].final_visit.push_back(b == visits.back());
-            }
-          }
-        }
-        prep.stop();
-        mfres.shared.seconds_index_build += prep.getClockTime();
-        OPENMS_LOG_INFO << "[ProSE] Mass partitioning seconds " << prep.getClockTime() << std::endl;
-      }
-
-      const Size iterations = routed ? bins.counts.size() : n_chunks;
-      for (Size part = 0; part < iterations; ++part)
-      {
-        const Size chunk_idx = part + 1;
-        const Size start = routed ? 0 : part * chunk_size;
-        std::vector<FASTAFile::FASTAEntry> subset;
-        if (routed)
-        {
-          if (std::none_of(routes[part].begin(), routes[part].end(), [](const auto& r){ return !r.order.empty(); })) continue;
-        }
-        else
-        {
-          subset.assign(full_db.begin() + start, full_db.begin() + std::min(start + chunk_size, full_db.size()));
-        }
-        const auto& chunk_db = routed ? full_db : subset;
-        OPENMS_LOG_INFO << "[ProSE] Chunk " << chunk_idx << "/" << iterations << std::endl;
-        FragmentIndex chunk_fi;
-        chunk_fi.setParameters(fragmentIndexParameters_(electron_ions));
-        StopWatch sw_chunk; sw_chunk.start();
-        if (routed) chunk_fi.buildBin(full_db, bins, part);
-        else chunk_fi.build(chunk_db);
-        sw_chunk.stop();
-        mfres.shared.seconds_index_build += sw_chunk.getClockTime();
-        mfres.shared.indexed_peptides += chunk_fi.getPeptides().size();
-        mfres.shared.indexed_fragments += chunk_fi.getNumFragments();
-        if (chunk_fi.isPeptideMassMode()) { mfres.shared.peptide_mass_mode = true; }
-
-        // Score ALL files against this chunk's index.
-        // Each file may have different calibrated tolerances — apply per-file
-        // precursor bounds to the FI before scoring, then use per-file
-        // fragment tolerance for HyperScore.
-        const Param base_fi_params = chunk_fi.getParameters();
-        for (Size i = 0; i < in_spectra_files.size(); ++i)
-        {
-          // Apply per-file calibrated precursor bounds to FI query params. Asymmetric
-          // lower/upper preserved — collapsing to max() would re-open the tight side
-          // of the calibrated window and admit spurious decoy candidates (#9180).
-          if (calibration_enabled_ && !open_search_mode)
-          {
-            Param fi_params = base_fi_params;
-            fi_params.setValue("fragment:mass_tolerance", per_file_cal[i].effective_fragment_tol);
-            fi_params.setValue("precursor:mass_tolerance_lower", per_file_cal[i].effective_precursor_tol_lower);
-            fi_params.setValue("precursor:mass_tolerance_upper", per_file_cal[i].effective_precursor_tol_upper);
-            chunk_fi.setParameters(fi_params);
-          }
-          if (routed && routes[part][i].order.empty()) continue;
-          scoreSpectraAgainstIndex_(all_spectra[i], chunk_fi, chunk_db,
-                                    generators, per_file_cal[i].effective_fragment_tol,
-                                    fragment_mass_tolerance_unit_ppm, open_search_mode,
-                                    per_file_hits[i], per_file_pool_stats[i],
-                                    "  file " + StringUtils::toStr(i + 1) + " chunk " + StringUtils::toStr(chunk_idx),
-                                    query_raw_spectrum_ ? &all_query_spectra[i] : nullptr, &full_db, start, routed ? &routes[part][i] : nullptr);
-        }
-        // Restore base FI params for next chunk (in case calibration modified them).
-        if (calibration_enabled_ && !open_search_mode)
-          chunk_fi.setParameters(base_fi_params);
-
-      } // end chunk loop
-
-      // Phase 3: Per-file postprocess with per-file calibrated tolerances.
-      for (auto& file_stats : per_file_pool_stats)
-      {
-        for (auto& stats : file_stats)
-        {
-          std::unordered_set<std::string>().swap(stats.seen_candidates);
-        }
-      }
-      mfres.per_file.reserve(in_spectra_files.size());
-
-      for (Size i = 0; i < in_spectra_files.size(); ++i)
-      {
-        const std::string& in_spectra = in_spectra_files[i];
-        const std::string per_file_base = (i < output_base_names.size()) ? output_base_names[i] : std::string("");
-        last_mod_match_tolerance_used_ = per_file_cal[i].mod_match_tol;
-
-        SearchResult result;
-        result.is_open_search = open_search_mode;
-
-        if (query_raw_spectrum_) all_query_spectra[i].clear(true);
-
-        postProcessHits_(all_spectra[i], per_file_hits[i], per_file_pool_stats[i],
-          result.protein_ids, result.peptide_ids,
-          searchTopHits_(), modifications_fixed_, modifications_variable_,
-          peptide_missed_cleavages_,
-          std::max(per_file_cal[i].effective_precursor_tol_lower,
-                   per_file_cal[i].effective_precursor_tol_upper),
-          per_file_cal[i].effective_fragment_tol,
-          precursor_mass_tolerance_unit_, fragment_mass_tolerance_unit_,
-          precursor_min_charge_, precursor_max_charge_, enzyme_, "",
-          retain_evidence ? &all_evidence_spectra[i] : nullptr, nullptr, false,
-          per_file_result[i].appliedFragmentRecalibration());
-        recordRecalibration_(per_file_result[i], result.protein_ids);
-        if (retain_evidence) all_evidence_spectra[i].clear(true);
-
-        // Per input file, while each file is still its own identification run. Moving this
-        // after the merge below would leave one run to calibrate NCE and RT on, which are
-        // per-run quantities; see the note on PeptDeepRescoring::annotate().
-        annotatePeptDeepFeatures_(all_spectra[i], result.protein_ids, result.peptide_ids);
-
-        PeptideIndexing indexer;
-        Param param_pi = indexer.getParameters();
-        param_pi.setValue("decoy_string", strategy.decoy_string.empty() ? decoy_prefix_ : strategy.decoy_string);
-        param_pi.setValue("decoy_string_position", strategy.is_prefix ? "prefix" : "suffix");
-        param_pi.setValue("enzyme:name", enzyme_);
-        param_pi.setValue("enzyme:specificity",
-                          EnzymaticDigestion::NamesOfSpecificity[peptide_enzyme_specificity_]);
-        param_pi.setValue("missing_decoy_action", "silent");
-        indexer.setParameters(param_pi);
-        PeptideIndexing::ExitCodes indexer_exit =
-            indexer.run(full_db, result.protein_ids, result.peptide_ids);
-        if ((indexer_exit != PeptideIndexing::ExitCodes::EXECUTION_OK) &&
-            (indexer_exit != PeptideIndexing::ExitCodes::PEPTIDE_IDS_EMPTY))
-        {
-          OPENMS_LOG_WARN << "[ProSE] PeptideIndexing failed for " << in_spectra
-                          << " (exit code " << static_cast<int>(indexer_exit)
-                          << "). Skipping this file." << std::endl;
-          if (indexer_exit == PeptideIndexing::ExitCodes::DATABASE_EMPTY)
-            result.exit_code = ExitCodes::INPUT_FILE_EMPTY;
-          else if (indexer_exit == PeptideIndexing::ExitCodes::UNEXPECTED_RESULT)
-            result.exit_code = ExitCodes::UNEXPECTED_RESULT;
-          else
-            result.exit_code = ExitCodes::UNKNOWN_ERROR;
-          result.stats.input_file = File::basename(in_spectra);
-          mfres.per_file.push_back(std::move(result));
-          all_ion_evidence[i].clear();
-          continue;
-        }
-
-        // PSM-level FDR only (matching non-chunked search semantics). Target+decoy PSMs are
-        // filtered alike by the q-value threshold; no decoy-specific stripping happens here
-        // (decoupled from decoy removal). The decoys that pass are kept because per-file results
-        // feed cross-file merging and protein-level FDR. Categorical decoy removal is a
-        // protein-FDR finalization step performed by ProSE.cpp. have_decoys is the marker-aware
-        // result from resolveDecoyStrategy_ (prefix or suffix, generated or external).
-        const bool has_decoys = strategy.have_decoys;
-        // Optional per-run ion priors, after PeptideIndexing and before FDR (see search()); each file learns its own.
-        if (self_trained_ion_priors_)
-        {
-          if (compact) all_ion_evidence[i].restore(evidence_path(i));
-          annotateIonPriors_(all_spectra[i], all_ion_evidence[i], result.protein_ids, result.peptide_ids);
-          all_ion_evidence[i].clear();
-        }
-        // Pre-FDR stats (target/decoy counts + HyperScore distribution).
-        capturePreFdrStats_(result.peptide_ids, result.stats);
-        // PSM-level FDR, after Percolator rescoring with 'rescore' (see applyPsmFDR_)
-        reset_run_name_ = in_spectra;
-        result.percolator = applyPsmFDR_(result.protein_ids, result.peptide_ids, has_decoys, result.stats,
-                                         keepPreRescoringPsms_() ? &result.pre_fdr_peptide_ids : nullptr,
-                                         &result.inference_only_peptide_ids);
-
-        result.exit_code = ExitCodes::EXECUTION_OK;
-
-        if (!result.protein_ids.empty())
-          result.protein_ids[0].setPrimaryMSRunPath({in_spectra}, all_spectra[i]);
-
-        // In chunk-major mode scoring is shared across files (one pass per chunk),
-        // so per-file seconds_search is not separable; it is left 0 and the shared
-        // index/total timing carries the cost.
-        collectRunStatistics_(all_spectra[i], result.protein_ids, result.peptide_ids, result.stats);
-        result.stats.input_file = File::basename(in_spectra);
-
-        // Per-file modification analysis (uses per-file calibrated tolerance).
-        if (result.is_open_search)
-        {
-          OpenSearchModificationAnalysis mod_analyzer;
-          std::string output_file = per_file_base.empty() ? "" : per_file_base + "_ModificationAnalysis.idXML";
-          result.modification_analysis = mod_analyzer.analyzeModificationsWithStatistics(
-            result.peptide_ids, per_file_cal[i].mod_match_tol,
-            precursor_mass_tolerance_unit_ == "ppm", false, output_file);
-          mod_analysis_of_file[mfres.per_file.size()] = {per_file_cal[i].mod_match_tol, output_file};
-        }
-
-        mfres.per_file.push_back(std::move(result));
-      }
-    }
-    else
-    {
-      // ================================================================
-      // Non-chunked multi-file: shared SearchContext (existing path).
-      // ================================================================
+    { // (what the search of the files needs goes with this block, before the PSMs of the files are pooled)
       SearchContext ctx;
+      ctx.fragment_index.replanIfGPULost();
+      ctx.fragment_index.setNumFiles(in_spectra_files.size());
       bool ctx_built = false;
+      // With the database in parts, all files are searched against the other parts before the loop over the files below, which
+      // finds the index of the last part in ctx (nullptr: the whole database in one index)
+      std::unique_ptr<DatabaseParts_> parts;
+      const auto count_proteins = [&]() // of ctx.db, by the resolved decoy marker
+      {
+        mfres.shared.db_decoy_proteins = strategy.have_decoys ? countDecoyEntries_(ctx.db, strategy.decoy_string, strategy.is_prefix) : 0;
+        mfres.shared.db_target_proteins = ctx.db.size() - mfres.shared.db_decoy_proteins;
+      };
+      if (use_chunked)
+      {
+        if (decoy_parity_report_)
+        {
+          OPENMS_LOG_WARN << "[ProSE] decoy_parity_report omits per-label candidate counts for chunked searches. "
+                          << "Use database:partition_strategy=protein and database:chunk_size=0 for full counts." << std::endl;
+        }
+        ctx.db = std::move(full_db);
+        ctx.decoy_string = strategy.decoy_string;
+        ctx.decoy_is_prefix = strategy.is_prefix;
+        ctx.have_decoys = strategy.have_decoys;
+        ctx_built = true;
+        mfres.shared.chunked = true;
+        count_proteins();
+        parts = std::make_unique<DatabaseParts_>(*this, ctx, mfres.shared, in_spectra_files, static_cast<int>(threads_started), parts_reason);
+        // What the index of a part will take (not that of the whole database, if the parts were decided above), for the files that go
+        // through the parts together. A peptide-mass index (low_memory) is small, and not estimated.
+        if (in_spectra_files.size() > 1 && !param_.getValue("low_memory").toBool())
+        {
+          FragmentIndex index;
+          index.setParameters(fragmentIndexParameters_(false));
+          index.setNumFiles(in_spectra_files.size());
+          index_memory = index.partMemory(index.estimateSize(ctx.db, 0, database_chunk_size_), parts_on_gpu);
+          ctx.fragment_index.replanIfGPULost(choose_parts && parts_on_gpu);
+        }
+      }
+      // The parts of the protein mapping from the index that depend on the database alone: computed once for the files.
+      // Bound to ctx.db by contract (set once by prepare_context, never changed after), checked by its size only (another
+      // size: computed per file); single-file searches compute them per search.
+      if (protein_mapping_from_index_ && in_spectra_files.size() > 1)
+      {
+        ctx.protein_mapping_cache = newProteinMappingCache_();
+      }
       // ions:by_activation: the shared index gets c and z+1 ions once a file has electron-activated
       // spectra, by rebuilding it. Only such spectra are matched against these ions (see
       // scoreSpectraAgainstIndex_), so the results of the other files depend neither on whether
       // the index holds them nor on the input order, and no file has to be read in advance.
       // A single file is the only search of the context: its index holds only the peptides that the
       // spectra (read before) can reach, and so does its rebuild with c and z+1 ions, as in search(file).
-      auto prepare_context = [&](bool electron_ions, const std::function<const PeakMap*(Size)>& searched_spectra)
+      const auto make_full_db = [&]()
+      {
+        if (!full_db.empty()) { return; }
+        startProgress(0, 1, "Generate decoys...");
+        full_db = augment_db();
+        endProgress();
+      };
+      // Where a device searches without a fragment index ('gpu' 'auto', a closed search of the whole database, for several files
+      // with several threads), the fragments are indexed on the host as well, for the cores (FragmentIndex::indexFragmentsOnHost()):
+      // if the memory holds that index (ProSEResources::hostIndexFits()), and from the first batches on that show that the
+      // device alone would need clearly longer for the rest than the build takes (ProSEResources::hostIndexPays()). The build runs on a thread
+      // of its own, beside the files. It is ended (given up, if not ready) before the index is built again or released.
+      const bool host_beside = threads_started > 1 && in_spectra_files.size() > 1 && param_.getValue("gpu") == "auto" && !isOpenSearchMode_() && !parts;
+      struct HostIndex
+      {
+        std::mutex m;         // of the members below, once the files are searched
+        Size fragments = 0;   // that are to be indexed, at most (0: none are, or their build has begun)
+        size_t bytes = 0;     // that the index may take (0: none is to be built)
+        size_t spectra = 0;   // the bytes of the spectra of the files in flight, at most
+        size_t memory = 0;    // available for both
+        int threads = 1;      // of the build
+        double counted = 0.0, counted_first = 0.0; // the share of the input in the batches that the device has counted, and in the first one
+        std::chrono::steady_clock::time_point first; // when that one was counted
+        OmpRootThread build;
+        double seconds = 0.0; // that it took
+      } host;
+      const auto end_host_build = [&host, &ctx, &mfres]()
+      {
+        {
+          const std::lock_guard<std::mutex> lock(host.m);
+          host.fragments = 0; // (none begins from here on)
+        }
+        if (host.build.joinable())
+        {
+          ctx.fragment_index.abandonHost();
+          host.build.join();
+        }
+        if (!ctx.fragment_index.hostReady()) { return; }
+        mfres.shared.indexed_fragments = ctx.fragment_index.getNumFragments(); // (for the report: none was counted before)
+        mfres.shared.seconds_index_build += std::exchange(host.seconds, 0.0);
+      };
+      const OnScopeExit host_build_ended(end_host_build);
+      // Once the device can be searched: whether the host may index the fragments beside it, for the plan
+      const auto plan_host_index = [&]() -> std::string
+      {
+        host.bytes = 0;
+        host.counted = 0.0;
+        const Size fragments = host_beside ? ctx.fragment_index.hostFragmentsBeside() : 0;
+        if (fragments == 0) { return ""; }
+        const ProSEResources::FilesInFlight window = ProSEResources::filesInFlight(in_spectra_files.size(), threads_started, startable);
+        const Size peptides = ctx.fragment_index.getPeptides().size();
+        host.spectra = ProSEResources::spectraBound(in_spectra_locations, window.most + window.read_ahead);
+        const size_t loaded = reads_ahead ? reads_ahead->bytes() : 0; // (of these spectra)
+        host.memory = ProSEResources::availableMemory();
+        if (host.memory > 0) { host.memory += std::min(loaded, host.spectra); }
+        const size_t bytes = ProSEResources::hostIndexMemory(fragments, peptides);
+        const std::string needs = "the fragments on the host beside it (up to " + gibibytes(bytes) + ", the spectra up to " + gibibytes(host.spectra) + "; "
+                                  + (host.memory > 0 ? gibibytes(host.memory) : "an unknown memory") + " available)";
+        if (FragmentIndex::gpuTestHooks_().no_host_index || !ProSEResources::hostIndexFits(fragments, peptides, host.spectra, host.memory))
+        {
+          ctx.fragment_index.abandonHost(); // (the searches of the files then do not count on it either)
+          return " The memory does not hold " + needs + ".";
+        }
+        host.threads = 1;
+#ifdef _OPENMP
+        host.threads = std::max(1, omp_get_max_threads() - omp_get_max_threads() / 8); // (the others feed the device)
+#endif
+        host.bytes = bytes;
+        host.fragments = fragments;
+        return " The cores index " + needs + " when that pays.";
+      };
+      // The searches of the files report each batch that the device has counted, with its @p share of the input
+      const auto batch_counted = [&](const double share)
+      {
+        const std::lock_guard<std::mutex> lock(host.m);
+        if (host.fragments == 0) { return; }
+        const auto now = std::chrono::steady_clock::now();
+        if (host.counted == 0.0)
+        {
+          host.first = now;
+          host.counted_first = share;
+        }
+        host.counted = std::min(1.0, host.counted + share);
+        // (from one second on: the first batches come slower, as the queries of all files in flight start)
+        const double seconds = std::chrono::duration<double>(now - host.first).count();
+        const double left = seconds < 1.0 ? 0.0 : (1.0 - host.counted) * seconds / std::max(1e-12, host.counted - host.counted_first);
+        if (!ProSEResources::hostIndexPays(left, host.fragments, host.threads) && !FragmentIndex::gpuTestHooks_().host_pays) { return; }
+        OPENMS_LOG_INFO << "[ProSE] The host indexes the fragments beside the GPU, which alone would need about " << std::lround(left) << " s for the rest of the search." << std::endl;
+        host.fragments = 0;
+        try { host.build = OmpRootThread([&host, &ctx]()
+        {
+          setThreadsOfHelper(host.threads);
+          StopWatch watch;
+          watch.start();
+          const auto fits = [&host, &ctx](const Size fragments) // (counted; the memory that is left now, with the spectra in it already)
+          {
+            const size_t memory = ProSEResources::availableMemory();
+            return ProSEResources::hostIndexFits(fragments, ctx.fragment_index.getPeptides().size(), host.spectra,
+                                                 memory > 0 ? std::min(host.memory, memory + host.spectra) : 0);
+          };
+          try { ctx.fragment_index.indexFragmentsOnHost(ctx.db, fits); }
+          catch (const std::exception& e)
+          {
+            OPENMS_LOG_WARN << "[ProSE] The fragments could not be indexed on the host beside the GPU, which searches alone: " << e.what() << std::endl;
+          }
+          if (!ctx.fragment_index.hostReady()) { ctx.fragment_index.abandonHost(); } // (the next searches do not count on it)
+          host.seconds = watch.getClockTime();
+        }, host.threads); }
+        catch (const std::exception& e) // (no thread)
+        {
+          OPENMS_LOG_WARN << "[ProSE] The fragments could not be indexed on the host beside the GPU, which searches alone: " << e.what() << std::endl;
+          ctx.fragment_index.abandonHost();
+          return;
+        }
+        if (FragmentIndex::gpuTestHooks_().host_pays && FragmentIndex::gpuTestHooks_().host_hold == 0) { host.build.join(); } // (test: no timing)
+      };
+      std::vector<double> share_of_file; // by the sizes of the files (the same if one is unknown)
+      if (host_beside)
+      {
+        for (const std::string& file : in_spectra_locations) { share_of_file.push_back(static_cast<double>(ProSEResources::spectraBound({file}, 1))); }
+        if (std::count(share_of_file.begin(), share_of_file.end(), 0.0) > 0) { std::fill(share_of_file.begin(), share_of_file.end(), 1.0); }
+        const double all = std::accumulate(share_of_file.begin(), share_of_file.end(), 0.0);
+        for (double& share : share_of_file) { share /= all; }
+      }
+      const auto file_counted = [&](const Size i) -> std::function<void(double)> // batch_counted_ of its search
+      {
+        if (!host_beside) { return {}; }
+        return [&batch_counted, share = share_of_file[i]](const double part) { batch_counted(part * share); };
+      };
+      auto prepare_context = [&](bool electron_ions, const std::function<const PeakMap*(Size)>& searched_spectra, const ProgressLogger& progress)
       {
         if (ctx_built && (ctx.electron_ions || !electron_ions)) { return; }
         StopWatch sw_idx; sw_idx.start();
+        end_host_build();
         if (ctx_built)
         {
-          startProgress(0, 1, "Building fragment index with c and z+1 ions...");
+          progress.startProgress(0, 1, "Building fragment index with c and z+1 ions...");
           ctx.fragment_index.clear();
-          buildFragmentIndex_(ctx, fragmentIndexParameters_(true), searched_spectra);
+          try { buildFragmentIndex_(ctx, fragmentIndexParameters_(true), searched_spectra); }
+          catch (const FragmentIndex::GPUMemoryTaken&)
+          {
+            progress.endProgress(); // (as below)
+            throw;
+          }
           ctx.electron_ions = true;
-          endProgress();
+          progress.endProgress();
         }
         else
         {
           // As prepareContext(fasta_db, electron_ions), but with the decoy strategy resolved above
           // instead of detecting the decoys of fasta_db a second time. If chunk_size was set but the
           // augmented DB fits in one chunk, full_db holds it already.
-          if (full_db.empty())
-          {
-            startProgress(0, 1, "Generate decoys...");
-            full_db = augment_db();
-            endProgress();
-          }
+          const Param index_parameters = fragmentIndexParameters_(electron_ions);
+          ctx.fragment_index.startGPUContext(index_parameters, one_part_by_total); // (next to the decoys and peptides)
+          make_full_db();
           ctx.db = std::move(full_db);
           ctx.decoy_string = strategy.decoy_string;
           ctx.decoy_is_prefix = strategy.is_prefix;
           ctx.have_decoys = strategy.have_decoys;
-          startProgress(0, 1, "Building fragment index...");
-          buildFragmentIndex_(ctx, fragmentIndexParameters_(electron_ions), searched_spectra);
+          progress.startProgress(0, 1, "Building fragment index...");
+          try { buildFragmentIndex_(ctx, index_parameters, searched_spectra); }
+          catch (const FragmentIndex::GPUMemoryTaken&)
+          {
+            progress.endProgress(); // (the search goes on: searchWithModificationAnalysis_())
+            throw;
+          }
           ctx.electron_ions = electron_ions;
-          endProgress();
+          progress.endProgress();
           reportDecoyParity_(ctx);
         }
         sw_idx.stop();
+        logPlan_(ctx.fragment_index, "the whole database", plan_host_index());
 
         // Shared report stats: index built once (and rebuilt at most once, with c and z+1 ions)
         // and reused across all files.
@@ -2603,28 +2458,37 @@ namespace OpenMS
         mfres.shared.seconds_index_build += sw_idx.getClockTime();
         // Those of the index searched: the rebuild of a single file's index can hold other peptides than the first build,
         // which is restricted to the spectra only if they were read in time.
-        mfres.shared.indexed_fragments = ctx.fragment_index.getNumFragments();
+        // (a search without fragments on the host: those of the GPU's index, if it built one)
+        const Size gpu_fragments = ctx.fragment_index.getNumGPUFragments();
+        mfres.shared.indexed_fragments = gpu_fragments > 0 ? gpu_fragments : ctx.fragment_index.getNumFragments();
+        mfres.shared.indexed_fragments_gpu = gpu_fragments > 0;
         mfres.shared.indexed_peptides = ctx.fragment_index.getPeptides().size();
         mfres.shared.peptide_mass_mode = ctx.fragment_index.isPeptideMassMode();
         if (ctx_built) { return; } // a rebuild: same database
         ctx_built = true;
-        // (counted by the resolved decoy marker, as in the chunk-major path)
-        mfres.shared.db_decoy_proteins = strategy.have_decoys ? countDecoyEntries_(ctx.db, strategy.decoy_string, strategy.is_prefix) : 0;
-        mfres.shared.db_target_proteins = ctx.db.size() - mfres.shared.db_decoy_proteins;
+        count_proteins();
       };
 
       mfres.per_file.reserve(in_spectra_files.size());
       // the consumer of the files' results (setFileResultConsumer()); waited for before the results change
       BackgroundConsumer file_results;
+      // Once a search took the GPU (hand_over, below), up to four results wait for the consumer (the idXML writer of
+      // ProSE), whose helpers get a twelfth of the threads (2 to 4) each, so that the search of a file no longer waits for
+      // the idXML of the file five before (the writer formats blocks of identifications in parallel and writes them in
+      // order: the same bytes with any number of threads). A consumer that allows it (setFileResultConsumer(): concurrent)
+      // gets two helpers, which take the queued results in order and consume two at a time. The queued results are those
+      // of per_file, kept to the end of the run anyway: the queue holds no more memory.
+      const int gpu_writer_threads = std::clamp(static_cast<int>(threads_started) / 12, 2, 4);
+      std::atomic<bool> hand_over{false}; // a search took the GPU (device_taken_): the last file in flight is the one waiting for it
 
       // rescore_reuse joint/static: the searches of the first reuse_files files defer their rescoring and FDR:PSM until
       // the models are trained on them (finishDeferredRescoring_()); with 'static', the later files are rescored with
       // these models in their search.
       const bool reuse_across_files = rescore_ && (reuse_mode_ == "joint" || reuse_mode_ == "static")
-                                      && in_spectra_files.size() > 1 && !isOpenSearchMode_();
-      if (rescore_ && (reuse_mode_ == "joint" || reuse_mode_ == "static") && in_spectra_files.size() > 1 && isOpenSearchMode_())
+                                      && in_spectra_files.size() > 1 && !isOpenSearchMode_() && !parts;
+      if (rescore_ && (reuse_mode_ == "joint" || reuse_mode_ == "static") && (parts || (in_spectra_files.size() > 1 && isOpenSearchMode_())))
       {
-        OPENMS_LOG_WARN << "[ProSE] rescore_reuse:mode " << reuse_mode_ << " needs a closed search: every file is rescored "
+        OPENMS_LOG_WARN << "[ProSE] rescore_reuse:mode " << reuse_mode_ << " needs " << (parts ? "an unchunked" : "a closed") << " search: every file is rescored "
                         << "by Percolator trained on it ('per_file')." << std::endl;
       }
       const Size reuse_files = !reuse_across_files ? 0
@@ -2633,7 +2497,7 @@ namespace OpenMS
       std::vector<Size> reuse_deferred;
       reuse_model_.reset();
       // the state of this search is not left behind, whichever way it ends
-      const OnScopeExit reset_reuse([this]() { reuse_defer_ = false; reuse_model_.reset(); reuse_file_index_ = 0; });
+      const OnScopeExit reset_reuse([this]() { reuse_defer_ = false; reuse_model_.reset(); file_index_ = 0; });
 
       // While the first file is read: build the index, as search(file) does without c and z+1 ions
       // unless the spectra are read already or the file names an electron-based activation early on.
@@ -2668,7 +2532,7 @@ namespace OpenMS
               return &first_spectra;
             };
           }
-          prepare_context(false, searched_spectra);
+          prepare_context(false, searched_spectra, *this);
         }
       };
 
@@ -2698,7 +2562,13 @@ namespace OpenMS
         algo.inference_only_peptide_ids_ = PeptideIdentificationList();
 
         if (!result.protein_ids.empty())
+        {
           result.protein_ids[0].setPrimaryMSRunPath({in_spectra}, spectra);
+          // the database path, as the file-path overload sets it after the search (the same string, set again there):
+          // the consumer writes the run as it is, without a copy to set it on; every searched file has it, so the
+          // pooled runs (poolSearchedFiles_(), SearchParameters::mergeable()) still agree in it
+          if (in_db != nullptr) { result.protein_ids[0].getSearchParameters().db = *in_db; }
+        }
 
         if (result.is_open_search)
         {
@@ -2729,7 +2599,7 @@ namespace OpenMS
             // output after this use parallel regions of their own)
             release->thread = std::thread([to_release = std::move(spectra), threads = std::max(1, omp_get_max_threads() / 4)]() mutable
             {
-              omp_set_num_threads(threads);
+              setThreadsOfHelper(threads);
               freeInParallel(to_release);
             });
             released_hits_ = std::move(release);
@@ -2740,18 +2610,27 @@ namespace OpenMS
 #endif
         if (!released_later) { freeInParallel(spectra); }
         // after the last file, the database the index was built from
-        if (i + 1 == in_spectra_files.size()) { freeInParallel(ctx.db); }
+        if (i + 1 == in_spectra_files.size())
+        {
+          end_host_build(); // (it reads the database)
+          freeInParallel(ctx.db);
+        }
 
         if (algo.reuse_defer_) { reuse_deferred.push_back(mfres.per_file.size()); }
         mfres.per_file.push_back(std::move(result));
         // (per_file holds all files' places, reserved above: the consumer's result stays where it is)
         // (with pool_rescoring_, a file that Percolator did not rescore on its own, or whose own model it rejected, may
         // still change: rescoreFilesTogether_())
-        if (file_result_consumer_ && !algo.reuse_defer_ && i + 1 < in_spectra_files.size()
+        if (file_result_consumer_ && (*results_given_)[i] == nullptr && !algo.reuse_defer_ && i + 1 < in_spectra_files.size()
             && mfres.per_file.back().exit_code == ExitCodes::EXECUTION_OK
             && (!pool_rescoring_ || !needsFallbackRescoring_(mfres.per_file.back().percolator)))
         {
-          file_results.start(file_result_consumer_, i, mfres.per_file.back());
+          (*results_given_)[i] = std::make_shared<const CalibrationResult_>(algo.last_calibration_result_);
+          if (hand_over)
+          {
+            file_results.start(file_result_consumer_, i, mfres.per_file.back(), gpu_writer_threads, 4, file_result_consumer_concurrent_ ? 2 : 1);
+          }
+          else { file_results.start(file_result_consumer_, i, mfres.per_file.back(), parts ? 2 : 0); } // (parts: no reader borrows threads)
         }
       };
 
@@ -2759,61 +2638,291 @@ namespace OpenMS
       // post-processed (protein mapping, Percolator, FDR) on its own thread with a quarter of the threads (at least the 9
       // Percolator trains on), which come on top of those of the search; one post-processing at a time. Each search runs
       // on a copy of this instance, which holds the members a search writes (a logger set with setLogger() gets the
-      // progress of the files, not that of their searches). A deferred read of the next file (read_next()) starts when
-      // its spectra are taken then, next to the post-processing. From 12 threads on (below, the post-processing would
-      // take most of them), not with low_memory (two files in memory), and only where each thread has its own OpenMP
-      // thread count.
+      // progress of the files, not that of their searches). From 12 threads on (below, the post-processing would take
+      // most of them), not with low_memory (several files in memory). Where OpenMP keeps one number of threads for the
+      // process (MSVC), every team has that number (setThreadsOfHelper()).
 #ifdef _OPENMP
-      const int search_threads = static_cast<int>(threads_started); // (the first file's read may have borrowed threads of this thread)
-      const int back_threads = std::max(9, search_threads / 4);
 #if _OPENMP >= 201307
       const bool unbound = omp_get_proc_bind() == omp_proc_bind_false;
 #else
       const bool unbound = true;
 #endif
-      const bool overlap_files = unbound // (not limited to spare CPUs: pinned to as many CPUs as threads, the overlap measured 1-9 % faster)
-                                 && !reuse_across_files && !chimericSearch_() && !peptdeep_enable_ && in_spectra_files.size() > 1
-                                 && threads_started >= 12 && !SysInfo::ompThreadCountIsGlobal() && !param_.getValue("low_memory").toBool();
+      overlap_files = unbound // (not limited to spare CPUs: pinned to as many CPUs as threads, the overlap is faster, too)
+                      && !reuse_across_files && !chimericSearch_() && in_spectra_files.size() > 1
+                      && !param_.getValue("low_memory").toBool();
+      // (no Percolator before the last part: on a GPU also with fewer threads, measured with 4 and 8: 10 % less time; the CPU took 10 % more)
+      overlap_in_parts = overlap_files && threads_started >= (parts_on_gpu ? 4 : 12);
+      overlap_files = overlap_files && threads_started >= 12;
+      mfres.shared.files_overlapped = overlap_files;
+      // Several files in flight: file i is post-processed while file i + 1 finishes its search (protein mapping),
+      // file i + 2 scores its spectra and file i + 3 already starts: once i + 2 has the GPU (device_taken_), so that the
+      // spectra of i + 3 are preprocessed while the GPU counts those of i + 2. Without that hand-over (CPU index, open
+      // search) at most three: file i + 2 starts after the scoring of i + 1 (index_kept_). The next file waits for
+      // front_done_ instead where it changes the index itself (a rebuild with c and z+1 ions) or releases it (the last
+      // file). Once a search handed the GPU over, where the searches wait for the CPUs and the GPU idles: more files
+      // in flight, and the last file starts as the others (late release: its search waits for the files before only
+      // before it releases the index). Each file in flight holds its spectra and PSMs, so the memory limits them (see
+      // ProSEResources::filesInFlight()); the outputs do not depend on the files in flight.
+      // Post-processing in file order (Percolator keeps process-wide state): only Percolator's core (rescore() and the
+      // release of its state, PercolatorSerialSection) waits for the core of the file before to have entered (its PIN
+      // column names registered), so that the cores of several files run at once (Percolator.cpp shares the process-wide
+      // state between them; each core's results are those of a core on its own); the write-back after it (with the trim,
+      // the peptide-level q-values and the mark) waits for that of the file before, and so does a core that registers a
+      // new PIN column name. The parts before the rescoring (postProcessHits_, protein mapping, ion priors, PIN features)
+      // and after it (FDR, peak annotations, statistics) run next to the post-processing of the other files. The reuse
+      // models and RESET keep the whole rescoring in file order (from post_serial_ to post_serial_end_). So the meta
+      // value names come in the order of a run one file at a time; their registration order is the order of the
+      // UserParams in the idXML. The first file is post-processed and its result taken on its own. If names are
+      // registered outside the rescorings in file order while a part outside them may run next to the post-processing of
+      // another file (the registry guard, Internal::countMetaNamesOfThread()), the files after it are post-processed one
+      // at a time. A file that Percolator did not rescore, and the first one it rescored, keep their rescoring in file
+      // order to the end of their post-processing, so that the names they register after it (e.g. FalseDiscoveryRate's
+      // "ln(hyperscore)_score" of a run that is not rescored) come in that order as well. Without a rescoring per file
+      // (no rescoring, FDR:PSM_scope pooled), one post-processing at a time.
+      // Counts the points below that searches reach: the main thread waits for the next one. (No std::atomic::wait(): libstdc++ 13 can
+      // lose its wake-up, see FragmentIndex::buildImpl_().)
+      struct Steps
+      {
+        void add()
+        {
+          {
+            const std::lock_guard<std::mutex> lock(m);
+            ++reached;
+          }
+          changed.notify_all();
+        }
+        unsigned count()
+        {
+          const std::lock_guard<std::mutex> lock(m);
+          return reached;
+        }
+        void wait(const unsigned seen)
+        {
+          std::unique_lock<std::mutex> lock(m);
+          changed.wait(lock, [this, seen]() { return reached != seen; });
+        }
+        std::mutex m;
+        std::condition_variable changed;
+        unsigned reached = 0;
+      };
+      static Steps steps;
       struct InFlight
       {
         Size i = 0;
         SearchResult result;
         PeakMap spectra;
         std::unique_ptr<ProSEAlgorithm> algo;
-        std::promise<void> front;
-        std::promise<bool> go; // the post-processing of the file before has ended (Percolator keeps global state)
-        bool reached_point = false; // the search reached front_done_ (written before front is set)
+        std::promise<void> kept, front; // device_taken_ or index_kept_, front_done_ reached
+        std::shared_future<void> kept_done, front_done;
+        std::optional<Order::Turn> turn; // its place in the file order (of its thread, from its start to its end)
+        std::atomic<bool> reached_point{false}; // the search reached front_done_
+        std::atomic<bool> on_device{false}; // its scoring has the GPU (from device_taken_ to index_kept_)
+        bool one_at_a_time = false; // post-processed after the end of the file before (the guard fired)
+        bool checking = false; // the registry guard watches a part outside the rescoring that began with
+        UInt registry_size = 0; // this number of registered meta value names
+        UInt names_counted = 0; // and this count of names registered in the rescorings in file order
         std::exception_ptr error;
-        std::thread thread;
-        void letGo(bool proceed = true) { try { go.set_value(proceed); } catch (const std::future_error&) {} }
-        ~InFlight() { letGo(false); if (thread.joinable()) { thread.join(); } }
-      };
-      mfres.shared.files_overlapped = overlap_files;
-      if (overlap_files) { OPENMS_LOG_INFO << "[ProSE] The post-processing of a file runs next to the search of the next one, with " << back_threads << " threads." << std::endl; }
-      std::unique_ptr<InFlight> pending;
-      // (next: the file whose post-processing may start once that of the pending one has ended)
-      const auto finish_pending = [&](InFlight* next)
-      {
-        pending->thread.join();
-        if (pending->error) { std::rethrow_exception(pending->error); }
-        finish_file(pending->i, pending->result, pending->spectra, *pending->algo);
-        if (next) { next->letGo(); }
-        if (pending->algo->released_hits_) { released_hits_ = std::move(pending->algo->released_hits_); } // (joins the one before)
-        pending.reset();
-      };
-      // An exception on this thread (e.g. an unreadable next file) after the pending file was let go: finish that file
-      // first, as the sequential search would have, instead of dropping its finished result with it.
-      const OnScopeExit finish_pending_on_error([&finish_pending, &pending, exceptions = std::uncaught_exceptions()]()
-      {
-        if (std::uncaught_exceptions() > exceptions && pending && pending->thread.joinable())
+        OmpRootThread thread; // (runs OpenMP tasks: with libomp a thread that never ends, see OmpRootThread)
+        InFlight() : kept_done(kept.get_future().share()), front_done(front.get_future().share()) {}
+        static void set(std::promise<void>& p)
         {
-          try { finish_pending(nullptr); } catch (...) {} // (the exception in flight is the one reported)
+          try { p.set_value(); }
+          catch (const std::future_error&) {}
+          steps.add();
+        }
+        ~InFlight() { if (thread.joinable()) { thread.join(); } }
+      };
+      const int search_threads = static_cast<int>(threads_started); // (the first file's read may have borrowed threads of this thread)
+      const int back_threads = std::max(9, search_threads / 4);
+      const bool serial_rescoring = rescore_ && !pooled_psm_fdr_;
+      // The OpenMP threads of Percolator's core in file order, where more than those of the rest of the post-processing:
+      // half the search threads (24 of 48) for a rescoring of at least 150,000 PSMs. From there a fold's training set (two
+      // of Percolator's 3 folds: two thirds of the rows) passes the 100,000 rows from which the cross-validation's row
+      // loops are taskloops, and its SVM rows (decoys and selected targets) Newton's 8 blocks of 8192 rows (57,344, its
+      // taskloop). Below about 86,000 rows neither, so the core runs at most 9 solves at a time (3 folds x 3 Cneg) and its
+      // sorts and row loops: the threads of the post-processing cover that.
+      const int core_threads = serial_rescoring ? std::max(back_threads, search_threads / 2) : 0;
+      if (overlap_files)
+      {
+        OPENMS_LOG_INFO << "[ProSE] The post-processing of a file runs next to the search of the next one, with " << back_threads << " threads"
+                        << "; a file's search starts once the one before has the GPU or has scored its spectra." << std::endl;
+      }
+      // The file order of the post-processing (one at a time without a rescoring per file, and for the later files once the
+      // registry guard fired)
+      Order order;
+      order.one_at_a_time = !serial_rescoring;
+      // the start and the end of a part outside the rescoring that may run next to the post-processing of another file
+      const auto open_check = [serial_rescoring](InFlight& job)
+      {
+        job.checking = serial_rescoring && !job.one_at_a_time;
+        if (job.checking) { std::tie(job.registry_size, job.names_counted) = Internal::metaNameCounts(); }
+      };
+      const auto close_check = [&order, &in_spectra_files](InFlight& job)
+      {
+        if (!job.checking) { return; }
+        job.checking = false;
+        // (less the names registered in the rescorings in file order meanwhile, which keep that order)
+        UInt registered = 0, counted = 0;
+        std::tie(registered, counted) = Internal::metaNameCounts();
+        const UInt outside = (registered - job.registry_size) - (counted - job.names_counted);
+        if (outside > 0 && !order.one_at_a_time.exchange(true))
+        {
+          std::string names; // (indices are given in order)
+          for (UInt index = job.registry_size; index < registered; ++index)
+          {
+            names += (names.empty() ? "" : ", ") + MetaInfoInterface::metaRegistry().getName(index);
+          }
+          OPENMS_LOG_WARN << "[ProSE] Meta value names were registered (" << names << ", " << outside << " of them outside the "
+                          << "rescorings in file order) while the post-processing of " << in_spectra_files[job.i] << " ran next to "
+                          << "that of another file, which can change the order of the UserParams in the idXML; the files after it are "
+                          << "post-processed one at a time." << std::endl;
+        }
+      };
+      std::deque<std::unique_ptr<InFlight>> in_flight; // in file order
+      // The first file's result is taken (finish_file(), which registers the names of its run's meta values, e.g.
+      // spectra_data) before the others are post-processed. After in_flight, so that a search that waits for it goes on if
+      // this scope is left before.
+      const OnScopeExit all_taken([&order]() { order.pass(order.taken, std::numeric_limits<Size>::max() - 1); });
+      const auto finish_oldest = [&]()
+      {
+        InFlight& job = *in_flight.front();
+        job.thread.join();
+        if (job.error) { std::rethrow_exception(job.error); }
+        // a first file without PSMs has not registered the names of the post-processing, which the next files would then
+        // register next to each other: all files one at a time (before they may start, see front_done_)
+        const bool first_without_psms = serial_rescoring && job.i == 0 && (!job.reached_point || job.result.peptide_ids.empty());
+        finish_file(job.i, job.result, job.spectra, *job.algo);
+        if (first_without_psms && !order.one_at_a_time.exchange(true))
+        {
+          OPENMS_LOG_WARN << "[ProSE] " << in_spectra_files[0] << " has no PSMs; the files after it are post-processed one at a time." << std::endl;
+        }
+        if (job.i == 0)
+        {
+          // if its calibration failed, a later file would register these names next to the post-processing of others, and
+          // the files after that would be post-processed one at a time
+          if (serial_rescoring && calibration_enabled_ && !isOpenSearchMode_()) { registerCalibrationNames_(); }
+        }
+        order.pass(order.taken, job.i);
+        if (job.algo->released_hits_) { released_hits_ = std::move(job.algo->released_hits_); } // (joins the one before)
+        in_flight.pop_front();
+      };
+      // the files whose work has ended, in order; also those that ended or failed before their point (reported first)
+      const auto finish_ended = [&]()
+      {
+        const auto ended = [&order](const InFlight& job) { const std::lock_guard<std::mutex> lock(order.m); return order.ended > job.i; };
+        while (!in_flight.empty() && ended(*in_flight.front())) { finish_oldest(); }
+      };
+      // An exception on this thread (e.g. an unreadable next file) while files are in flight: finish them first, in file
+      // order up to the first that failed, as the sequential search would have, instead of dropping their finished results
+      const OnScopeExit finish_in_flight_on_error([&finish_oldest, &in_flight, exceptions = std::uncaught_exceptions()]()
+      {
+        if (std::uncaught_exceptions() > exceptions)
+        {
+          try { while (!in_flight.empty()) { finish_oldest(); } } catch (...) {} // (the exception in flight is the one reported)
         }
       });
 #endif
+      ProSEResources::FilesInFlight limits; // (set with the first file, whose spectra are measured)
+      size_t largest_spectra = 0; // (overlap_files) the bytes of the spectra of the largest file, estimated from the first one
+      std::vector<size_t> spectra_bytes(in_spectra_files.size()); // (as well) those of each file
+      // How many files fit once the index is built: less memory is left, but the files read meanwhile are in it already
+      // (and a host index beside the device is still to come)
+      const auto files_after_build = [&]() { return ProSEResources::filesInMemory(largest_spectra, host.bytes, reads_ahead ? reads_ahead->bytes() : 0); };
+      const auto limit_files = [&](const Size files)
+      {
+        limits = ProSEResources::filesInFlight(files, threads_started, startable);
+        if (reads_ahead) { reads_ahead->setWindow(limits.read_ahead); }
+        else { limits.read_ahead = std::min<Size>(limits.read_ahead, 1); } // (one read after the other)
+      };
+#ifdef _OPENMP
+      // the build of the index next to the first files (below); joined before anything it uses goes
+      Size files_with_index = 0; // files_after_build()
+      std::promise<void> context_built;
+      const std::shared_future<void> context_ready = context_built.get_future().share();
+      OmpRootThread index_build;
+      const OnScopeExit join_index_build([&index_build]() { if (index_build.joinable()) { index_build.join(); } });
+#endif
+      // The spectra of the files, from those of the first one and the sizes of the files: an mzPeak file is about 5
+      // times smaller than the mzML file; at least half the size as mzML, should this file have few MS2 spectra
+      const auto estimate_spectra = [&](const PeakMap& spectra)
+      {
+        const size_t first_spectra_bytes = ProSEResources::spectraMemory(spectra);
+        size_t first = 0;
+        for (Size f = 0; f < in_spectra_locations.size(); ++f)
+        {
+          size_t bytes = ProSEResources::inputBytes(in_spectra_locations[f]); // (a folder, Bruker .d: its files; 0: unknown)
+          if (FileHandler::getTypeByFileName(in_spectra_files[f]) == FileTypes::MZPEAK) { bytes *= 5; }
+          if (f == 0) { first = bytes; }
+          const double scale = first > 0 && bytes > 0 ? double(bytes) / double(first) : 1.0;
+          spectra_bytes[f] = std::max(size_t(double(first_spectra_bytes) * scale), bytes / 2);
+        }
+        largest_spectra = *std::max_element(spectra_bytes.begin(), spectra_bytes.end());
+      };
+      // Several reads at a time, of the files from @p first up to @p end
+      const auto start_reads = [&](const Size first, const Size end, const Size window)
+      {
+        std::vector<Size> files;
+        for (Size f = first; f < end; ++f) { if (reads_in_background(f)) { files.push_back(f); } }
+        // (each read with a share of the threads; two at a time with a quarter together, as a single one)
+        const int share = std::clamp(static_cast<int>(threads_started / (limits.reads > 2 ? limits.reads : 8)), 1, 8);
+        if (!files.empty()) { reads_ahead.emplace(std::move(files), in_spectra_locations, static_cast<int>(limits.reads), window, share, chimericSearch_()); }
+      };
+      // With a database in parts: the search of the files from @p first on against all parts but the last one, of as many as the
+      // memory holds (their spectra and candidates stay there between the parts). Returns the end of these files.
+      size_t memory_to_leave = 0, bytes_of_first_files = 0; // (memory_to_leave: without parts, the reserve at the start)
+      const auto search_parts = [&](const Size first)
+      {
+        const auto read = [&](const Size i)
+        {
+          OPENMS_LOG_INFO << "[ProSE] Loading " << in_spectra_files[i] << std::endl;
+          return i == 0 && next_spectra.valid() ? next_spectra.get()
+                 : reads_ahead && reads_ahead->next(i) ? reads_ahead->take()
+                 : loadMS2Spectra(in_spectra_locations[i], readerThreads(false), nullptr, 0, chimericSearch_());
+        };
+        PeakMap first_file = read(first);
+        if (first == 0)
+        {
+          read_in_background = false; // (the files are read here)
+          estimate_spectra(first_file);
+          const Size fit = ProSEResources::filesInMemory(largest_spectra, index_memory); // (0: unknown)
+          limits = ProSEResources::filesInFlight(fit > 0 ? std::min(fit, in_spectra_files.size()) : in_spectra_files.size(), threads_started, startable);
+          // (the searches wait for the first index: meanwhile the files are read, as many as take an eighth of the memory)
+          if (overlap_in_parts && limits.reads > 1) { start_reads(1, in_spectra_files.size(), std::max(limits.read_ahead, fit / 4)); }
+        }
+        // Each with a third of the threads (where the CPU searches: DatabaseParts_::eachFile_())
+        const Size at_a_time = overlap_in_parts ? std::min(limits.most, parts_on_gpu ? std::max<Size>(3, limits.most / 2) : 3) : 1;
+        if (first == 0) { memory_to_leave = ProSEResources::reserve(ProSEResources::availableMemory()) + (limits.reads + at_a_time) * largest_spectra; }
+        // What is available now decides: how much a file keeps is known only once it is prepared. Later on, the memory of the files
+        // before is free for this process but not always counted as available: those files take as much as the first ones did, less
+        // what the results of the files before keep (about 2 kB per PSM; a file takes about twice its spectra)
+        size_t kept = 0;
+        for (const SearchResult& result : mfres.per_file)
+        {
+          kept += 2048 * (result.peptide_ids.size() + result.pre_fdr_peptide_ids.size() + result.inference_only_peptide_ids.size());
+        }
+        const Size end = parts->search(first, [&](const Size i) { return i == first ? std::move(first_file) : read(i); }, [&](const Size i)
+        {
+          const size_t to_come = parts->indexed() ? 0 : index_memory; // (asked first: once it is there, the memory is without it)
+          const size_t memory = ProSEResources::availableMemory(); // (0: unknown)
+          const size_t bytes = std::accumulate(spectra_bytes.begin() + first, spectra_bytes.begin() + i + 1, size_t(0));
+          return filesPerGroup_() > 0 ? i - first < filesPerGroup_() : memory == 0 || bytes + kept / 2 <= bytes_of_first_files
+                 || memory > memory_to_leave + to_come + parts->listsToCome();
+        }, at_a_time);
+        if (first == 0) { bytes_of_first_files = std::accumulate(spectra_bytes.begin(), spectra_bytes.begin() + end, size_t(0)); }
+        return end;
+      };
+      Size parts_end = 0; // the files before it have been searched against the other parts
       for (Size i = 0; i < in_spectra_files.size(); ++i)
       {
         const std::string& in_spectra = in_spectra_files[i];
+        const bool last = i + 1 == in_spectra_files.size();
+        if (parts && i == parts_end)
+        {
+#ifdef _OPENMP
+          while (!in_flight.empty()) { finish_oldest(); } // (they use the index and hold their spectra)
+#endif
+          parts_end = search_parts(i);
+        }
 
         // One progress step per input file, identified by its label, so that a progress display can tell which file
         // is searched. It ends with this iteration, whichever way it is left: the end, the continue of a failed
@@ -2825,7 +2934,7 @@ namespace OpenMS
           reuse_deferred.clear();
         }
         reuse_defer_ = reuse_across_files && i < reuse_files;
-        reuse_file_index_ = i;
+        file_index_ = i;
 
         startProgress(0, 1, "Searching " + File::basename(in_spectra) + " (" + StringUtils::toStr(i + 1) + " of "
                                 + StringUtils::toStr(in_spectra_files.size()) + ")...");
@@ -2834,21 +2943,103 @@ namespace OpenMS
         OPENMS_LOG_INFO << "[ProSE] [" << (i + 1) << "/" << in_spectra_files.size()
                         << "] Searching " << in_spectra << std::endl;
 
-        if (i == 0) { build_index_while_first_file_is_read(); }
+        if (i == 0)
+        {
+          build_index_while_first_file_is_read();
+        }
+#ifdef _OPENMP
+        // before this file's spectra are taken and the next read starts, so that no more files are in memory than fit
+        while (!in_flight.empty() && in_flight.size() >= (hand_over || index_build.joinable() ? limits.most : std::min<Size>(3, limits.most))) { finish_oldest(); }
+        // The results of all files stay in memory: where less is left than the reserve of the start and what this file takes, fewer
+        // files are in flight and read ahead (two at least: the memory of a file that ended is not always counted as available)
+        if (i > 0 && overlap_files && !parts && !index_build.joinable())
+        {
+          const auto low = [needed = memory_to_leave + 3 * spectra_bytes[i]]()
+          {
+            const size_t memory = ProSEResources::availableMemory();
+            return memory > 0 && memory < needed;
+          };
+          const bool fewer = low();
+          while (in_flight.size() > 2 && low()) { finish_oldest(); }
+          if (reads_ahead) { reads_ahead->setWindow(fewer ? std::min<Size>(limits.read_ahead, 1) : limits.read_ahead); }
+        }
+#endif
 
-        PeakMap spectra = first_spectra_taken ? std::move(first_spectra)
-                          : next_spectra.valid() ? next_spectra.get() : loadMS2Spectra(in_spectra_locations[i], readerThreads(false), nullptr, 0, chimericSearch_());
+        if (parts) { in_parts_ = parts->take(i); }
+        const OnScopeExit file_handed_over([this]() { in_parts_.reset(); }); // (to its search)
+        PeakMap spectra = parts ? std::move(in_parts_->spectra)
+                          : first_spectra_taken ? std::move(first_spectra)
+                          : next_spectra.valid() ? next_spectra.get()
+                          : reads_ahead && reads_ahead->next(i) ? reads_ahead->take()
+                          : loadMS2Spectra(in_spectra_locations[i], readerThreads(false), nullptr, 0, chimericSearch_());
         first_spectra_taken = false;
-        read_next(i + 1);
         std::function<const PeakMap*(Size)> searched_spectra;
         if (restrict_index) { searched_spectra = [&spectra](Size) { return &spectra; }; }
-        prepare_context(countElectronActivated_(spectra) > 0, searched_spectra);
+        const bool electron_ions = countElectronActivated_(spectra) > 0;
+        if (i == 0 && overlap_files && !parts) // (parts: search_parts())
+        {
+          estimate_spectra(spectra);
+          memory_to_leave = ProSEResources::reserve(ProSEResources::availableMemory());
+          limits = ProSEResources::filesInFlight(ProSEResources::filesInMemory(largest_spectra, ctx_built ? host.bytes : index_memory), threads_started, startable);
+        }
+        // Next to the build of the index only with plenty of memory: on Metal that of the GPU's index is not in it yet
+        const bool read_after_build = i == 0 && overlap_files && limits.read_ahead < 2;
+        if (!read_after_build && limits.read_ahead > 0)
+        {
+          if (i == 0 && overlap_files && in_spectra_files.size() > 2 && limits.reads > 1 && read_in_background) { start_reads(1, in_spectra_files.size(), limits.read_ahead); }
+          read_next(i + 1);
+        }
+#ifdef _OPENMP
+        if (index_build.joinable() && (electron_ions || context_ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready))
+        {
+          index_build.join();
+          context_ready.get(); // (rethrows what the build threw)
+          limit_files(files_with_index);
+        }
+        const bool late_release = hand_over; // (read once for this file, see above)
+        // a rebuild of the index (prepare_context()) or its release after this file's scoring: the files before are done
+        // with it (each of them: the protein mapping of one may outlast the GPU query of the next). With late release, the
+        // release waits for them in search() (before_index_release_).
+        if ((last && !late_release) || (electron_ions && !ctx.electron_ions))
+        {
+          for (const auto& f : in_flight) { f->front_done.wait(); }
+        }
+        // With reads ahead, the index is built on a thread of its own: the files read meanwhile start and are preprocessed, so that
+        // the GPU has work as soon as the index is there
+        if (i == 0 && reads_ahead && !ctx_built)
+        {
+          make_full_db(); // (here: it sets values of this instance, which the searches below copy, see buildDecoyAugmentedDB_())
+          index_build = OmpRootThread([progress = ProgressLogger(*this), electron_ions, search_threads, threads_started, &prepare_context, &context_built,
+                                       &files_after_build, &files_with_index, &reads_ahead]()
+          {
+            setThreadsOfHelper(search_threads);
+            try
+            {
+              prepare_context(electron_ions, {}, progress);
+              // here, while no search goes on that frees the spectra of its file
+              files_with_index = files_after_build();
+              reads_ahead->setWindow(ProSEResources::filesInFlight(files_with_index, threads_started).read_ahead);
+              context_built.set_value();
+            }
+            catch (...) { context_built.set_exception(std::current_exception()); }
+          }, search_threads);
+        }
+        if (!index_build.joinable())
+#endif
+        {
+          prepare_context(electron_ions, searched_spectra, *this);
+          if (i == 0 && overlap_files && !parts)
+          {
+            limit_files(files_after_build());
+            if (read_after_build && limits.read_ahead > 0) { read_next(i + 1); }
+          }
+        }
 
         SearchResult result;
         result.is_open_search = isOpenSearchMode_();
         // No file after this one: search() releases the index right after scoring (in parallel, and
         // before the post-processing allocates) instead of the context's destructor at the end.
-        ctx.release_fragment_index_after_scoring = i + 1 == in_spectra_files.size();
+        if (last) { ctx.release_fragment_index_after_scoring = true; } // (not written while a file before may read it)
         reset_run_name_ = in_spectra_files[i]; // names the RESET stem table of the run (reset:stem_table a directory)
 #ifdef _OPENMP
         if (overlap_files)
@@ -2860,42 +3051,211 @@ namespace OpenMS
           job->spectra = std::move(spectra);
           job->algo = std::make_unique<ProSEAlgorithm>(*this);
           job->algo->released_hits_.reset(); // (this instance's, kept here)
-          const bool last = i + 1 == in_spectra_files.size();
+          if (index_build.joinable())
+          {
+            job->algo->context_ready_ = [context_ready, search_threads, &ctx, scored_before = in_flight.empty() ? std::shared_future<void>() : in_flight.back()->kept_done]()
+            {
+              context_ready.get();
+              if (ctx.fragment_index.searchesOnGPU()) { return; }
+              // no GPU: the CPU scores the spectra of one file after the other, with all threads
+              if (scored_before.valid()) { scored_before.wait(); }
+              setThreadsOfHelper(search_threads);
+            };
+          }
+          job->algo->batch_counted_ = file_counted(i);
           InFlight* j = job.get();
-          j->algo->front_done_ = [j, last, back_threads, go = j->go.get_future().share()]()
+          // With many files on the GPU, all loops of a search have the same number of threads (but for those of its core of
+          // Percolator): libgomp ends the threads that a smaller team leaves out, and a larger one starts them again, one by
+          // one, each waiting for the lock of the address space. The last searches, next to fewer and fewer others, take all.
+          // libomp (see OmpRootThread) keeps the threads that a smaller team leaves out: there, smaller teams only cost time,
+          // so they are for a limited number of threads alone.
+#ifdef KMP_VERSION_MAJOR
+          const bool small_teams = limits.few_threads;
+#else
+          const bool small_teams = limits.few_threads || ((reads_ahead || parts) && i + 3 < in_spectra_files.size());
+#endif
+          const bool cpu_index = !index_build.joinable() && !ctx.fragment_index.searchesOnGPU(); // (also after the GPU was given up)
+          const bool constant_team = small_teams && !cpu_index && (index_build.joinable() || ctx.fragment_index.isWithoutFragments());
+          const int team = constant_team ? std::max(1, search_threads / 3) : 0; // (half of them is as fast, but takes more threads)
+          job->algo->constant_team_ = team > 0;
+          const int gpu_threads = team > 0 ? team : search_threads, post_threads = team > 0 ? team : back_threads;
+          const bool starts_early = !last || late_release; // starts once the file before has the GPU or has scored its spectra
+          if (starts_early)
           {
-            if (!last) { omp_set_num_threads(back_threads); }
+            // (device_taken_ also gives a file that waited for the GPU its threads back, see below)
+            j->algo->device_taken_ = [j, gpu_threads, &hand_over]() { setThreadsOfHelper(gpu_threads); j->on_device = true; hand_over = true; InFlight::set(j->kept); };
+            j->algo->index_kept_ = [j]() { j->on_device = false; InFlight::set(j->kept); };
+          }
+          if (last)
+          {
+            std::vector<std::shared_future<void>> index_users;
+            if (late_release) { for (const auto& f : in_flight) { index_users.push_back(f->front_done); } }
+            j->algo->before_index_release_ = [index_users, &end_host_build]()
+            {
+              for (const auto& f : index_users) { f.wait(); }
+              end_host_build();
+            };
+          }
+          // A file that waits for the GPU of the file before is preprocessed with a third of the threads (16 of 48): next
+          // to the scoring of that file on all threads and a post-processing, all threads would oversubscribe the CPUs.
+          // (files_ahead > 1: also a file started while one before has not reached kept yet, see below)
+          // On the CPU a file that starts early would keep its third of the threads, as no device_taken_ gives it the others
+          // (two such files leave 6 of 16 cores idle): there one file after the other scores its spectra, with all threads.
+          const Size files_ahead = cpu_index ? 1 : limits.ahead;
+          const bool before_busy = files_ahead > 1
+                                   ? std::any_of(in_flight.begin(), in_flight.end(), [](const std::unique_ptr<InFlight>& f)
+                                       { return f->on_device || f->kept_done.wait_for(std::chrono::seconds(0)) != std::future_status::ready; })
+                                   : !in_flight.empty() && in_flight.back()->on_device;
+          const int start_threads = team > 0 ? team : starts_early && before_busy ? std::max(1, search_threads / 3) : search_threads;
+          // the post-processing waits for the first file's result (order.taken), the rescoring for that of the file before:
+          // its core for the core of the file before to have entered (order.entered), the write-back for its write-back
+          // (order.applied)
+          const bool alone = last || limits.most == 1; // no search runs next to the post-processing: it keeps the threads
+          j->algo->front_done_ = [j, alone, post_threads, &order, &open_check]()
+          {
+            if (!alone) { setThreadsOfHelper(post_threads); }
             j->reached_point = true;
-            j->front.set_value();
-            if (!go.get()) throw Exception::IllegalArgument(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, "Previous file failed, cancelling post-processing");
+            InFlight::set(j->kept);
+            InFlight::set(j->front);
+            if (j->i > 0) { order.await(order.taken, 1); }
+            if (order.one_at_a_time) // one post-processing at a time (see above)
+            {
+              j->one_at_a_time = true;
+              order.await(order.ended, j->i);
+            }
+            if (j->i > 0) { open_check(*j); }
           };
-          std::future<void> front_done = j->front.get_future();
-          j->thread = std::thread([j, &ctx, search_threads]()
+          if (serial_rescoring)
           {
-            omp_set_num_threads(search_threads);
+            j->algo->post_core_threads_ = team > 0 ? 0 : core_threads;
+            j->algo->post_core_min_rows_ = 150000;
+            // names: nullptr for the whole rescoring, else the PIN column names of Percolator's core
+            j->algo->post_serial_ = [j, &order, &close_check](const StringList* names)
+            {
+              close_check(*j);
+              if (names != nullptr) { order.await(order.entered, j->i); }
+              // the whole rescoring, or a PIN column name registered for the first time: also after the write-back of the
+              // file before (its names first)
+              const MetaInfoRegistry& registry = MetaInfoInterface::metaRegistry();
+              if (names == nullptr || std::any_of(names->begin(), names->end(),
+                                                  [&registry](const std::string& name) { return registry.getIndex(name) == UInt(-1); }))
+              {
+                order.await(order.applied, j->i);
+              }
+              Internal::countMetaNamesOfThread(true);
+              if (names != nullptr)
+              {
+                for (const std::string& name : *names) { MetaInfoInterface::metaRegistry().registerName(name); }
+                order.pass(order.entered, j->i); // (the core of the next file may enter)
+              }
+              j->turn->rescoring = Order::Turn::Rescoring::IN;
+            };
+            // Percolator's core left: the write-back waits for that of the file before
+            j->algo->post_serial_core_end_ = [j, &order]() { order.await(order.applied, j->i); };
+            j->algo->post_serial_end_ = [j, &order, &open_check](bool rescored)
+            {
+              // its core section failed on the way in (an exception in PercolatorSerialSection::enter, which Percolator
+              // reports as failed; then no leave): the rest in file order as after a leave
+              if (j->turn->rescoring == Order::Turn::Rescoring::BEFORE)
+              {
+                order.await(order.applied, j->i);
+                Internal::countMetaNamesOfThread(true);
+              }
+              // kept to the end of the post-processing by a file that Percolator did not rescore, and by the first one it
+              // rescored (not the first file, which is post-processed on its own)
+              const bool hold = j->i > 0 && (!rescored || !order.rescored_before);
+              if (rescored) { order.rescored_before = true; }
+              j->turn->rescoring = hold ? Order::Turn::Rescoring::IN : Order::Turn::Rescoring::LEFT;
+              if (!hold)
+              {
+                Internal::countMetaNamesOfThread(false);
+                if (j->i > 0) { open_check(*j); }
+              }
+              order.pass(order.entered, j->i);
+              if (!hold) { order.pass(order.applied, j->i); }
+            };
+          }
+          in_flight.push_back(std::move(job)); // (before its search starts: should this fail, no search waits for a result of this thread)
+          j->thread = OmpRootThread([j, &ctx, start_threads, last, serial_rescoring, &order, &close_check]()
+          {
+            j->turn.emplace(order, j->i);
+            setThreadsOfHelper(start_threads);
             try { j->result.exit_code = j->algo->search(j->spectra, ctx, j->result.protein_ids, j->result.peptide_ids); }
             catch (...) { j->error = std::current_exception(); }
-            try { j->front.set_value(); } catch (const std::future_error&) {} // a search that ended before the point
-          });
-          front_done.wait();
-          if (pending) { finish_pending(j); } // file i - 1, post-processed meanwhile
-          job->letGo();
-          pending = std::move(job);
-          if (!pending->reached_point) { finish_pending(nullptr); } // ended or failed before the point: reported before the next file
+            close_check(*j);
+            // A search that ended (or failed) before its point waits below for the files before: front and kept first (the
+            // main thread may wait for kept, and the files before may wait for the main thread: order.taken); front before
+            // kept, as the main thread checks it once kept is set.
+            if (!j->reached_point)
+            {
+              InFlight::set(j->front);
+              InFlight::set(j->kept);
+            }
+            j->turn->leaveRescoring();
+            if (serial_rescoring) { Internal::countMetaNamesOfThread(false); }
+            // The peaks are released here, next to the search of the next file, not by the main thread, which starts the
+            // searches; finish_file() reads only the spectra's settings (setPrimaryMSRunPath()).
+            // Those of the last file as before (finish_file(): by a helper thread next to the output, if it has CPUs left).
+            if (!last) { freeInParallel(j->spectra.getSpectra()); }
+            j->turn.reset(); // (ended in file order)
+            steps.add(); // (the main thread finishes the files that have ended)
+          }, gpu_threads);
+          // The files before are finished (results, idXML writer) only now that this one searches: the writer of the file
+          // before may take longer than the next file's search up to the point below. This one may end meanwhile as well
+          // (e.g. a file without spectra): j is not used from here on.
+          // The next file starts once fewer than files_ahead files in flight have neither got the GPU nor scored their
+          // spectra, so that the next file reads and preprocesses its spectra while this one still
+          // preprocesses or waits for the GPU. The cap above bounds the files in flight; the GPU is taken in any order (the
+          // outputs do not depend on it). Not ahead of the last file: the main thread sets
+          // ctx.release_fragment_index_after_scoring for it, which a search reads at its start (before kept); a file before
+          // that had not read it yet would release the index after its own scoring, under the protein mapping of the
+          // others. So all files in flight pass kept first, as with one ahead (where only this one can be pending).
+          const Size ahead = i + 2 < in_spectra_files.size() ? files_ahead : 1;
+          // Any of them, not the oldest one: it may be the last to get the GPU. Meanwhile the files that end are finished: the
+          // post-processing of all others waits for the result of the first file to be taken.
+          while (true)
+          {
+            const unsigned seen = steps.count();
+            finish_ended();
+            const auto pending = std::count_if(in_flight.begin(), in_flight.end(), [](const std::unique_ptr<InFlight>& f)
+              { return f->kept_done.wait_for(std::chrono::seconds(0)) != std::future_status::ready; });
+            if (static_cast<Size>(pending) < ahead) { break; }
+            steps.wait(seen);
+          }
+          if (std::any_of(in_flight.begin(), in_flight.end(), [](const std::unique_ptr<InFlight>& f)
+              { return !f->reached_point && f->front_done.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }))
+          {
+            // a file ended or failed before its point: reported before the next file, after the files before, which are
+            // finished as they end (percolator: the post-processing of file 1 waits for the result of file 0 to be taken)
+            while (!in_flight.empty()) { finish_oldest(); }
+          }
           continue;
         }
 #endif
+        if (last) { before_index_release_ = end_host_build; }
+        batch_counted_ = file_counted(i);
+        const OnScopeExit reset_calls([this]()
+        {
+          before_index_release_ = nullptr;
+          batch_counted_ = nullptr;
+        });
         result.exit_code = search(spectra, ctx, result.protein_ids, result.peptide_ids);
         finish_file(i, result, spectra, *this);
       }
 #ifdef _OPENMP
-      if (pending) { finish_pending(nullptr); }
+      while (!in_flight.empty()) { finish_oldest(); }
 #endif
+      if (ctx.protein_mapping_cache)
+      {
+        const std::string cached = proteinMappingCacheSummary_(*ctx.protein_mapping_cache);
+        if (!cached.empty()) { OPENMS_LOG_DEBUG << "[ProSE] Protein mapping: " << cached << "." << std::endl; }
+        ctx.protein_mapping_cache.reset();
+      }
       file_results.finish();
       finishDeferredRescoring_(mfres, reuse_deferred); // 'joint': all files (nothing without rescore_reuse)
     }
 
-    // 'rescore': the files that Percolator could not rescore on their own are rescored with all others, with one model.
+    // 'rescore': the files that Percolator could not rescore on their own are rescored with all others, with one model
     if (pool_rescoring_) { rescoreFilesTogether_(mfres, in_spectra_files, mod_analysis_of_file); }
 
     // Build the aggregate result by pooling per-file PSMs.

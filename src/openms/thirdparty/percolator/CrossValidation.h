@@ -134,6 +134,10 @@ class CrossValidation {
   // AlgIn), which needs rows that end with the intercept 1.0, as those of a
   // FeatureMemoryPool for which canTrainInPlace(numFeatures) holds; set
   // before preIterationSetup
+  // OpenMS: the solvers of ssl.h and newton_svm.h read the n - 1 features of a
+  // row and supply the 1.0 themselves, so any feature rows will do (OpenMS'
+  // Percolator trains with TRON on the pool's rows of n - 1 values);
+  // a solver that read value n - 1 of a row would read past it
   void inline setSvmRowsInPlace(bool on) { svmRowsInPlace_ = on; }
   // The number of folds whose training sets are held as copies of the
   // feature rows at once (see AlgIn): the SVMs of these folds are trained

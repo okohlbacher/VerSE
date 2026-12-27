@@ -260,7 +260,8 @@ namespace OpenMS
        * the stamped feature rows raised, in that order: the first error of the stamping by spectrum, else the first
        * error of the rows. Hits without evidence or target/decoy type are reported with a warning, as by stamping.
        * The meta value names of the PIN columns are registered (as by stamping the first hit), so meta values that
-       * later code adds keep the order they had when rescoring stamped (MetaInfo orders by name index).
+       * later code adds keep the order they had when rescoring stamped (MetaInfo orders by name index). With
+       * @p pin_names, they are appended there in that order instead (the caller registers them later).
        *
        * @param[in] peptide_ids The PSMs (not modified)
        * @param[in] features The numeric features (columns): PIN columns (e.g. of @ref getStandardFeatureSet; not SpecId,
@@ -270,6 +271,7 @@ namespace OpenMS
        * @param[in] max_charge Upper bound for the charge{N} one-hot features
        * @param[out] input The feature matrix and the bookkeeping columns
        * @param[out] rows The hit of each row
+       * @param[out] pin_names If not null: the names of the PIN columns to register are appended here instead
        * @return The number of skipped hits (no evidence or unknown target/decoy type)
        * @throws Exception::InvalidValue for a feature without a finite numeric value (see @ref getFeatureValue), an
        *         unknown target/decoy value, or a string column (SpecId, Peptide, Proteins) among @p features
@@ -280,7 +282,8 @@ namespace OpenMS
         int min_charge,
         int max_charge,
         RescoreInput& input,
-        std::vector<std::pair<size_t, size_t>>& rows);
+        std::vector<std::pair<size_t, size_t>>& rows,
+        StringList* pin_names = nullptr);
 
       /**
        * @brief Sets the PIN columns that the hits already carry as meta values to their PIN values, adding none.
@@ -296,9 +299,10 @@ namespace OpenMS
        * @param[in] enz Enzyme name (as for @ref store)
        * @param[in] min_charge Lower bound for the charge{N} one-hot features
        * @param[in] max_charge Upper bound for the charge{N} one-hot features
+       * @return The number of meta values set (0: the PSMs are as before, and so are the feature rows built from them)
        */
       /// @throws Exception::InvalidValue as @ref stampPinFeaturesOnHits for a hit that carries such a value
-      static void refreshPinMetaValues(PeptideIdentificationList& peptide_ids,
+      static Size refreshPinMetaValues(PeptideIdentificationList& peptide_ids,
         const std::string& enz,
         int min_charge,
         int max_charge);

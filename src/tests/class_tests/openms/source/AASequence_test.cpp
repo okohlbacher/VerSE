@@ -924,6 +924,12 @@ START_SECTION(bool operator<(const AASequence &rhs) const)
   TEST_EQUAL(AASequence::fromString("CNR") < AASequence::fromString("(ICPL:2H(4))CNR"), true)
   TEST_EQUAL(AASequence::fromString("(ICPL:2H(4))CNAR") < AASequence::fromString("(ICPL:13C(6))YCYCY"), true)
 
+  // two modifications of a residue: by full id (not by address)
+  TEST_EQUAL(AASequence::fromString("AK(Label:13C(6)15N(2)+TMT6plex)K(TMT6plex)") < AASequence::fromString("AK(TMT6plex)K(Label:13C(6)15N(2)+TMT6plex)"), true)
+  TEST_EQUAL(AASequence::fromString("AK(TMT6plex)K(Label:13C(6)15N(2)+TMT6plex)") < AASequence::fromString("AK(Label:13C(6)15N(2)+TMT6plex)K(TMT6plex)"), false)
+  TEST_EQUAL(AASequence::fromString("S(Phospho)AS(TMT6plex)") < AASequence::fromString("S(TMT6plex)AS(Phospho)"), true)
+  TEST_EQUAL(AASequence::fromString("S(TMT6plex)AS(Phospho)") < AASequence::fromString("S(Phospho)AS(TMT6plex)"), false)
+
   // alphabetic order
   TEST_EQUAL(AASequence::fromString("AAA") < AASequence::fromString("AAM"), true)
   TEST_EQUAL(AASequence::fromString("AAM") < AASequence::fromString("AMA"), true)

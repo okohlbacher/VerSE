@@ -70,6 +70,12 @@
 
 namespace OpenMS
 {
+  namespace Internal
+  {
+    // (MetaInfoRegistry.cpp) counts the names that the calling thread registers, for ProSE's registry guard; returns the setting before
+    bool countMetaNamesOfThread(bool on);
+  }
+
   namespace
   {
     /// Whether the ZIP archive open in @p in (of @p size bytes) has a member named @p name: the end-of-central-directory
@@ -251,12 +257,23 @@ namespace OpenMS
 
     /// Hands the decoded Parquet buffers back to the system when the index and the readers declared after it are gone.
     /// The library's process-wide decode pool otherwise keeps the buffers of its recent peak (up to the row group
-    /// cache's budget of 1 GiB) until a later read. It unmaps only freed buffers, so a read that runs at the same time
-    /// keeps its own; of reads that share an index (openIndex()), the last one frees the index's row groups and then
-    /// hands them back.
+    /// cache's budget of 1 GiB) until a later read. Only the last of the reads that run at a time does so: the others
+    /// leave them to the reads still running. A file has about 1,100 of these buffers, and each munmap() interrupts every
+    /// CPU that runs a thread of the process, which slowed down all threads of a search that reads 10 files at a time (and
+    /// the next file had to fault the memory in again). What is kept meanwhile is bounded by the pool's recent peak.
     struct ReleaseDecodeBuffers
     {
-      ~ReleaseDecodeBuffers() { MzPeak::Util::decode_pool().ReleaseUnused(); }
+      ReleaseDecodeBuffers() { ++reads; }
+      ~ReleaseDecodeBuffers() { if (--reads == 0) { MzPeak::Util::decode_pool().ReleaseUnused(); } }
+      ReleaseDecodeBuffers(const ReleaseDecodeBuffers&) = delete;
+      ReleaseDecodeBuffers& operator=(const ReleaseDecodeBuffers&) = delete;
+      static inline std::atomic<int> reads{0}; ///< running in this process
+    };
+
+    /// The same at the end of an archive that stays open (it does not count as a running read meanwhile)
+    struct ReleaseDecodeBuffersAtEnd
+    {
+      ~ReleaseDecodeBuffersAtEnd() { ReleaseDecodeBuffers release; }
     };
 
     /// How often the progress is updated (spectra)
@@ -1169,10 +1186,13 @@ namespace OpenMS
         // so that every thread of a large team gets about four chunks of a batch (and the batch's last chunk, which the
         // others wait for at the barrier, stays short)
         const int chunk = static_cast<int>(std::clamp<Size>(n / (4 * static_cast<Size>(std::max(team, 1))), 1, 64));
+        const bool names_counted = Internal::countMetaNamesOfThread(false); // the caller's setting, for its team, too
+        Internal::countMetaNamesOfThread(names_counted);
 #ifdef _OPENMP
 #pragma omp parallel num_threads(team)
 #endif
         {
+          const bool counted_before = Internal::countMetaNamesOfThread(names_counted);
           // this thread's reader (the library's concurrency model: one per thread), made with the thread's first
           // spectrum whose peaks are decoded (see below) and kept for the later batches
           MzPeak::Spectra* local = nullptr;
@@ -1233,6 +1253,7 @@ namespace OpenMS
               fail();
             }
           }
+          Internal::countMetaNamesOfThread(counted_before);
         }
         // (before an error: a file changed meanwhile explains it better)
         if (opened) { checkUnchanged(archive_, filename); }
@@ -1808,7 +1829,7 @@ namespace OpenMS
   struct OnDiscMzPeakExperiment::Shared
   {
 #ifdef WITH_MZPEAK
-    ReleaseDecodeBuffers release; ///< (first: destroyed last, after the archive and the readers of every copy)
+    ReleaseDecodeBuffersAtEnd release; ///< (first: destroyed last, after the archive and the readers of every copy)
 #endif
     std::string filename;
     PeakFileOptions options;

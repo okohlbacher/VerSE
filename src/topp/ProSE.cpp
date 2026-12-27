@@ -7,6 +7,7 @@
 // --------------------------------------------------------------------------
 
 #include <OpenMS/ANALYSIS/ID/PROSE/ProSEAlgorithm.h>
+#include <OpenMS/ANALYSIS/ID/Percolator.h> // PercolatorLogBuffer
 #include <OpenMS/APPLICATIONS/TOPPBase.h>
 #include <OpenMS/CHEMISTRY/EnzymaticDigestion.h>
 #include <OpenMS/FORMAT/DATAACCESS/MSDataTransformingConsumer.h>
@@ -46,6 +47,7 @@
 
 #include <exception>
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <cmath>
@@ -69,9 +71,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <malloc.h>
+#include <mutex>
 #include <string>
 #include <strings.h>
+#include <unistd.h>
 #define PROSE_GLIBC_MALLOC
 #endif
 
@@ -229,6 +234,9 @@ namespace
     // Valgrind does not run processes that share memory without being threads
     if (underValgrind()) { return; }
     if (tracedOrFiltered()) { return; }
+    // A GPU context still there when the process ends leaves the memory to its last thread, not to the helper (CUDA: 1.2 s
+    // for 16 GB; destroying the context takes 0.1 s)
+    FragmentIndex::releaseGPUs();
     int end_pipe[2], ready_pipe[2];
     if (pipe2(end_pipe, O_CLOEXEC) != 0) { return; } // close-on-exec: no program started later holds the write end
     if (pipe2(ready_pipe, O_CLOEXEC) != 0) { close(end_pipe[0]); close(end_pipe[1]); return; }
@@ -295,6 +303,38 @@ namespace
     if (hasTunable(getenv("GLIBC_TUNABLES"), "glibc.malloc.top_pad=") || mallocDefaultsKept()) { return; }
     mallopt(M_TOP_PAD, 64 << 20);
   }
+
+  /**
+    Returns the memory that glibc's malloc keeps free to the system once memory is short. The arenas of the threads keep
+    what the search of a file freed (malloc_trim() alone returns it), which adds up over the files of a run. A trim locks
+    the arenas and its memory is faulted in again where it is reused, so it runs only while this process holds more than
+    three quarters of the memory it may use, one at a time and on a thread of its own. Not with OPENMS_MALLOC_DEFAULTS=0.
+    No change of results.
+  */
+  class MallocTrimmer
+  {
+  public:
+    ~MallocTrimmer() { if (thread_.joinable()) { thread_.join(); } }
+
+    /// Starts a trim if memory is short, unless one runs (from any thread: the consumer may run on two)
+    void trigger()
+    {
+      size_t resident_kb = 0, available_kb = 0;
+      std::string source;
+      if (mallocDefaultsKept() || !SysInfo::getProcessMemoryConsumption(resident_kb) || !SysInfo::getAvailableMemory(available_kb, source)
+          || resident_kb <= 3 * available_kb) { return; }
+      const std::lock_guard<std::mutex> lock(mutex_); // (thread_ is joined and set by one caller at a time)
+      if (running_.exchange(true)) { return; }
+      if (thread_.joinable()) { thread_.join(); } // (the trim before, ended)
+      try { thread_ = std::thread([this]() { malloc_trim(0); running_ = false; }); }
+      catch (...) { running_ = false; } // no thread: no trim
+    }
+
+  private:
+    std::mutex mutex_;
+    std::atomic<bool> running_{false};
+    std::thread thread_;
+  };
 }
 #endif
 
@@ -514,7 +554,8 @@ variable_modifications, clip_nterm_methionine, decoy_mode, decoy_string, decoy_p
 chunked, isotope_error_convention (the sign of ProSE's own isotope_error meta value, which Percolator saw:
 observed_minus_theoretical or theoretical_minus_observed), extra_features (the Percolator features beyond the standard
 ones, by their names in 'additional_scores'), db_target_proteins, db_decoy_proteins, indexed_peptides,
-indexed_fragments, seconds_index_build, seconds_total, and in open search with -out_mod_analysis_dir
+indexed_fragments, indexed_fragments_on_gpu (only if true: indexed_fragments are those of the GPU's fragment index, the
+host built none), seconds_index_build, seconds_total, and in open search with -out_mod_analysis_dir
 mod_analysis_delta_masses and mod_analysis_ptms, the file names of the run's tables in that directory; 'config': every
 parameter of this tool as one JSON object); 'rescoring' 'spectrum_prediction' (tool OpenMS, PeptDeep's models; only if
 some input was predicted; parameters method, ms2_model, instrument, rescoring_features); 'rescoring' 'psm_rescoring'
@@ -530,9 +571,10 @@ key), also without '-qpx_extended'.
 @note Decoys: '-keep_decoys' keeps the decoy PSMs and decoy proteins that pass the FDR thresholds in a final result, e.g.
 for showing target and decoy score distributions (see "Final results vs. intermediates").
 @note Several input files: give all files that share the database and the search parameters to one call ('-in a.mzML b.mzML ...'). The fragment index is then built once instead of once per file, and with more than one thread the next mzML file is read while the current one is searched. Each file's outputs depend on '-Search:FDR:protein' (see "Final results vs. intermediates"), and the whole run usually takes less time than one call per file. Compare search engines in the same mode.
-@note Threads: '-threads' sets the threads of the search ('-threads 0': the physical cores the process may use, without their hardware threads); an mzML file read while the search runs takes its threads from these if they are fewer than the physical cores the process may use (otherwise it reads with threads of its own). For many files on a machine with many cores, several processes at 16-32 threads, each searching a share of the files, finish sooner than one process at 64 threads. With many threads on a shared machine, set the environment variable OMP_WAIT_POLICY=passive: idle OpenMP threads then sleep instead of spinning, which saves CPU time at about the same wall time. Do not bind threads (OMP_PROC_BIND, OMP_PLACES, GOMP_CPU_AFFINITY), which made ProSE slower. With several input files and at least 12 threads, the post-processing of a file (protein mapping, Percolator, FDR) runs on max(9, threads/4) additional threads next to the search of the next file, which is then in memory as well; not with bound threads, 'low_memory' or on Windows.
-@note Memory in chunked multi-file runs: '-Search:database:chunk_size' bounds the fragment-index memory only. With multiple '-in' files and chunking active, the chunk-major schedule keeps every input file's preprocessed MS2 spectra in memory for the whole search. In fragment-index mode the search merges preliminary matches from all partitions. It retains up to '-Search:scoring:max_candidates_per_spectrum' compact matches per spectrum and scores them once after querying the last partition. Charge and isotope hypotheses remain distinct. Earlier versions applied the limit separately to each partition. The global limit can reduce accepted PSM counts. To score more candidates, increase '-Search:scoring:max_candidates_per_spectrum' and allow for additional memory and scoring time. The nonspecific peptide-mass mode still scores each partition separately. Allow about 24 bytes per retained candidate (about 1.2 GB for one million spectra at a cap of 50), plus container overhead. Budget for all loaded spectra and shortlists on top of one partition's index, or split very large cohorts across separate invocations (see the sharded-FDR workflow below).
-@note Memory: on Linux with glibc, ProSE sets glibc's malloc top pad to 64 MiB (mallopt M_TOP_PAD), so that the heap of a thread's arena is made writable at once instead of page by page (with many threads the latter kept the kernel busy; no change of results). Not if the environment sets the top pad itself (GLIBC_TUNABLES=glibc.malloc.top_pad=...), nor with OPENMS_MALLOC_DEFAULTS=0. Huge pages for glibc's malloc, which cut the page faults of a large search (a 64-thread HeLa search was 8 % faster), can be requested with GLIBC_TUNABLES=glibc.malloc.hugetlb=1 (glibc 2.35 or later, transparent huge pages 'madvise' or 'always').
+@note Threads: '-threads' sets the threads of the search ('-threads 0': the physical cores the process may use, without their hardware threads); an mzML file read while the search runs takes its threads from these if they are fewer than the physical cores the process may use (otherwise, and for eight or more files, two to ten of which are read at a time, it is read with up to eight threads of its own). The post-processing of a file next to the search of the next one (from 12 threads on) and, on a GPU, the writers run on top of the search threads, and so do the readers from as many threads as physical cores; a run then gains from the hardware threads (SMT) of the cores where the process may use them, so a scheduler allocation should include the hardware threads of its cores. For many files on a machine with many cores, several processes at 16-32 threads, each searching a share of the files, finish sooner than one process at 64 threads. With many threads on a shared machine, set the environment variable OMP_WAIT_POLICY=passive: idle OpenMP threads then sleep instead of spinning, which saves CPU time at about the same wall time. Do not bind threads (OMP_PROC_BIND, OMP_PLACES, GOMP_CPU_AFFINITY), which made ProSE slower. With several input files and at least 12 threads, the post-processing of a file (protein mapping, Percolator, FDR) runs on max(9, threads/4) additional threads (in a GPU search of many files, with GNU OpenMP, a third of the threads) next to the search of the next file, which is then in memory as well; not with bound threads or 'low_memory'. Where the number of threads is limited (ulimit -u, or the pids.max of a container), fewer files are in flight (a search of many files with 96 threads has up to about 1,700 threads, most of them idle), then the search uses fewer threads.
+@note Large databases: if the available memory does not hold the index of the whole database, or the GPU cannot hold the search, ProSE splits the database into the fewest parts that fit, searches them one after the other and merges the candidates ('-Search:database:chunk_size' 0). So it does for several files where the GPU does not hold the fragment index of the whole database, but that of each part, which makes the search faster. The results are those of the whole database. (With a calibration of the masses, each part is indexed twice, which costs a search of a few files time. With more than 8 parts or '-Search:calibration:recalibrate curve', the mass errors are measured on a sample of the proteins as large as a part, so that slightly different corrections change about 1 % of the PSMs.) The available memory is that of the machine, or less within a cgroup or a Slurm job. '-Search:database:chunk_size' sets the size of the parts instead. The database is never split by itself with chimeric:enabled, low_memory or rescore_reuse:mode joint or static.
+@note Memory in chunked multi-file runs: '-Search:database:chunk_size' bounds the fragment-index memory only. With multiple '-in' files and chunking active, the preprocessed MS2 spectra of the input files stay in memory while they are searched against all partitions; if the memory does not hold those of all files, the files are searched in groups, one after the other. In fragment-index mode the search merges preliminary matches from all partitions. It retains up to '-Search:scoring:max_candidates_per_spectrum' compact matches per spectrum and scores them once after querying the last partition. Charge and isotope hypotheses remain distinct. Earlier versions applied the limit separately to each partition. The global limit can reduce accepted PSM counts. To score more candidates, increase '-Search:scoring:max_candidates_per_spectrum' and allow for additional memory and scoring time. The nonspecific peptide-mass mode still scores each partition separately. Allow about 32 bytes per retained candidate (about 1.6 GB for one million spectra at a cap of 50), plus container overhead. (Very large cohorts can also be split across separate invocations, see the sharded-FDR workflow below.)
+@note Memory: on Linux with glibc, ProSE sets glibc's malloc top pad to 64 MiB (mallopt M_TOP_PAD), so that the heap of a thread's arena is made writable at once instead of page by page (with many threads the latter kept the kernel busy; no change of results). Not if the environment sets the top pad itself (GLIBC_TUNABLES=glibc.malloc.top_pad=...), nor with OPENMS_MALLOC_DEFAULTS=0. Once the process holds more than 3/4 of the memory it may use (within the limits of its cgroup and its SLURM job), the memory that glibc's malloc keeps free is returned to the system (malloc_trim(), on a thread of its own) after each file whose outputs are written during the search (several inputs with '-out' or '-out_qpx', '-Search:FDR:protein' 0, no '-out_merged' and no '-qpx_extended'), and once after the search. Not with OPENMS_MALLOC_DEFAULTS=0. With several input files and at least 12 threads, each file in flight holds its spectra and PSMs: once a search runs on a GPU up to 3/8 of the threads, at least six (three without a GPU), next to the spectra of up to 40 files read ahead, and fewer where the memory available does not hold as many (each counted as twice the spectra of the largest file, which are estimated from those of the first one and the sizes of the files). Huge pages for glibc's malloc, which cut the page faults of a large search (a 64-thread HeLa search was 8 % faster), can be requested with GLIBC_TUNABLES=glibc.malloc.hugetlb=1 (glibc 2.35 or later, transparent huge pages 'madvise' or 'always').
 @note Exit: on Linux, ProSE hands the release of its memory at the end to a short-lived helper process, so that its caller sees the end earlier (40-80 ms for a small search, about 0.8 s for a 250,000-spectrum run; exit code and outputs unchanged). OPENMS_FAST_EXIT=0 (or false, no, off) turns this off. Caveat: the helper is a process of its own for that moment, so a parent that does not reap the children it adopts (an init process or subreaper that waits only for its own child) keeps one zombie process per run; shells, systemd, Slurm and Apptainer reap it. Not used under a debugger or tracer, nor under a seccomp filter (as in some container runtimes and systemd services).
 @note Distributed (sharded) searches: '-Search:FDR:protein' 0 on each node, then @ref TOPP_ProteomicsLFQ ('-psmFDR' and '-proteinFDR' 0.01, '-picked_proteinFDR' true, the same FASTA) on the intermediates of all shards (see "Final results vs. intermediates").
 
@@ -1461,6 +1503,7 @@ class ProSE :
       p.emplace_back("db_decoy_proteins", std::to_string(sh.db_decoy_proteins));
       p.emplace_back("indexed_peptides", std::to_string(sh.indexed_peptides));
       p.emplace_back("indexed_fragments", std::to_string(sh.indexed_fragments));
+      if (sh.indexed_fragments_gpu) { p.emplace_back("indexed_fragments_on_gpu", "true"); }
       p.emplace_back("seconds_index_build", QPXDatasetExport::formatNumber(sh.seconds_index_build, "0"));
       p.emplace_back("seconds_total", QPXDatasetExport::formatNumber(sh.seconds_total, "0"));
       if (!mod_delta_masses.empty()) { p.emplace_back("mod_analysis_delta_masses", mod_delta_masses); }
@@ -1510,6 +1553,11 @@ class ProSE :
 
     ExitCodes main_(int, const char**) override
     {
+      // The log lines that Percolator's core writes in file order (the multi-file search) are kept and written in one call
+      // per file (PercolatorLogBuffer: same bytes and order). Installed here, where no other thread writes to std::cout or
+      // std::cerr yet. Lines kept when the process dies (abort, a signal) are lost, at most those of one core; C stdio and
+      // other writes to file descriptors 1 and 2 that bypass std::cout and std::cerr are not ordered with the kept lines.
+      PercolatorLogBuffer::install();
       // The inputs as given (what is read), and their names (what is logged, stored and used to name the outputs): a
       // remote location (e.g. s3://bucket/run.mzML?region=...) is named without its credentials and query.
       const StringList in_locations = getStringList_("in");
@@ -1762,9 +1810,10 @@ class ProSE :
       // The identification output (idXML or idparquet) of each file of several is written as soon as its result is final,
       // while the next file is searched (setFileResultConsumer()), unless the pooled evaluation of several inputs may
       // change the files' results (pooled_evaluation). Nothing changes the identifications of a
-      // file of several after its search but the database path the search records after the last file (set here on a
-      // copy of the runs, as the search does), the proteins of the PSMs that only the protein inference uses (removed
-      // here as below) and the run path of the test mode (below): the same file as written below.
+      // file of several after its search but the database path (the search sets it before it hands the file over, and
+      // again after the last file; the consumer copies the runs to set it only where it differs), the proteins of the
+      // PSMs that only the protein inference uses (removed here as below) and the run path of the test mode (set on a
+      // copy of the runs, below): the same file as written below.
       // early_idxml[i]: 1 written, 2 failed (early_idxml_error[i]), 3 see below; 0: written below.
       std::vector<char> early_idxml(in_list.size(), 0);
       std::vector<std::string> early_idxml_error(in_list.size());
@@ -1833,22 +1882,48 @@ class ProSE :
           if (!File::remove(file)) { OPENMS_LOG_WARN << "Cannot remove the staged file '" << file << "' of an earlier run." << endl; }
         }
       }
+#ifdef PROSE_GLIBC_MALLOC
+      MallocTrimmer malloc_trimmer; // (triggered by the consumer below once it wrote a file, and after the search)
+#endif
       if (early_idxml_files || early_qpx_files)
       {
         const bool test_mode = getFlag_("test");
+        // Two files at a time (setFileResultConsumer(): concurrent) where each is written to files of its own and nothing
+        // needs them in order: not with the QPX stream (quantms.psm.parquet, appended in input order), nor with an output
+        // named twice (absolute, with symbolic links resolved; hard links and names that differ in case only on a
+        // case-insensitive file system are not caught), nor with idparquet outputs (each write builds its whole PSM table
+        // in memory first).
+        bool concurrent_outputs = !early_qpx_files;
+        std::set<std::string> out_paths;
+        for (const std::string& out_name : out_id_list)
+        {
+          std::error_code error;
+          const std::filesystem::path absolute = std::filesystem::absolute(to_path(out_name), error);
+          std::string path = error ? out_name : from_path(std::filesystem::weakly_canonical(absolute, error));
+          if (error) { path = out_name; }
+          if (identificationOutputType_(out_name) == FileTypes::IDPARQUET || !out_paths.insert(path).second) { concurrent_outputs = false; }
+        }
         sse.setFileResultConsumer([&, test_mode, early_idxml_files, early_qpx_files](Size i, const ProSEAlgorithm::SearchResult& result)
         {
-          std::vector<ProteinIdentification> protein_ids;
-          bool runs_copied = false;
+          // The search's runs are written as they are where they already have what the outputs get: the database path,
+          // which the search sets before it hands a file over (searchWithModificationAnalysis(), given `database`); else
+          // (the test mode's run path, a database path not set) a copy with it (48,000 to 158,000 ProteinHits per TMT
+          // file: 5 s of the 45 s of writing of 144 files). The copy would equal the runs where it is skipped: the same
+          // bytes.
+          std::vector<ProteinIdentification> protein_copy;
+          const std::vector<ProteinIdentification>* runs = &result.protein_ids;
+          bool runs_copied = false; // (the runs to write are at hand)
           std::string copy_error; // (the QPX error, where no idXML is written)
           try
           {
-            protein_ids = result.protein_ids;
-            if (!protein_ids.empty())
+            if (!result.protein_ids.empty() && (test_mode || result.protein_ids[0].getSearchParameters().db != database))
             {
-              protein_ids[0].getSearchParameters().db = database;
-              if (test_mode) { protein_ids[0].setPrimaryMSRunPath({"file://" + File::basename(in_list[i])}); }
+              protein_copy = result.protein_ids;
+              protein_copy[0].getSearchParameters().db = database;
+              if (test_mode) { protein_copy[0].setPrimaryMSRunPath({"file://" + File::basename(in_list[i])}); }
+              runs = &protein_copy;
             }
+            const std::vector<ProteinIdentification>& protein_ids = *runs;
             runs_copied = true;
             if (early_idxml_files)
             {
@@ -1880,7 +1955,7 @@ class ProSE :
             bool built = false;
             try
             {
-              buildQPXRunFiles_(early_qpx[i], protein_ids, result.peptide_ids, qpx_runs_dir, File::stemName(in_list[i]), threads,
+              buildQPXRunFiles_(early_qpx[i], *runs, result.peptide_ids, qpx_runs_dir, File::stemName(in_list[i]), threads,
                                 /*pg_async=*/false);
               built = true;
             }
@@ -1929,12 +2004,21 @@ class ProSE :
             early_qpx_state[i] = 3;
             qpx_stream_append(i, early_qpx[i], 1); // (no table: the input is not in the merged file)
           }
-        });
+#ifdef PROSE_GLIBC_MALLOC
+          protein_copy.clear(); // (freed before the trim)
+          malloc_trimmer.trigger(); // the memory this file's search and post-processing freed
+#endif
+        }, concurrent_outputs);
       }
-      ProSEAlgorithm::MultiFileSearchResult mfres =
+      // On the heap, so that the end of the run can leave it to the end of the process (see below)
+      std::unique_ptr<ProSEAlgorithm::MultiFileSearchResult> results(new ProSEAlgorithm::MultiFileSearchResult(
         sse.searchWithModificationAnalysis(in_locations, database, mod_analysis_base_names, aggregate_base_name,
-                                           build_pooled_aggregate);
+                                           build_pooled_aggregate)));
+      ProSEAlgorithm::MultiFileSearchResult& mfres = *results;
       sse.setFileResultConsumer({});
+#ifdef PROSE_GLIBC_MALLOC
+      malloc_trimmer.trigger(); // what the search freed since the consumer's last trigger (all of it without the consumer)
+#endif
       if (cv_load.thread.joinable()) { cv_load.thread.join(); }
       // the outputs from here on, with the -qpx_extended work (the report's timing)
       const double seconds_searching = sw_total.getClockTime();
@@ -2984,7 +3068,7 @@ class ProSE :
               << " | mode: " << (sh.open_search ? "open" : "closed")
               << (sh.chunked ? " | chunked" : "") << "\n";
             r << "[ProSE] Fragment idx : " << sh.indexed_peptides << " peptides / " << sh.indexed_fragments
-              << " fragments (build " << std::fixed << std::setprecision(1) << sh.seconds_index_build << " s)\n";
+              << " fragments" << (sh.indexed_fragments_gpu ? " on the GPU" : "") << " (build " << std::fixed << std::setprecision(1) << sh.seconds_index_build << " s)\n";
             r << "[ProSE] -------------------------------------------------------------\n";
             r << "[ProSE] " << std::left << std::setw(24) << "File" << std::right
               << std::setw(8) << "MS2" << std::setw(9) << "Matched" << std::setw(8) << "ID%"
@@ -3084,9 +3168,10 @@ class ProSE :
         }
       }
 
-      // All outputs are written: free the identifications with the threads, not one by one when mfres goes out of scope
-      for (auto& result : mfres.per_file) { ProSEAlgorithm::releaseInParallel(result); }
-      ProSEAlgorithm::releaseInParallel(mfres.aggregate);
+      // All outputs are written. The identifications hold only memory, which the end of the process frees at once; freeing
+      // them here takes seconds for many files. (still reachable: no leak report)
+      [[maybe_unused]] static ProSEAlgorithm::MultiFileSearchResult* volatile kept_results = nullptr;
+      kept_results = results.release();
 
       if (failed_count > 0)
       {

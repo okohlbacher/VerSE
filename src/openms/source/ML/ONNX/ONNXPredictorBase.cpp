@@ -13,7 +13,12 @@
 #include <onnxruntime_cxx_api.h>
 #include <algorithm>
 #include <exception>
+#include <mutex>
 #include <stdexcept>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -22,7 +27,7 @@
 namespace OpenMS
 {
     ONNXPredictorBase::ONNXPredictorBase(const std::string& model_path, int threads) :
-        threads_(std::max(1, threads))
+        threads_(threads == 0 ? 0 : std::max(1, threads))
     {
         try {
             session_options_ = std::make_unique<Ort::SessionOptions>();
@@ -40,6 +45,9 @@ namespace OpenMS
             // 32-bit platforms), these blocks come from the system allocator, and one that does not
             // reuse such large blocks keeps growing the memory of the process.
             session_options_->DisableMemPattern();
+            // Without the session's own memory pool (arena) as well: the model runs of all threads share it, and a
+            // thread gets the buffers another core used last. From the system allocator each thread gets its own back.
+            session_options_->DisableCpuMemArena();
 
             memory_info_ = std::make_unique<Ort::MemoryInfo>(
                 Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)
@@ -149,6 +157,16 @@ namespace OpenMS
         return session_->GetOutputCount();
     }
 
+    int ONNXPredictorBase::threads() const
+    {
+        if (threads_ > 0) { return threads_; }
+#ifdef _OPENMP
+        return std::max(1, omp_get_max_threads());
+#else
+        return 1;
+#endif
+    }
+
     void ONNXPredictorBase::forEachBatch(const std::vector<std::vector<size_t>>& groups, size_t batch_size,
                                          const std::function<void(const size_t* indices, size_t n)>& run) const
     {
@@ -158,8 +176,11 @@ namespace OpenMS
             for (size_t begin = 0; begin < group.size(); begin += batch_size) { batches.emplace_back(&group, begin); }
         }
         const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(batches.size());
+        const std::ptrdiff_t threads = this->threads(); // (of this call: with 0, each calling thread has its own)
         std::exception_ptr failure; // exceptions must not leave the parallel region
-#pragma omp parallel for schedule(dynamic, 1) num_threads(static_cast<int>(std::max<std::ptrdiff_t>(1, std::min<std::ptrdiff_t>(threads_, n)))) if (n > 1 && threads_ > 1)
+        // (a mutex of this call, not an OpenMP critical section: that is one lock for all callers of all predictors)
+        std::mutex failure_mutex;
+#pragma omp parallel for schedule(dynamic, 1) num_threads(static_cast<int>(std::max<std::ptrdiff_t>(1, std::min<std::ptrdiff_t>(threads, n)))) if (n > 1 && threads > 1)
         for (std::ptrdiff_t k = 0; k < n; ++k)
         {
             try
@@ -169,7 +190,7 @@ namespace OpenMS
             }
             catch (...)
             {
-#pragma omp critical (ONNXPredictorBase_forEachBatch)
+                const std::lock_guard<std::mutex> lock(failure_mutex);
                 if (!failure) { failure = std::current_exception(); }
             }
         }

@@ -103,8 +103,9 @@ namespace OpenMS
       /**
         @brief Store the peaks of @p spectrum as list @p index, replacing what was there.
 
-        The intensity ranks are taken among the peaks of @p spectrum (1 = most intense; ties by ascending m/z).
-        Different indices may be assigned concurrently.
+        The intensity ranks are taken among the peaks of @p spectrum (1 = most intense; ties by ascending m/z). An
+        intensity that is not a number is neither above nor below another one: such a peak does not count for the ranks
+        of the other peaks and has rank 1 itself. Different indices may be assigned concurrently.
 
         @throws Exception::IndexOverflow if @p index is not below size()
         @throws Exception::IllegalArgument if @p spectrum is not sorted by m/z

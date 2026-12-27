@@ -213,13 +213,14 @@ namespace OpenMS
     // A helper thread that destroys hits, joined when this goes (see applyPsmFDR_()).
     struct HitRelease
     {
-      std::thread thread;
+      OmpRootThread thread;
 
       ~HitRelease()
       {
         if (thread.joinable()) { thread.join(); }
       }
     };
+
   }
 
   // static
@@ -235,63 +236,113 @@ namespace OpenMS
       }
     };
 
-    // FalseDiscoveryRate::applyBasicPeptideLevel() on a slim copy of the first hits: their sequence, label and PEP as
-    // the score (lower is better; a PEP that is not a number ranks last). A copy, since it replaces the main scores and
-    // removes the other hits; with add_decoy_peptides, the decoys keep their hit (and get the q-value of their peptide).
-    constexpr Size NO_COPY = std::numeric_limits<Size>::max();
-    std::vector<Size> copy_of_id(peptide_ids.size(), NO_COPY);
-    PeptideIdentificationList copies;
+    // FalseDiscoveryRate::applyBasicPeptideLevel() on rows of the first hits: their sequence, label and PEP as the score
+    // (lower is better; a PEP that is not a number ranks last); with add_decoy_peptides, the decoys get the q-value of
+    // their peptide. Their meta values are read by index, without a lock on the registry per access, the rows in
+    // parallel (each from its own hit, at a fixed place). The names are registered as applyBasicPeptideLevel() on
+    // copies of the hits would, in the same order, on this thread: the rank's (PeptideHit's constructor, see below),
+    // then 'Posterior Error Probability' (the score type of the copies), then the q-value's name.
+    constexpr Size NO_ROW = std::numeric_limits<Size>::max();
+    constexpr Size PARALLEL_ROWS = 2048; // (fewer: one thread)
+    std::vector<Size> row_of_id(peptide_ids.size(), NO_ROW);
+    Size num_rows = 0;
     for (Size i = 0; i < peptide_ids.size(); ++i)
     {
-      const std::vector<PeptideHit>& hits = peptide_ids[i].getHits();
-      if (hits.empty()) { continue; }
-      const PeptideHit& hit = hits.front();
-      if (!hit.metaValueExists("percolator_pep") || !hit.metaValueExists("target_decoy"))
+      if (!peptide_ids[i].getHits().empty()) { row_of_id[i] = num_rows++; }
+    }
+    if (num_rows == 0) { return true; } // (no hit to annotate)
+    const MetaInfoRegistry& registry = MetaInfoInterface::metaRegistry();
+    const UInt pep_index = registry.getIndex("percolator_pep"); // (UInt(-1) if not registered: then no hit has one)
+    const UInt label_index = registry.getIndex("target_decoy");
+    std::vector<FalseDiscoveryRate::PeptideRow> rows(num_rows);
+    std::vector<char> missing(num_rows, 0);
+    std::vector<std::exception_ptr> errors(num_rows); // (must not leave the parallel regions)
+    const SignedSize n = static_cast<SignedSize>(peptide_ids.size());
+#pragma omp parallel for schedule(dynamic, 256) if (num_rows >= PARALLEL_ROWS)
+    for (SignedSize i = 0; i < n; ++i)
+    {
+      const Size r = row_of_id[i];
+      if (r == NO_ROW) { continue; }
+      const PeptideHit& hit = peptide_ids[i].getHits().front();
+      if (!hit.metaValueExists(pep_index) || !hit.metaValueExists(label_index))
+      {
+        missing[r] = 1;
+        continue;
+      }
+      try
+      {
+        FalseDiscoveryRate::PeptideRow& row = rows[r];
+        row.score = static_cast<double>(hit.getMetaValue(pep_index));
+        if (std::isnan(row.score)) { row.score = std::numeric_limits<double>::infinity(); }
+        const DataValue& label = hit.getMetaValue(label_index);
+        row.target = label != DataValue::EMPTY && StringUtils::hasPrefix(label.toString(), "target");
+        row.sequence = hit.getSequence().toUnmodifiedString();
+      }
+      catch (...)
+      {
+        errors[r] = std::current_exception();
+      }
+    }
+    // (copies: PeptideHit's constructor registers the rank's name with the first copy, made if the first hit has both
+    // values and a PEP that is a number, also if a later hit stops them)
+    if (!missing[0] && !errors[0]) { MetaInfoInterface::metaRegistry().registerName(Constants::UserParam::RANK); }
+    // the outcome of the first hit (in the order of the identifications) that the copies would have stopped at
+    for (Size r = 0; r < num_rows; ++r)
+    {
+      if (missing[r])
       {
         remove_all();
         return false;
       }
-      double pep = static_cast<double>(hit.getMetaValue("percolator_pep"));
-      if (std::isnan(pep)) { pep = std::numeric_limits<double>::infinity(); }
-      PeptideHit copy_hit(pep, 1, hit.getCharge(), hit.getSequence());
-      copy_hit.setMetaValue("target_decoy", hit.getMetaValue("target_decoy"));
-      PeptideIdentification& copy = copies.emplace_back();
-      copy.setScoreType("Posterior Error Probability");
-      copy.setHigherScoreBetter(false);
-      copy.insertHit(std::move(copy_hit));
-      copy_of_id[i] = copies.size() - 1;
+      if (errors[r]) { std::rethrow_exception(errors[r]); }
     }
-    if (copies.empty()) { return true; } // (no hit to annotate)
+
     FalseDiscoveryRate fdr;
     Param fdr_param = fdr.getParameters();
     fdr_param.setValue("conservative", "true"); // (decoys + 1) / targets
     fdr_param.setValue("add_decoy_peptides", "true");
     fdr_param.setValue("no_qvalues", "false");
     fdr.setParameters(fdr_param);
-    fdr.applyBasicPeptideLevel(copies);
-
+    fdr.applyBasicPeptideLevel(rows, false); // (lower PEPs are better)
+    MetaInfoInterface::metaRegistry().registerName("Posterior Error Probability");
     const UInt index = MetaInfoInterface::metaRegistry().registerName(name);
-    std::unordered_set<std::string> target_peptides; // at q <= 0.01
-    for (Size i = 0; i < peptide_ids.size(); ++i)
+
+#pragma omp parallel for schedule(dynamic, 256) if (num_rows >= PARALLEL_ROWS)
+    for (SignedSize i = 0; i < n; ++i)
     {
-      std::vector<PeptideHit>& hits = peptide_ids[i].getHits();
-      for (Size h = 0; h < hits.size(); ++h)
+      const Size r = row_of_id[i];
+      if (r == NO_ROW) { continue; } // (no hits)
+      try
       {
-        const bool scored = h == 0 && copy_of_id[i] != NO_COPY && !copies[copy_of_id[i]].getHits().empty();
-        if (!scored)
-        {
-          hits[h].removeMetaValue(index);
-          continue;
-        }
-        const double q = copies[copy_of_id[i]].getHits().front().getScore();
-        hits[h].setMetaValue(index, q);
-        if (target_peptides_1pct != nullptr && !hits[h].isDecoy() && q <= 0.01)
-        {
-          target_peptides.insert(hits[h].getSequence().toUnmodifiedString());
-        }
+        std::vector<PeptideHit>& hits = peptide_ids[i].getHits();
+        hits.front().setMetaValue(index, rows[r].score);
+        for (Size h = 1; h < hits.size(); ++h) { hits[h].removeMetaValue(index); }
+      }
+      catch (...)
+      {
+        errors[r] = std::current_exception();
       }
     }
-    if (target_peptides_1pct != nullptr) { *target_peptides_1pct = target_peptides.size(); }
+    for (const std::exception_ptr& error : errors)
+    {
+      if (error) { std::rethrow_exception(error); }
+    }
+    if (target_peptides_1pct != nullptr)
+    {
+      // (a label that isDecoy() rejects throws here, after all hits got their values; only the pooling asks for the
+      // count, and there no output differs: its catch gives each pooled PSM back to its file with the file's own value
+      // or none (returnPooledPsms_()), or discards the copies of the aggregate)
+      std::unordered_set<std::string> target_peptides; // at q <= 0.01
+      for (Size i = 0; i < peptide_ids.size(); ++i)
+      {
+        const Size r = row_of_id[i];
+        if (r != NO_ROW && !peptide_ids[i].getHits().front().isDecoy() && rows[r].score <= 0.01)
+        {
+          target_peptides.insert(rows[r].sequence);
+        }
+      }
+      *target_peptides_1pct = target_peptides.size();
+    }
     return true;
   }
 
@@ -864,7 +915,8 @@ namespace OpenMS
       std::vector<std::vector<PeptideHit>>* dropped,
       const PercolatorTraining& training,
       const Param& extra,
-      const ReuseScoring_* reuse)
+      const ReuseScoring_* reuse,
+      const PercolatorSerialSection* section)
   {
     PercolatorRescoring outcome;
     if (protein_ids.empty())
@@ -912,6 +964,7 @@ namespace OpenMS
     Percolator perc;
     Param pp = rescoringPercolatorParameters(perc.getDefaults(), threads, training, extra);
     perc.setParameters(pp);
+    if (section != nullptr) { perc.setSerialSection(*section); }
     if (training.subset_max_train > 0 && peptide_ids.size() > static_cast<Size>(training.subset_max_train))
     {
       OPENMS_LOG_INFO << "[ProSE] Percolator trains on " << training.subset_max_train << " of the " << peptide_ids.size()
@@ -1527,7 +1580,10 @@ namespace OpenMS
     // The PSMs between FDR:PSM and FDR:protein_inference_PSM are only needed for the protein FDR.
     if (inference_only_psms != nullptr) { inference_only_psms->clear(); }
     PeptideIdentificationList* inference_only = fdr_protein_ > 0.0 ? inference_only_psms : nullptr;
-    if (terminal_features_) annotateTerminalFeatures(protein_ids, peptide_ids); // also for a .pin without rescoring
+    if (terminal_features_)
+    {
+      annotateTerminalFeatures(protein_ids, peptide_ids); // also for a .pin without rescoring
+    }
     // The copy for a Percolator .pin (setKeepPreFdrPsms()) holds the search engine scores, every reported hit and the
     // decoys: it is the input of a later rescoring, so it is taken before the rescoring as well as before FDR:PSM.
     if (pre_fdr_psms != nullptr)
@@ -1538,24 +1594,29 @@ namespace OpenMS
       const Size kept_hits = rescore_top_hits_ == 0 ? std::numeric_limits<Size>::max()
                              : !pool_rescoring_ ? report_top_hits_
                              : keep_pre_fdr_psms_ ? std::max(report_top_hits_, rescoreTopHits_()) : rescoreTopHits_();
-      // in parallel (a HeLa run: 540,000 identifications)
+      // In parallel (a HeLa run: 540,000 identifications), in equal static parts per thread, so that the rows that a
+      // successful rescoring releases (all but its transfer sample) go back to the arena of the thread that copied them
+      // (freeInParallel() below); the identification without its hits, then its first kept_hits hits.
       pre_fdr_psms->clear();
       pre_fdr_psms->resize(peptide_ids.size());
       std::vector<std::exception_ptr> errors(peptide_ids.size());
-#pragma omp parallel for schedule(dynamic, 1024)
+#pragma omp parallel for schedule(static)
       for (SignedSize i = 0; i < static_cast<SignedSize>(peptide_ids.size()); ++i)
       {
+        std::vector<PeptideHit>& original = peptide_ids[i].getHits();
+        std::vector<PeptideHit> hits;
+        hits.swap(original);
         try
         {
           PeptideIdentification& copy = (*pre_fdr_psms)[i];
           copy = peptide_ids[i];
-          std::vector<PeptideHit>& hits = copy.getHits();
-          if (hits.size() > kept_hits) { hits.erase(hits.begin() + kept_hits, hits.end()); }
+          copy.getHits().assign(hits.begin(), hits.begin() + std::min(hits.size(), kept_hits));
         }
         catch (...)
         {
           errors[i] = std::current_exception();
         }
+        original.swap(hits); // (the identification's hits back, also after an error)
       }
       for (const std::exception_ptr& error : errors)
       {
@@ -1567,7 +1628,10 @@ namespace OpenMS
       // Percolator rescores the first rescoring:top_hits hits of each spectrum (the search kept more for the .pin copy).
       // Not with decoys 'ignore': the search kept report:top_hits, and Percolator skips the run (no decoys). Nothing is
       // cut with rescoring:top_hits 0 (identifications that the caller's list held before the search included).
-      if (rescore_top_hits_ > 0 && decoy_mode_ != DecoyMode_::IGNORE) keepTopHits_(peptide_ids, rescoreTopHits_());
+      if (rescore_top_hits_ > 0 && decoy_mode_ != DecoyMode_::IGNORE)
+      {
+        keepTopHits_(peptide_ids, rescoreTopHits_());
+      }
       // Percolator gets all target and decoy PSMs; the PSM FDR follows on its q-values (or, if it
       // skipped the run, on the search engine scores).
       startDeferredRead(); // the next file of a multi-file search, with threads Percolator leaves idle
@@ -1614,10 +1678,44 @@ namespace OpenMS
           extra.setValue("reset:stem_table", (path.back() == '/' ? path : path + "/") + base + ".reset_stems.tsv");
         }
       }
+      // The rescoring in file order (Percolator keeps process-wide state), see the multi-file search: all of it, or only
+      // Percolator's core (not with the reuse models or RESET), which Percolator enters and leaves itself
+      // (PercolatorSerialSection). A rescoring that returns before (fewer than 100 PSMs, no decoys, Percolator failed)
+      // passes it after, with the PIN column names it registered.
+      const bool core_section = post_serial_ && !(reuse_model_ != nullptr && reuse_mode_ == "static") && reuse_mode_ != "own"
+                                && !extra.exists("algorithm");
+      if (post_serial_ && !core_section)
+      {
+        post_serial_(nullptr);
+      }
+      StringList pin_names;
+      bool entered = false;
+      PercolatorSerialSection section;
+      if (core_section)
+      {
+        section.enter = [this, &pin_names, &entered]()
+        {
+          entered = true;
+          post_serial_(&pin_names);
+        };
+        section.leave = [this]() { post_serial_core_end_(); };
+        section.pin_names = &pin_names;
+        // the core on more threads than the rest of the post-processing (a rescoring of at least post_core_min_rows_
+        // PSMs: the hits, which are Percolator's rows)
+        if (post_core_threads_ > threads)
+        {
+          Size rows = 0;
+          if (post_core_min_rows_ > 0)
+          {
+            for (const PeptideIdentification& pid : peptide_ids) { rows += pid.getHits().size(); }
+          }
+          if (rows >= post_core_min_rows_) { section.threads = post_core_threads_; }
+        }
+      }
       if (reuse_model_ != nullptr && reuse_mode_ == "static")
       {
         // rescore_reuse static: a file after the training files
-        rescoring = rescoreWithReuseModel_(protein_ids, peptide_ids, reuse_file_index_, *reuse_model_, true, threads,
+        rescoring = rescoreWithReuseModel_(protein_ids, peptide_ids, file_index_, *reuse_model_, true, threads,
                                            release_later ? &dropped : nullptr);
       }
       else if (reuse_mode_ == "own")
@@ -1625,7 +1723,7 @@ namespace OpenMS
         std::shared_ptr<const ReuseModel_> own;
         try
         {
-          own = trainReuseModel_({ReuseRun_{reuse_file_index_, &protein_ids, &peptide_ids}}, threads);
+          own = trainReuseModel_({ReuseRun_{file_index_, &protein_ids, &peptide_ids}}, threads);
         }
         catch (const Exception::BaseException& e)
         {
@@ -1633,7 +1731,7 @@ namespace OpenMS
                           << "); Percolator is trained on the run as with 'per_file'." << std::endl;
         }
         rescoring = own != nullptr
-                    ? rescoreWithReuseModel_(protein_ids, peptide_ids, reuse_file_index_, *own, false, threads,
+                    ? rescoreWithReuseModel_(protein_ids, peptide_ids, file_index_, *own, false, threads,
                                              release_later ? &dropped : nullptr)
                     : rescoreWithPercolator_(protein_ids, peptide_ids, threads, release_later ? &dropped : nullptr,
                                              percolator_training_, Param());
@@ -1641,8 +1739,14 @@ namespace OpenMS
       else
       {
         rescoring = rescoreWithPercolator_(protein_ids, peptide_ids, threads, release_later ? &dropped : nullptr,
-                                           percolator_training_, extra);
+                                           percolator_training_, extra, nullptr, core_section ? &section : nullptr);
       }
+      if (core_section && !entered)
+      {
+        section.enter();
+        section.leave();
+      }
+      if (post_serial_end_) { post_serial_end_(rescoring.applied); } // (the Percolator object is gone: the rest is this run's own)
       if (!dropped.empty())
       {
         try
@@ -1650,14 +1754,11 @@ namespace OpenMS
           auto release = std::make_shared<HitRelease>();
           // With a quarter of the threads (on one thread, the 2 million hits that the rescoring of a timsTOF run drops took
           // 2.5 s, longer than the rest of the search: the holder then waited for it)
-          release->thread = std::thread([hits = std::move(dropped), release_threads = std::max(1, threads / 4)]() mutable
+          release->thread = OmpRootThread([hits = std::move(dropped), release_threads = std::max(1, threads / 4)]() mutable
           {
-#ifdef _OPENMP
-            omp_set_num_threads(release_threads);
-#endif
-            (void)release_threads;
+            setThreadsOfHelper(release_threads);
             freeInParallel(hits);
-          });
+          }, std::max(1, threads / 4));
           released_hits_ = std::move(release);
         }
         catch (...) {} // if the thread cannot be started, the hits are destroyed in this function
@@ -1676,12 +1777,8 @@ namespace OpenMS
           PeptideIdentificationList sample;
           sample.reserve(rows.size());
           for (Size r : rows) { sample.push_back(std::move((*pre_fdr_psms)[r])); }
-          // the others released in parallel (destroys only: cannot throw)
-#pragma omp parallel for schedule(dynamic, 1024)
-          for (SignedSize i = 0; i < static_cast<SignedSize>(pre_fdr_psms->size()); ++i)
-          {
-            PeptideIdentification().swap((*pre_fdr_psms)[i]);
-          }
+          // the others released in parallel, in the static parts of the copy (destroys only: cannot throw)
+          freeInParallel(*pre_fdr_psms);
           *pre_fdr_psms = std::move(sample);
         }
       }

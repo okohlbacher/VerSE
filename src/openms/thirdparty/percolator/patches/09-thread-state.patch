@@ -1,0 +1,99 @@
+diff --git a/src/openms/thirdparty/percolator/DataSet.cpp b/src/openms/thirdparty/percolator/DataSet.cpp
+index 4f2e3598d9..d9d9d019a3 100644
+--- a/src/openms/thirdparty/percolator/DataSet.cpp
++++ b/src/openms/thirdparty/percolator/DataSet.cpp
+@@ -23,6 +23,7 @@ namespace OpenMS { namespace Internal { namespace Percolator {
+ 
+ 
+ FeatureNames DataSet::featureNames_;
++bool DataSet::keepFeatureNames_ = false;
+ bool DataSet::decoyWarningTripped_ = false;
+ bool DataSet::flankWarningTripped_ = false;
+ 
+diff --git a/src/openms/thirdparty/percolator/DataSet.h b/src/openms/thirdparty/percolator/DataSet.h
+index aa569490dc..cd3b963c31 100644
+--- a/src/openms/thirdparty/percolator/DataSet.h
++++ b/src/openms/thirdparty/percolator/DataSet.h
+@@ -75,6 +75,7 @@ class DataSet {
+     
+   static FeatureNames& getFeatureNames() { return featureNames_; }
+   static void resetFeatureNames() { 
++    if (keepFeatureNames_) return;  // OpenMS: keepFeatureNames
+     featureNames_ = FeatureNames();
+     FeatureNames::resetNumFeatures();
+   }
+@@ -107,6 +108,11 @@ class DataSet {
+   
+   void registerPsm(PSMDescription* myPsm);
+ 
++  // OpenMS: while true, resetFeatureNames() keeps the feature names (the
++  // cores of several runs at once with the same feature names share them); set
++  // where no other thread reads it
++  static void keepFeatureNames(bool keep) { keepFeatureNames_ = keep; }
++
+   // lets the warnings that are printed once per run be printed again
+   static void resetWarnings() {
+     decoyWarningTripped_ = false;
+@@ -123,6 +129,7 @@ class DataSet {
+                                     unsigned int lineNr);
+ 
+   static FeatureNames featureNames_;
++  static bool keepFeatureNames_;  // OpenMS: keepFeatureNames
+   static bool decoyWarningTripped_;
+   static bool flankWarningTripped_;
+ 
+diff --git a/src/openms/thirdparty/percolator/PseudoRandom.cpp b/src/openms/thirdparty/percolator/PseudoRandom.cpp
+index 773676d7a0..33c373b29d 100644
+--- a/src/openms/thirdparty/percolator/PseudoRandom.cpp
++++ b/src/openms/thirdparty/percolator/PseudoRandom.cpp
+@@ -21,12 +21,15 @@ namespace OpenMS { namespace Internal { namespace Percolator {
+ 
+ 
+ uint64_t PseudoRandom::seed_ = 1u;
++thread_local uint64_t PseudoRandom::threadSeed_ = 1u;  // OpenMS: threadState
++thread_local bool PseudoRandom::threadOn_ = false;
+ 
+ // Park–Miller random number generator
+ // from wikipedia
+ unsigned long PseudoRandom::lcg_rand() {
+-  seed_ = (seed_ * 279470273u) % 4294967291u;
+-  return seed_;
++  uint64_t& seed = state();  // OpenMS: threadState
++  seed = (seed * 279470273u) % 4294967291u;
++  return seed;
+ }
+ 
+ // Generates a random double between 0 and 1
+diff --git a/src/openms/thirdparty/percolator/PseudoRandom.h b/src/openms/thirdparty/percolator/PseudoRandom.h
+index 292d6f8a90..155c286808 100644
+--- a/src/openms/thirdparty/percolator/PseudoRandom.h
++++ b/src/openms/thirdparty/percolator/PseudoRandom.h
+@@ -32,18 +32,26 @@ namespace OpenMS { namespace Internal { namespace Percolator {
+ */
+ class PseudoRandom {
+  public:
+-  inline static void setSeed(unsigned long s) { seed_ = s; }
++  inline static void setSeed(unsigned long s) { state() = s; }
+   // The state of the generator: the last seed set or the last number drawn.
+   // setSeed(getSeed()) restores it, so that code that draws numbers which
+   // must not influence the rest of the run can leave the sequence as it
+   // found it. The state is below 2^32 unless a larger seed was set, which
+   // unsigned long holds wherever it is wider than 32 bits.
+-  inline static uint64_t getSeed() { return seed_; }
++  inline static uint64_t getSeed() { return state(); }
+   static unsigned long lcg_rand();
+   static double lcg_uniform_rand();
+   const static uint64_t kRandMax = 4294967291u;
++  // OpenMS: from threadState(true) to threadState(false) the calling thread
++  // draws from a generator of its own instead of the process's (the cores of
++  // several runs at once, each of which sets the seed and draws on the thread
++  // that calls it only)
++  inline static void threadState(bool on) { threadOn_ = on; }
+  protected:
++  inline static uint64_t& state() { return threadOn_ ? threadSeed_ : seed_; }
+   static uint64_t seed_;
++  static thread_local uint64_t threadSeed_;
++  static thread_local bool threadOn_;
+ };
+ 
+ 

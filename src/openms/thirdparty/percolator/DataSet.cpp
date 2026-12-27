@@ -23,6 +23,7 @@ namespace OpenMS { namespace Internal { namespace Percolator {
 
 
 FeatureNames DataSet::featureNames_;
+bool DataSet::keepFeatureNames_ = false;
 bool DataSet::decoyWarningTripped_ = false;
 bool DataSet::flankWarningTripped_ = false;
 

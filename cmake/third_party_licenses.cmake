@@ -504,6 +504,10 @@ function(openms_install_vendored_licenses)
   if(WITH_SCIEX_WIFF)
     _openms_install_vendored_license(andes "${_texts}/andes/README.txt" "${_texts}/andes/LICENSE.txt")
   endif()
+  ## The GPU search of ProSE contains code of CUB, Thrust and libcu++ and the static CUDA runtime.
+  if(WITH_CUDA)
+    _openms_install_vendored_license(CCCL "${_texts}/CCCL/README.txt" "${_texts}/CCCL/LICENSE.txt" "${_texts}/CCCL/LICENSE-CUB.txt")
+  endif()
   ## HiGHS fetched by FetchContent is linked statically, so no other step installs its
   ## license: openms_install_vcpkg_licenses() covers vcpkg ports, and the wheel's license
   ## collection covers shared libraries. A HiGHS from vcpkg or the system is found by

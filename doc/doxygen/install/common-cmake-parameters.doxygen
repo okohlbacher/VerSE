@@ -219,6 +219,17 @@ The most important CMake variables are:
     <code>wnetalign</code> are fetched automatically via FetchContent. (Default: Off)</td>
   </tr>
   <tr>
+    <th valign="top">WITH_CUDA=On/Off</td>
+    <td>Build the GPU candidate search of ProSE for NVIDIA GPUs. Needs the CUDA toolkit, version 12 or later. The runtime
+    is linked statically: the machines that search need the driver alone, of the CUDA version of the toolkit or later.
+    Without a GPU, ProSE searches on the CPU. (Default: On if a working toolkit is found, else Off; not on macOS)</td>
+  </tr>
+  <tr>
+    <th valign="top">WITH_METAL=On/Off</td>
+    <td>[macOS only] Build the GPU candidate search of ProSE for the GPU of Apple silicon. Needs no additional
+    software: the kernels are compiled at run time. (Default: On for arm64, else Off)</td>
+  </tr>
+  <tr>
     <th valign="top">WITH_ONNX=On/Off</td>
     <td>Enables ONNX Runtime support for machine-learning based inference modules,
     currently used by the PeptDeep predictors. This option requires an external

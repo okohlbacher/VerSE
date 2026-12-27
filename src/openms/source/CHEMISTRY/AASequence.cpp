@@ -205,6 +205,7 @@ namespace
   std::string AASequence::toString() const
   {
     std::stringstream ss;
+    ss.exceptions(std::ios::badbit | std::ios::failbit); // a failure of its buffer propagates (no cut-off sequence)
     ss << *this;
     return ss.str();
   }
@@ -366,9 +367,15 @@ namespace
       {
         return (a->getOneLetterCode() < b->getOneLetterCode());
       }
-      if (a->getModification() != b->getModification())
+      const ResidueModification* mod_a = a->getModification();
+      const ResidueModification* mod_b = b->getModification();
+      if (mod_a != mod_b)
       {
-        return (a->getModification() < b->getModification());
+        // "no mod" is less than "any mod"; then by full id, not by address: the addresses change from run to run, and
+        // with them the order of equal-score hits that differ in the modification of a residue
+        if (mod_a == nullptr || mod_b == nullptr) return mod_a == nullptr;
+        if (mod_a->getFullId() != mod_b->getFullId()) return mod_a->getFullId() < mod_b->getFullId();
+        return mod_a < mod_b;
       }
     }
 

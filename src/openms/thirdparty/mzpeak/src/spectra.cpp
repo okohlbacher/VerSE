@@ -290,23 +290,6 @@ Spectrum Spectra::fetch_(uint64_t index) const
     });
   }
 
-  // A plain copy_if rather than views::filter | ranges::to: ranges::to is a
-  // C++23 LIBRARY feature Apple's clang 15 libc++ lacks.
-  std::vector<Data::ArrayIndex::Dimension> dims;
-  std::ranges::copy_if(signals->array_index()->dimensions(), std::back_inserter(dims),
-                       [](auto& d) {
-        // Mobility must be selected here too, or the column is never
-        // projected and ion_mobility_array() comes back empty however well the
-        // decoder handles it.
-        return d.array_type == Schema::PSI::ArrayType::Mz ||
-               d.array_type == Schema::PSI::ArrayType::Intensity ||
-               Schema::PSI::is_ion_mobility(d.array_type) ||
-               d.name.find("mobility") != std::string::npos ||
-               // ims-compact keeps m/z in a non-standard `tof` column; without
-               // selecting it here the spectrum has no coordinate at all.
-               d.name.find("tof") != std::string::npos;
-                       });
-
   // A Minimal entry is expanded here, once per Spectrum: that is the
   // SpectrumMetadata its metadata() hands out, and what the decode reads.
   std::shared_ptr<const SpectrumMetadata> own;
@@ -315,7 +298,7 @@ Spectrum Spectra::fetch_(uint64_t index) const
     if (it != md_minimal_->end())
       own = std::make_shared<const SpectrumMetadata>(it->second.expand());
   }
-  return Spectrum(index, signals, std::move(dims), md_map_, ims_, std::move(own));
+  return Spectrum(index, signals, signals->peak_dimensions(), md_map_, ims_, std::move(own));
 }
 
 } // namespace MzPeak

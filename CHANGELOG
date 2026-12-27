@@ -17,6 +17,12 @@ PR - Pull Request (on GitHub), i.e. integration of a new feature or bugfix
 ------------------------------------------------------------------------------------------
 
 Major additions:
+  - ProSE searches on the GPU: Apple silicon (Metal, on by default there) and NVIDIA (CUDA toolkit 12 or later; CMake
+    options WITH_METAL and WITH_CUDA). -Search:gpu auto (the default) takes the GPU for open searches and for large closed
+    ones, with the results of the CPU; without a GPU, or if it fails, the CPU searches. Several files are read, searched and
+    rescored at the same time. The database is split into parts by itself where the memory does not hold its index
+    (-Search:database:chunk_size 0), with the results of the whole database. (With more than 8 parts, or with
+    calibration:recalibrate curve, the calibration takes a sample of the database, which can change about 1 % of the PSMs.)
   - OpenDIA: DIA analysis in one call, from a spectral library (also OpenSWATH TSV), a transition list or a FASTA
     database (PeptDeep-predicted library), with rescoring, inference, ID transfer between runs and peptidoform
     inference (IPF); several runs at the same time (#10373, #10383, #11014, #11064, #11076, #11077, #11079)
@@ -45,6 +51,8 @@ Major changes:
   - ProSE: Percolator rescoring, automatic mass tolerances and m/z recalibration are on by default; chimeric
     spectra, raw-spectrum candidate retrieval, faster searches. BREAKING: low_memory replaces snes_enabled, and
     precursor:isotopes is removed (#10399, #10491, #10578, #10638, #10740, #10804, #10805)
+  - ProSE: a database that database:chunk_size splits into 2 to 8 parts is calibrated on the whole database, no longer on
+    a sample of its proteins (except with calibration:recalibrate curve or low_memory), which can change about 1 % of the PSMs
   - Percolator in OpenMS: exact parallel rescoring, a Newton solver and RESET; PIP-ECHO scores its transfers with it,
     about 100x faster than with libsvm (#10674, #10772, #10931, #10932)
   - OpenNuXL: built-in Percolator by default, self-trained fragment ion likelihoods, RNA-SDA and NHS-ester presets,

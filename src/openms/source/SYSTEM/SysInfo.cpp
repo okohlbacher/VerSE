@@ -16,6 +16,7 @@
 #include <array>
 #include <cerrno>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -45,6 +46,7 @@
   #endif
   #ifdef __linux__
     #include <sched.h> // sched_getaffinity()
+    #include <sys/stat.h> // stat() (getAvailableThreads())
   #endif
 #endif
 
@@ -419,6 +421,44 @@ namespace OpenMS
       consider(request_kb > used_kb ? request_kb - used_kb : 0, request_source);
     }
     return !source.empty();
+  }
+
+  Size SysInfo::getAvailableThreads()
+  {
+    Size available = std::numeric_limits<Size>::max();
+#if defined(__linux__) && defined(OPENMS_HAS_SYS_RESOURCE_H)
+    const auto consider = [&available](const UInt64 limit, const UInt64 used) { available = std::min<Size>(available, limit > used ? limit - used : 0); };
+    for (const char* controller : {"", "pids"}) // (cgroup v2, v1)
+    {
+      for (const std::string& directory : cgroupDirectories(controller))
+      {
+        std::ifstream limit_in(directory + "/pids.max"), used_in(directory + "/pids.current");
+        UInt64 limit = 0, used = 0;
+        if (limit_in >> limit && used_in >> used) { consider(limit, used); } // ("max": no limit)
+      }
+    }
+    rlimit processes;
+    // (above 100,000 the limit is none in practice: not worth going through all processes)
+    if (getuid() != 0 && getrlimit(RLIMIT_NPROC, &processes) == 0 && processes.rlim_cur < 100000)
+    {
+      UInt64 used = 0;
+      std::error_code error;
+      for (std::filesystem::directory_iterator process("/proc", error), end; !error && process != end; process.increment(error))
+      {
+        const std::string pid = process->path().filename().string();
+        if (pid.find_first_not_of("0123456789") != std::string::npos) { continue; } // (/proc/self is one of the others)
+        struct stat owner;
+        if (stat(process->path().c_str(), &owner) != 0 || owner.st_uid != getuid()) { continue; }
+        std::ifstream status(process->path() / "status"); // (not there: no process, or it has ended)
+        for (std::string line; std::getline(status, line);)
+        {
+          if (line.rfind("Threads:", 0) == 0) { used += std::strtoull(line.c_str() + 8, nullptr, 10); }
+        }
+      }
+      consider(processes.rlim_cur, used);
+    }
+#endif
+    return available;
   }
 
   bool SysInfo::getProcessPeakMemoryConsumption(size_t& mem_virtual)

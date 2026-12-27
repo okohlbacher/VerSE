@@ -127,6 +127,22 @@ public:
     /// best representative. Useful if all hits need to have a peptide score (e.g., for mzTab report). No support for specific charges, runs etc. yet
     /// The best hit of each identification is scored, and so are hits tied with it whose peptide has a score; other hits are removed.
     void applyBasicPeptideLevel(ConsensusMap & ids, bool use_unassigned_peptides = true);
+
+    /// A hit for applyBasicPeptideLevel(std::vector<PeptideRow>&, bool)
+    struct PeptideRow
+    {
+      std::string sequence; ///< the unmodified sequence (AASequence::toUnmodifiedString()): the peptide
+      double score = 0.0; ///< in: the hit's score; out: the FDR (q-value) of its peptide
+      bool target = false; ///< as applyBasicPeptideLevel() labels a hit: 'target_decoy' set and starting with "target"
+    };
+    /// applyBasicPeptideLevel(PeptideIdentificationList&) on identifications with one hit each, given as rows (one per
+    /// identification with a hit; @p higher_score_better: that of the identifications), without copies of them: each
+    /// row's score becomes the value that function gives its hit, the decoys' too (as with add_decoy_peptides). The same
+    /// computation (the best row of each peptide, ties to a target, competes; "no_qvalues" and "conservative" apply),
+    /// with the sequence of each row taken once; no meta value names are registered. "add_decoy_peptides" is not read
+    /// (every row gets a value, as with it true); the rule for the best row repeats addToPeptideScoreMap_()'s.
+    void applyBasicPeptideLevel(std::vector<PeptideRow>& rows, bool higher_score_better) const;
+
     /**
       @brief Replaces the search scores of the PSMs in @p cmap (and its unassigned PSMs if @p use_unassigned_peptides) with FDRs or q-values.
 

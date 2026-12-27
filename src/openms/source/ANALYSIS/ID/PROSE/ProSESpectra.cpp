@@ -40,13 +40,16 @@ namespace OpenMS
 
   namespace
   {
-    // The peak list and native ID of @p from into the empty spectrum @p to (and, if @p with_precursors, its MS level and
-    // precursors): a full MSSpectrum copy also copies the meta values, the data arrays and the other settings, heap blocks
-    // per spectrum that the readers of these copies never look at (the native ID identifies the copy).
-    void copyPeakList_(const MSSpectrum& from, MSSpectrum& to, bool with_precursors)
+    // The native ID and (if @p with_peaks) peak list of @p from into the empty spectrum @p to (and, if @p with_precursors,
+    // its MS level and precursors): a full MSSpectrum copy also copies the meta values, the data arrays and the other
+    // settings, heap blocks per spectrum that the readers of these copies never look at (the native ID identifies the copy).
+    void copyPeakList_(const MSSpectrum& from, MSSpectrum& to, bool with_precursors, bool with_peaks)
     {
-      to.reserve(from.size());
-      to.insert(to.end(), from.begin(), from.end());
+      if (with_peaks)
+      {
+        to.reserve(from.size());
+        to.insert(to.end(), from.begin(), from.end());
+      }
       to.setNativeID(from.getNativeID());
       if (with_precursors)
       {
@@ -97,6 +100,16 @@ namespace OpenMS
     return densities;
   }
 
+  double ProSEAlgorithm::localPeakDensity_(const MSSpectrum& spectrum, Size peak)
+  {
+    constexpr double half_window = 50.0;
+    const double mz = spectrum[peak].getMZ();
+    Size left = peak, right = peak + 1;
+    while (left > 0 && !(spectrum[left - 1].getMZ() < mz - half_window)) --left;
+    while (right < spectrum.size() && spectrum[right].getMZ() <= mz + half_window) ++right;
+    return static_cast<double>(right - left) / (2.0 * half_window);
+  }
+
   ProSEAlgorithm::LocalFragmentEvidence_ ProSEAlgorithm::localFragmentEvidence_(
       const MSSpectrum& spectrum, const MSSpectrum& theoretical,
       const std::vector<double>& densities, double tolerance, bool ppm)
@@ -125,7 +138,7 @@ namespace OpenMS
     // Annotation therefore passes its own theoretical spectrum instead of generating a second one.
     LocalFragmentEvidence_ evidence;
     if (spectrum.empty() || theoretical.empty()) return evidence;
-    OPENMS_PRECONDITION(densities.size() == spectrum.size(), "One local density per experimental peak required")
+    OPENMS_PRECONDITION(densities.empty() || densities.size() == spectrum.size(), "One local density per experimental peak (or none) required")
     OPENMS_PRECONDITION(charges.size() == theoretical.size(), "Aligned fragment charges required")
 
     static const double water_mass = EmpiricalFormula("H2O").getMonoWeight();
@@ -156,7 +169,7 @@ namespace OpenMS
       if (std::abs(mz - observed) > width) continue;
 
       // The matched peak itself is in its density window, hence density > 0.
-      const double density = densities[nearest];
+      const double density = densities.empty() ? localPeakDensity_(spectrum, nearest) : densities[nearest];
       evidence.chance_match_surprise += std::max(0.0, -std::log(2.0 * width * density));
       const auto first = std::lower_bound(alternatives.begin(), alternatives.end(), observed - width);
       const auto last = std::upper_bound(first, alternatives.end(), observed + width);
@@ -256,31 +269,125 @@ namespace OpenMS
     }
   }
 
-  void ProSEAlgorithm::filterLocalPeaks_(MSSpectrum& spectrum, Size peaks_per_window)
+  void ProSEAlgorithm::filterLocalPeaks_(MSSpectrum& spectrum, Size peaks_per_window, MSSpectrum* all_peaks)
   {
     // Work on indices so all peak-associated data arrays survive the selection.
     // An isolated high-m/z ion is still evidence; its window's observed width
     // must not round the retention quota down to zero.
-    std::vector<Size> indices(spectrum.size()), selected;
-    std::iota(indices.begin(), indices.end(), 0);
-    selected.reserve(spectrum.size());
-    for (Size begin = 0; begin < spectrum.size();)
+    // (kept per thread and reused; `intensity`, `rank`: of the peaks of one window; `window`: of a large one as (intensity, index))
+    static thread_local std::vector<std::pair<float, Size>> window;
+    static thread_local std::vector<float> intensity;
+    static thread_local std::vector<UInt32> rank;
+    static thread_local std::vector<Size> selected;
+    const Size n = spectrum.size();
+    selected.clear();
+    selected.reserve(n);
+    for (Size begin = 0; begin < n;)
     {
       Size end = begin + 1;
-      while (end < spectrum.size() && spectrum[end].getMZ() - spectrum[begin].getMZ() < 100.0)
+      while (end < n && spectrum[end].getMZ() - spectrum[begin].getMZ() < 100.0)
       {
         ++end;
       }
-      const Size keep = std::min(peaks_per_window, end - begin);
-      std::partial_sort(indices.begin() + begin, indices.begin() + begin + keep, indices.begin() + end, [&spectrum](Size a, Size b) {
-        if (spectrum[a].getIntensity() != spectrum[b].getIntensity()) { return spectrum[a].getIntensity() > spectrum[b].getIntensity(); }
-        return a < b;
-      });
-      selected.insert(selected.end(), indices.begin() + begin, indices.begin() + begin + keep);
+      if (end - begin <= peaks_per_window)
+      {
+        for (Size i = begin; i < end; ++i) { selected.push_back(i); }
+      }
+      else
+      {
+        const Size count = end - begin;
+        intensity.resize(count);
+        bool has_nan = false;
+        for (Size i = 0; i < count; ++i)
+        {
+          intensity[i] = spectrum[begin + i].getIntensity();
+          has_nan |= std::isnan(intensity[i]);
+        }
+        if (has_nan)
+        {
+          // no strict weak order: which of these peaks are kept depends on the moves of the partial sort of the indices
+          std::vector<Size> indices(end - begin);
+          std::iota(indices.begin(), indices.end(), begin);
+          std::partial_sort(indices.begin(), indices.begin() + peaks_per_window, indices.end(), [&spectrum](Size a, Size b) {
+            if (spectrum[a].getIntensity() != spectrum[b].getIntensity()) { return spectrum[a].getIntensity() > spectrum[b].getIntensity(); }
+            return a < b;
+          });
+          std::sort(indices.begin(), indices.begin() + peaks_per_window);
+          selected.insert(selected.end(), indices.begin(), indices.begin() + peaks_per_window);
+        }
+        else if (count <= 256)
+        {
+          // The peaks before each one in the order (more intense, or as intense and at a lower index), counted over all
+          // pairs: for the usual windows of 20 to 60 peaks faster than a selection, whose branches are not predictable
+          rank.assign(count, 0);
+          const float* const value = intensity.data();
+          UInt32* const before = rank.data();
+          for (Size j = 0; j < count; ++j)
+          {
+            const float current = value[j];
+            UInt32 behind = 0; // the later peaks that come after peak j
+            for (Size i = j + 1; i < count; ++i)
+            {
+              const UInt32 later = current >= value[i] ? 1u : 0u;
+              before[i] += later;
+              behind += later;
+            }
+            before[j] += static_cast<UInt32>(count - 1 - j) - behind;
+          }
+          for (Size i = 0; i < count; ++i)
+          {
+            if (before[i] < peaks_per_window) { selected.push_back(begin + i); }
+          }
+        }
+        else
+        {
+          window.clear();
+          for (Size i = 0; i < count; ++i) { window.emplace_back(intensity[i], begin + i); }
+          // which peaks come first is all that matters
+          const auto middle = window.begin() + peaks_per_window;
+          std::nth_element(window.begin(), middle, window.end(), [](const std::pair<float, Size>& a, const std::pair<float, Size>& b) {
+            if (a.first != b.first) { return a.first > b.first; }
+            return a.second < b.second;
+          });
+          for (auto it = window.begin(); it != middle; ++it) { selected.push_back(it->second); }
+          std::sort(selected.end() - static_cast<std::ptrdiff_t>(peaks_per_window), selected.end());
+        }
+      }
       begin = end;
     }
-    std::sort(selected.begin(), selected.end());
+    // the memory a thread holds on to stays bounded
+    const auto release = [] {
+      if (window.capacity() > 65536) { std::vector<std::pair<float, Size>>().swap(window); }
+      if (intensity.capacity() > 65536) { std::vector<float>().swap(intensity); }
+      if (selected.capacity() > 65536) { std::vector<Size>().swap(selected); }
+    };
+    // every peak kept: nothing to do (select() is still called for data arrays of a wrong size, which it rejects)
+    const auto fits = [n](const auto& arrays) {
+      return std::all_of(arrays.begin(), arrays.end(), [n](const auto& a) { return a.empty() || a.size() == n; });
+    };
+    if (all_peaks != nullptr)
+    {
+      if (spectrum.getFloatDataArrays().empty() && spectrum.getStringDataArrays().empty() && spectrum.getIntegerDataArrays().empty())
+      {
+        // the unfiltered peaks move there with their storage, the selected ones are written into new storage of their size
+        std::vector<Peak1D> peaks;
+        spectrum.swap(peaks);
+        spectrum.reserve(selected.size());
+        for (const Size i : selected) { spectrum.push_back(peaks[i]); }
+        all_peaks->swap(peaks);
+        release();
+        return;
+      }
+      all_peaks->insert(all_peaks->end(), spectrum.begin(), spectrum.end());
+    }
+    if (selected.size() == n && fits(spectrum.getFloatDataArrays()) && fits(spectrum.getStringDataArrays())
+        && fits(spectrum.getIntegerDataArrays()))
+    {
+      release();
+      return;
+    }
     spectrum.select(selected);
+    release();
   }
 
   void ProSEAlgorithm::preprocessSpectra_(PeakMap& exp,
@@ -307,7 +414,8 @@ namespace OpenMS
                                           bool ion_evidence_scored_peaks,
                                           PeakMap* evidence_spectra,
                                           PeakMap* query_spectra,
-                                          PeakCharges_* charges)
+                                          PeakCharges_* charges,
+                                          const std::function<bool(const MSSpectrum&)>& searched)
   {
     // Intensity threshold + normalization used to run here as two extra SERIAL full-map
     // passes. Both are strictly per-spectrum: ThresholdMower::filterPeakMap and
@@ -407,11 +515,12 @@ namespace OpenMS
     // first one is rethrown after the loop.
     std::exception_ptr preprocessing_error;
     std::atomic<bool> preprocessing_failed{false};
+    const ActiveLoop active; // (the scorings next to it leave it threads)
     // (static: freeInParallel() frees the copies made here in the same parts, each in its own thread's arena)
 #pragma omp parallel for schedule(static) default(none) shared(exp, evidence_spectra, query_spectra, charges, do_deisotope, fragment_mass_tolerance, \
                                                 fragment_mass_tolerance_unit_ppm, full_window_quota, peaks_window_top, \
                                                 deisotoping, ion_evidence, ion_evidence_scored_peaks, \
-                                                threshold_mower_filters, normalizers, nlargest_filters, \
+                                                threshold_mower_filters, normalizers, nlargest_filters, searched, \
                                                 preprocessing_error, preprocessing_failed)
     for (SignedSize exp_index = 0; exp_index < (SignedSize)exp.size(); ++exp_index)
     {
@@ -424,7 +533,11 @@ namespace OpenMS
       const Size thread = 0;
 #endif
       // remove 0 intensities, then normalize (formerly two serial full-map passes)
-      threshold_mower_filters[thread].filterPeakSpectrum(exp[exp_index]);
+      // (a spectrum without such peaks is not written again)
+      if (std::any_of(exp[exp_index].begin(), exp[exp_index].end(), [](const Peak1D& peak) { return !(peak.getIntensity() > 0.0f); }))
+      {
+        threshold_mower_filters[thread].filterPeakSpectrum(exp[exp_index]);
+      }
       normalizers[thread].filterPeakSpectrum(exp[exp_index]);
 
       // sort by mz
@@ -432,7 +545,21 @@ namespace OpenMS
 
       // fragment:query_spectrum=raw retrieves candidates with this peak list (before deisotoping and local filtering).
       // (only what the candidate query reads: the peaks, MS level and precursors; not the meta data and data arrays)
-      if (query_spectra != nullptr) { copyPeakList_(exp[exp_index], (*query_spectra)[exp_index], true); }
+      const bool is_searched = !searched || searched(exp[exp_index]);
+      if (query_spectra != nullptr)
+      {
+        MSSpectrum& query = (*query_spectra)[exp_index];
+        copyPeakList_(exp[exp_index], query, true, is_searched);
+        // The peaks as read stay where the reader put them, as the query spectrum (if they fill that storage), and this
+        // thread goes on with the copy: the deisotoper and the filters below put what they keep into new storage, and
+        // what they free of the copy this thread uses again for its next spectrum. Storage of the reader's thread that
+        // is freed here is used by nobody while other files are read (measured: 3.4 GB of 35 GB with ten Orbitrap files
+        // at a time), and kept as it is it holds the isotope peaks' places for the whole run (an Astral file: a sixth).
+        std::vector<Peak1D> peaks;
+        exp[exp_index].swap(peaks); // (a spectrum does not tell its capacity)
+        if (is_searched && peaks.capacity() == peaks.size()) { query.swap(peaks); }
+        exp[exp_index].swap(peaks);
+      }
 
       // deisotope (skipped for low-resolution data; see do_deisotope above)
       // Isotope intensities must fall from the monoisotopic peak on (start_intensity_check = 1).
@@ -491,14 +618,19 @@ namespace OpenMS
       }
 
       // ion priors: every peak after deisotoping, before the window and top-N filters
-      if (ion_evidence != nullptr && !ion_evidence_scored_peaks) { ion_evidence->assign(exp_index, exp[exp_index]); }
+      if (ion_evidence != nullptr && !ion_evidence_scored_peaks && is_searched) { ion_evidence->assign(exp_index, exp[exp_index]); }
       // Local fragment evidence uses this peak list: after deisotoping, so that densities and
       // matching share the m/z space of the scoring spectrum, but before local and top-N filtering.
       // (only what localPeakDensities_ and localFragmentEvidence_ read: the peaks)
-      if (evidence_spectra != nullptr) { copyPeakList_(exp[exp_index], (*evidence_spectra)[exp_index], false); }
+      // (with the window filter it takes the peaks over instead of a copy)
+      const bool handed_over = evidence_spectra != nullptr && is_searched && full_window_quota;
+      if (evidence_spectra != nullptr) { copyPeakList_(exp[exp_index], (*evidence_spectra)[exp_index], false, is_searched && !handed_over); }
 
       // remove noise
-      if (full_window_quota) { filterLocalPeaks_(exp[exp_index], static_cast<Size>(peaks_window_top)); }
+      if (full_window_quota)
+      {
+        filterLocalPeaks_(exp[exp_index], static_cast<Size>(peaks_window_top), handed_over ? &(*evidence_spectra)[exp_index] : nullptr);
+      }
       else { filterTopNInJumpingWindows(exp[exp_index], 100.0, static_cast<UInt>(peaks_window_top)); }
       nlargest_filters[thread].filterPeakSpectrum(exp[exp_index]);
 
@@ -520,7 +652,7 @@ namespace OpenMS
       }
 
       // ion priors on the scored peaks
-      if (ion_evidence != nullptr && ion_evidence_scored_peaks) { ion_evidence->assign(exp_index, exp[exp_index]); }
+      if (ion_evidence != nullptr && ion_evidence_scored_peaks && is_searched) { ion_evidence->assign(exp_index, exp[exp_index]); }
       }
       catch (...)
       {

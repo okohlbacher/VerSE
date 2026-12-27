@@ -29,6 +29,7 @@ namespace OpenMS
          * @brief Constructor initializes the ONNX environment and loads the model
          * @param[in] model_path Absolute path to peptdeep_rt_dynamic.onnx
          * @param[in] threads The model runs (of at most @p batch_size peptides of one length each) that run at once, each on one thread (default 4).
+         *        0: as many as the calling thread has OpenMP threads, at each call (ONNXPredictorBase).
          * @param[in] batch_size Maximum number of peptides to process in a single ONNX run (default 500).
          */
         explicit PeptDeepRTInference(const std::string& model_path, int threads = 4, size_t batch_size = 500);
@@ -48,6 +49,7 @@ namespace OpenMS
          *         times by calibration (e.g. a linear or LOWESS fit against identified peptides).
          * @throws Exception::IllegalArgument if peptides is empty, size constraints fail, or a sequence is chemically invalid.
          * @throws Exception::InvalidValue if the model's output is not one float32 value per peptide.
+         * @note May be called by several threads at a time (each call with its own peptides).
          */
         std::vector<float> predictRT(const std::vector<std::string>& peptides);
 

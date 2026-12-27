@@ -28,7 +28,8 @@ public:
     /// @brief Constructor initializes the ONNX session with the specified model graph.
     /// @param[in] model_path Absolute or relative path to the PeptDeep MS2 ONNX model file.
     /// @param[in] threads The model runs (of at most @p batch_size peptides of one length each) that run at once, each on one thread (default 4);
-    ///        predictSpectra() decodes as many peptides at once.
+    ///        predictSpectra() decodes as many peptides at once. 0: as many as the calling thread has OpenMP threads, at
+    ///        each call (ONNXPredictorBase): for a predictor that several threads use at a time, each with its own threads.
     /// @param[in] batch_size Maximum number of peptides to process in a single ONNX run (default 500).
     /// @throws Exception::BaseException if the model file cannot be found or loaded by the runtime.
     explicit PeptDeepMS2Inference(const std::string& model_path, int threads = 4, size_t batch_size = 500);
@@ -55,6 +56,7 @@ public:
     /// @throws Exception::InvalidValue if the model's output does not have this layout: float32, rank 3, a batch
     ///         dimension of the batch's peptides and ION_CHANNELS channels. (A model with another layout is refused
     ///         rather than decoded onto the wrong ions.)
+    /// @note May be called by several threads at a time (each call with its own peptides).
     std::vector<std::vector<float>> predictMS2(
         const std::vector<std::string>& peptides,
         const std::vector<float>& charges,
@@ -153,9 +155,8 @@ private:
     /// The modloss (ML::ALPHAPEPTDEEP_MOD_LOSSES) of each b (@p n_terminal) or y ion of @p peptide, by ordinal; nullptr for none
     static std::vector<const EmpiricalFormula*> modLosses_(const AASequence& peptide, bool n_terminal);
 
-    ONNXPredictorBase model_;
+    ONNXPredictorBase model_; ///< (its threads(): model runs at once, and peptides predictSpectra() decodes at once)
     size_t batch_size_;
-    int threads_; ///< the constructor's threads: model runs at once, and peptides predictSpectra() decodes at once
 };
 
 } // namespace OpenMS

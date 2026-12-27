@@ -12,6 +12,7 @@
 
 ///////////////////////////
 #include <OpenMS/ANALYSIS/ID/PROSE/ProSEAlgorithm.h>
+#include <OpenMS/ANALYSIS/ID/PROSE/ProSEResources.h>
 #include <mutex>
 #include <thread>
 #include <OpenMS/SYSTEM/SysInfo.h>
@@ -34,7 +35,9 @@
 #include <OpenMS/DATASTRUCTURES/ListUtils.h>
 #include <OpenMS/FORMAT/FASTAFile.h>
 #include <OpenMS/FORMAT/FileHandler.h>
+#include <OpenMS/FORMAT/IdXMLFile.h>
 #include <OpenMS/FORMAT/MzMLFile.h>
+#include <OpenMS/FORMAT/MzPeakFile.h>
 #include <OpenMS/KERNEL/MSExperiment.h>
 #include <OpenMS/KERNEL/MSSpectrum.h>
 #include <OpenMS/MATH/MathFunctions.h>
@@ -42,10 +45,12 @@
 #include <OpenMS/IONMOBILITY/IMTypes.h>
 #include <OpenMS/SYSTEM/File.h>
 #include <OpenMS/SYSTEM/TempFiles.h>
+#include "../../../../openms/source/ANALYSIS/ID/PROSE/OmpRootThread.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -56,12 +61,17 @@
 #include <set>
 #include <sstream>
 #include <string_view>
+#include <tuple>
+#include <utility>
 #include <iomanip>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <new>
+#include <atomic>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -158,6 +168,8 @@ public:
   using ProSEAlgorithm::precursor_mass_tolerance_unit_;
   using ProSEAlgorithm::computeModMatchTolerance_;
   using ProSEAlgorithm::last_calibration_result_;
+  using ProSEAlgorithm::results_given_;
+  using ProSEAlgorithm::searchWithPlannedParts_;
   using ProSEAlgorithm::last_run_stats_;
   using ProSEAlgorithm::scoringMaxCharge_;
   using ProSEAlgorithm::last_mod_match_tolerance_used_;
@@ -172,17 +184,22 @@ public:
   using ProSEAlgorithm::applyRecalibration_;
   using ProSEAlgorithm::calibrationPassWindow_;
   using ProSEAlgorithm::preprocessSpectra_;
+  using ProSEAlgorithm::preprocessSearchedSpectra_;
   using ProSEAlgorithm::mass_accuracy_score_;
   using ProSEAlgorithm::DeisotopingSettings_;
   using ProSEAlgorithm::PeakCharges_;
   using ProSEAlgorithm::deisotoping_;
   using ProSEAlgorithm::localFragmentEvidence_;
   using ProSEAlgorithm::localPeakDensities_;
+  using ProSEAlgorithm::localPeakDensity_;
+  using ProSEAlgorithm::filterLocalPeaks_;
   using ProSEAlgorithm::resolveDecoyStrategy_;
   using ProSEAlgorithm::DecoyStrategy_;
   using ProSEAlgorithm::buildDecoyAugmentedDB_;
   using ProSEAlgorithm::ProteinMapping_;
   using ProSEAlgorithm::buildProteinMapping_;
+  using ProSEAlgorithm::newProteinMappingCache_;
+  using ProSEAlgorithm::proteinMappingCacheSummary_;
   using ProSEAlgorithm::applyProteinMapping_;
   using ProSEAlgorithm::annotateIonPriors_;
   using ProSEAlgorithm::reversedNoiseSequence_;
@@ -194,7 +211,12 @@ public:
   using ProSEAlgorithm::CandidatePoolStats_;
   using ProSEAlgorithm::collectRunStatistics_;
   using ProSEAlgorithm::measuredCoverage_;
+  using ProSEAlgorithm::consumerHelperThreads_;
+  using ProSEAlgorithm::prepareContext_;
 };
+
+// Said by a section, or a part of one, that checks nothing without a GPU
+#define SKIPPED_WITHOUT_GPU STATUS("skipped: " << (FragmentIndex::hasGPUBackend() ? "no GPU device" : "OpenMS was built without a GPU backend"))
 
 // A progress display that counts how often a progress display starts and ends, and throws when one with the label
 // prefix throw_at starts (the scoring of the main search: after the calibration pass).
@@ -755,6 +777,24 @@ static void configure_by_activation_params_(ProSEAlgorithm& algo, bool by_activa
   algo.setParameters(p);
 }
 
+// Stores @p spectra as mzPeak, or as mzML without mzPeak support; returns the name of the (temporary) file. In a search of many files the index is
+// built next to the searches of the first files only if the first one is not mzML (that is read next to the build).
+static std::string store_first_file_(const PeakMap& spectra)
+{
+  std::string file;
+  try
+  {
+    NEW_TMP_FILE_EXT(file, ".mzpeak")
+    MzPeakFile().store(file, spectra);
+  }
+  catch (const Exception::NotImplemented&)
+  {
+    NEW_TMP_FILE_EXT(file, ".mzML")
+    FileHandler().storeExperiment(file, spectra, {FileTypes::MZML});
+  }
+  return file;
+}
+
 // top hit per spectrum, keyed by native ID
 static std::map<std::string, PeptideHit> top_hits_by_spectrum_(PeptideIdentificationList& pep_ids)
 {
@@ -881,9 +921,12 @@ struct MappingCase
 };
 
 static void prepareMappingCase(MappingCase& c, const string& enzyme, const string& clip, const string& deduplicate,
-                               const vector<string>& fixed, const vector<string>& variable, Int aaa_max, Size min_size = 5)
+                               const vector<string>& fixed, const vector<string>& variable, Int aaa_max, Size min_size = 5,
+                               const string& specificity = "full")
 {
   Param p = c.index.getParameters();
+  p.setValue("peptide:enzyme_specificity", specificity);
+  if (specificity != "full") p.setValue("peptide:max_size", 14); // every span: keep them few
   p.setValue("decoys", "false");
   p.setValue("enzyme", enzyme);
   p.setValue("peptide:min_size", static_cast<int>(min_size));
@@ -924,38 +967,189 @@ static void prepareMappingCase(MappingCase& c, const string& enzyme, const strin
   pi.setValue("decoy_string", "DECOY_");
   pi.setValue("decoy_string_position", "prefix");
   pi.setValue("enzyme:name", enzyme);
-  pi.setValue("enzyme:specificity", "full");
+  pi.setValue("enzyme:specificity", specificity);
   pi.setValue("missing_decoy_action", "silent");
   pi.setValue("aaa_max", aaa_max);
   c.indexer_parameters = pi;
 }
 
-// The sequences that the protein mapping looks up for the spans of @p protein over ambiguous residues, by brute force:
-// every span of one of the @p lengths with 1 to @p aaa_max ambiguous residues, once per combination of the residues
-// they stand for (B, J, Z: 2; X: the 22 letters other than B, J, Z, X)
-static Size ambiguousSpanLookups(const string& protein, const std::set<Size>& lengths, Size aaa_max)
+// Proteins of tryptic blocks in which runs of 3 to 40 X (aaa_max 3 splits PeptideIndexing's proteins at 4) replace residues: at
+// the start, after a leading M, at the end, next to cleavage sites and anywhere, also two of them close together; and
+// some residues are replaced by the B, J, Z or X that stands for them. Every third protein is a decoy, every fourth is
+// left as it is (its peptides match across the runs of the others).
+static vector<FASTAFile::FASTAEntry> databaseWithRunsOfX(const Size size, const unsigned seed)
 {
-  const auto stands_for = [](char c) -> Size { return (c == 'B' || c == 'J' || c == 'Z') ? 2 : (c == 'X' ? 22 : 1); };
-  Size total = 0;
-  for (const Size length : lengths)
+  const vector<string> blocks = {"QPEPTIDEMR", "AMDEQK", "MSTQMPEPK", "GGQMSTMK", "CMQEDLIK", "QQNMCR", "PEPTIDEK", "AWDLKPEPK", "SK", "EGFVNTHQR"};
+  const vector<Size> runs = {3, 4, 5, 7, 8, 9, 40};
+  std::mt19937 rng(seed);
+  vector<FASTAFile::FASTAEntry> db;
+  for (Size i = 0; i < size; ++i)
   {
-    for (Size start = 0; start + length <= protein.size(); ++start)
+    string sequence = rng() % 2 ? "M" : "";
+    for (Size b = 0; b < 5; ++b) sequence += blocks[rng() % blocks.size()];
+    if (i % 4 != 0)
     {
-      Size ambiguous = 0, combinations = 1;
-      for (Size i = start; i < start + length; ++i)
+      const auto replace = [&](Size start)
       {
-        if (stands_for(protein[i]) == 1) continue;
-        ++ambiguous;
-        combinations *= stands_for(protein[i]);
+        const Size run = runs[rng() % runs.size()];
+        start = std::min(start, sequence.size() - 1);
+        sequence.replace(start, std::min(run, sequence.size() - start), run, 'X'); // (at the end: the protein gets longer)
+      };
+      const Size site = sequence.find_first_of("KR", rng() % sequence.size());
+      switch (rng() % 5)
+      {
+        case 0: replace(0); break;
+        case 1: replace(1); break;
+        case 2: replace(sequence.size() - 1 - rng() % 6); break;
+        case 3: replace(site == string::npos ? 5 : site + rng() % 3); break;
+        default: replace(rng() % sequence.size());
       }
-      if (ambiguous >= 1 && ambiguous <= aaa_max) total += combinations;
+      if (rng() % 2) replace(sequence.find_last_of('X') + 5 + rng() % 9); // the second one 4 to 12 residues behind it
+      for (char& c : sequence)
+      {
+        if (rng() % 25 != 0 || c == 'X') continue;
+        c = (c == 'D' || c == 'N') ? 'B' : (c == 'I' || c == 'L') ? 'J' : (c == 'E' || c == 'Q') ? 'Z' : 'X';
+      }
     }
+    db.push_back({(i % 3 == 0 ? "DECOY_P" : "P") + std::to_string(i), "", sequence});
   }
-  return total;
+  return db;
 }
 
+// The unmodified sequences of the hits
+static vector<string> sequencesOf(const PeptideIdentificationList& peptides)
+{
+  vector<string> sequences;
+  for (const auto& id : peptides)
+  {
+    for (const auto& hit : id.getHits()) sequences.push_back(hit.getSequence().toUnmodifiedString());
+  }
+  return sequences;
+}
+
+// Whether @p mapping gives the hits of @p c what PeptideIndexing gives them
+static bool mapsAsPeptideIndexing(const MappingCase& c, const ProSEAlgorithm_test::ProteinMapping_& mapping)
+{
+  vector<ProteinIdentification> proteins = c.proteins, expected_proteins = c.proteins;
+  PeptideIdentificationList peptides = c.peptides, expected_peptides = c.peptides;
+  string reason;
+  const bool applied = ProSEAlgorithm_test::applyProteinMapping_(mapping, c.db, c.indexer_parameters, proteins, peptides, reason);
+  PeptideIndexing indexer;
+  indexer.setParameters(c.indexer_parameters);
+  vector<FASTAFile::FASTAEntry> db_copy = c.db;
+  const bool indexed = indexer.run(db_copy, expected_proteins, expected_peptides) == PeptideIndexing::ExitCodes::EXECUTION_OK;
+  return applied && indexed && peptides == expected_peptides && proteins == expected_proteins;
+}
+
+// The same protein mapping (the sequences compared as strings: views into equal copies of a database are equal too)
+static bool sameMapping(const ProSEAlgorithm_test::ProteinMapping_& a, const ProSEAlgorithm_test::ProteinMapping_& b)
+{
+  if (a.fallback_reason != b.fallback_reason || a.sequences.size() != b.sequences.size() || a.occurrences != b.occurrences) return false;
+  for (Size i = 0; i < a.sequences.size(); ++i)
+  {
+    if (a.sequences[i] != b.sequences[i]) return false;
+  }
+  return true;
+}
+
+// Child process of the section "[EXTRA] the files of a multi-file search get their meta value names in file order"
+// below: a search of several files in a process that has registered no meta value name of a search. @p run is
+// "<threads> <files> <out>": the OpenMP threads, the files (see the section), made of the spectra of the TOPP file, and
+// the start of the names of what it writes: its inputs, the result of file i as <out>.<threads>.<i>.idXML, and the meta
+// value names in the order of their registration as <out>.<threads>.names.
+static int fileOrderChild(const std::string& run)
+{
+  std::istringstream arguments(run);
+  int n_threads = 0;
+  std::string files, out;
+  arguments >> n_threads >> files >> out;
+  const std::string topp_file = OPENMS_GET_TEST_DATA_PATH("../../../topp/THIRDPARTY/DatabaseSuitability_in_spec.mzML");
+  PeakMap all;
+  FileHandler().loadExperiment(topp_file, all, {FileTypes::MZML});
+  std::vector<MSSpectrum> ms2;
+  for (const MSSpectrum& spectrum : all)
+  {
+    if (spectrum.getMSLevel() == 2) { ms2.push_back(spectrum); }
+  }
+  // An input of the MS2 spectra from @p begin up to @p end, @p copies times, each changed by @p change
+  StringList inputs;
+  const auto input = [&](const Size begin, const Size end, const Size copies, const std::function<void(MSSpectrum&)>& change)
+  {
+    PeakMap spectra;
+    for (Size copy = 0; copy < copies; ++copy)
+    {
+      for (Size i = begin; i < std::min(end, ms2.size()); ++i)
+      {
+        MSSpectrum spectrum = ms2[i];
+        spectrum.setNativeID("scan=" + std::to_string(spectra.size() + 1));
+        spectrum.setRT(spectrum.getRT() + 10000.0 * double(copy));
+        if (change) { change(spectrum); }
+        spectra.addSpectrum(std::move(spectrum));
+      }
+    }
+    inputs.push_back(out + "." + std::to_string(inputs.size()) + ".mzML"); // (the idXML names it)
+    FileHandler().storeExperiment(inputs.back(), spectra, {FileTypes::MZML});
+  };
+  const auto with_ion_mobility = [](MSSpectrum& spectrum)
+  {
+    spectrum.setDriftTime(1.0);
+    spectrum.setDriftTimeUnit(DriftTimeUnit::VSSC);
+  };
+  const auto with_charge_3 = [](MSSpectrum& spectrum) // the same mass
+  {
+    Precursor& precursor = spectrum.getPrecursors()[0];
+    precursor.setMZ((precursor.getMZ() * precursor.getCharge() + (3 - precursor.getCharge()) * Constants::PROTON_MASS_U) / 3.0);
+    precursor.setCharge(3);
+  };
+  ProSEAlgorithm algo;
+  Param p = algo.getParameters();
+  p.setValue("decoys", "generate");
+  if (files == "im")
+  {
+    input(0, ms2.size(), 1, {});
+    input(0, ms2.size(), 1, with_ion_mobility);
+    input(0, ms2.size(), 1, {});
+  }
+  else if (files == "charge")
+  {
+    input(0, 60, 1, {}); // (too few PSMs for Percolator)
+    input(0, ms2.size(), 6, {});
+    input(100, 700, 1, with_charge_3);
+  }
+  else // "plain"
+  {
+    p.setValue("rescore", "false");
+    input(0, ms2.size(), 6, {});
+    input(0, 60, 1, with_ion_mobility);
+  }
+  algo.setParameters(p);
+  const ScopedOpenMPThreads threads(n_threads);
+  const ProSEAlgorithm::MultiFileSearchResult result = algo.searchWithModificationAnalysis(
+    inputs, OPENMS_GET_TEST_DATA_PATH("../../../topp/THIRDPARTY/DatabaseSuitability_database.fasta"));
+  const std::string start = out + "." + std::to_string(n_threads) + ".";
+  for (Size i = 0; i < result.per_file.size(); ++i)
+  {
+    IdXMLFile().store(start + std::to_string(i) + ".idXML", result.per_file[i].protein_ids, result.per_file[i].peptide_ids);
+  }
+  MetaInfoRegistry& registry = MetaInfoInterface::metaRegistry();
+  std::ofstream names(start + "names");
+  for (UInt index = 0, end = registry.registerName("the last name of the file order test"); index < end; ++index)
+  {
+    try { names << registry.getName(index) << '\n'; }
+    catch (const Exception::BaseException&) {} // (no name has this index)
+  }
+  for (const std::string& name : inputs) { File::remove(name); }
+  return result.per_file.size() == inputs.size() ? 0 : 1;
+}
 
 START_TEST(ProSEAlgorithm, "$Id$")
+
+if (const char* run = std::getenv("OPENMS_PROSE_TEST_FILE_ORDER_CHILD"))
+{
+  const int child_rc = fileOrderChild(run);
+  std::fflush(nullptr);
+  std::_Exit(child_rc);
+}
 
 #if FAULT_INJECTION_TESTS
 // child process of the allocation-failure section below
@@ -983,6 +1177,199 @@ END_SECTION
 START_SECTION(~ProSEAlgorithm())
 {
   delete ptr;
+}
+END_SECTION
+
+// Early in the program, so that the names it registers may still be new (the order of new names is checked then)
+START_SECTION(([EXTRA] annotatePeptideQValues: the names registered, and the same results on one thread as on several))
+{
+  MetaInfoRegistry& registry = MetaInfoInterface::metaRegistry();
+  const std::string name = Constants::UserParam::PEPTIDE_Q_VALUE;
+  const std::string pep_type = "Posterior Error Probability"; // (the score type of FalseDiscoveryRate's copies)
+  // The names that run() registers: those between two sentinel names registered around it (indices are consecutive)
+  Size sentinels = 0;
+  auto registered_by = [&](const std::function<void()>& run)
+  {
+    const UInt before = registry.registerName("peptide q sentinel " + std::to_string(sentinels++));
+    run();
+    const UInt after = registry.registerName("peptide q sentinel " + std::to_string(sentinels++));
+    std::vector<std::string> names;
+    for (UInt index = before + 1; index < after; ++index) { names.push_back(registry.getName(index)); }
+    return names;
+  };
+  auto bits = [](double x) { std::uint64_t u; std::memcpy(&u, &x, sizeof(u)); return u; };
+  // the same identifications: hits, scores, sequences, meta values (doubles bit for bit, also NaN)
+  auto same = [&bits](const PeptideIdentificationList& a, const PeptideIdentificationList& b)
+  {
+    if (a.size() != b.size()) { return false; }
+    for (Size i = 0; i < a.size(); ++i)
+    {
+      const std::vector<PeptideHit>& ha = a[i].getHits();
+      const std::vector<PeptideHit>& hb = b[i].getHits();
+      if (a[i].getScoreType() != b[i].getScoreType() || ha.size() != hb.size()) { return false; }
+      for (Size h = 0; h < ha.size(); ++h)
+      {
+        if (bits(ha[h].getScore()) != bits(hb[h].getScore()) || ha[h].getSequence() != hb[h].getSequence()) { return false; }
+        std::vector<UInt> ka, kb;
+        ha[h].getKeys(ka);
+        hb[h].getKeys(kb);
+        if (ka != kb) { return false; }
+        for (const UInt key : ka)
+        {
+          const DataValue& va = ha[h].getMetaValue(key);
+          const DataValue& vb = hb[h].getMetaValue(key);
+          if (va.valueType() != vb.valueType()) { return false; }
+          if (va.valueType() == DataValue::DOUBLE_VALUE ? bits(double(va)) != bits(double(vb)) : !(va == vb)) { return false; }
+        }
+      }
+    }
+    return true;
+  };
+  // Rescored PSMs: peptides that share their unmodified sequence (M or M(Oxidation)), labels target, decoy and
+  // target+decoy (also for the PSMs of one peptide), PEPs with ties, PEPs within 1e-12, NaN PEPs, spectra without
+  // hits, lower hits (with a value from before, which goes) and first hits with a value from before (replaced).
+  // Without @p ranks, the hits have rank 0 (stored as none: they register no rank's name).
+  auto make_ids = [](Size n, unsigned seed, bool old_values = true, bool ranks = true)
+  {
+    std::mt19937 rng(seed);
+    const std::string residues = "ACDEFGHIKLNPQRSTVWY";
+    const std::array<std::string, 3> labels = {"target", "decoy", "target+decoy"};
+    PeptideIdentificationList ids;
+    for (Size i = 0; i < n; ++i)
+    {
+      PeptideIdentification id;
+      id.setScoreType("q-value");
+      id.setHigherScoreBetter(false);
+      if (rng() % 50 == 0)
+      {
+        ids.push_back(id);
+        continue;
+      }
+      const Size hits = 1 + rng() % 3;
+      for (Size h = 0; h < hits; ++h)
+      {
+        const unsigned p = rng() % (n / 4 + 1);
+        const std::string sequence = std::string("PEPM") + (rng() % 2 == 0 ? "(Oxidation)" : "") + residues[p % 19]
+                                     + residues[(p / 19) % 19] + residues[(p / 361) % 19] + "K";
+        PeptideHit hit(double(rng() % 1000) / 1000.0, ranks ? UInt(h + 1) : UInt(0), 2, AASequence::fromString(sequence));
+        hit.setMetaValue("target_decoy", labels[rng() % 3]);
+        const unsigned r = rng() % 100;
+        const double pep = r == 0 ? std::numeric_limits<double>::quiet_NaN()
+                         : r == 1 ? 1e-15 * double(1 + rng() % 3)
+                                  : double(rng() % 400) / 1000.0;
+        hit.setMetaValue("percolator_pep", pep);
+        if (rng() % 4 == 0 && old_values) { hit.setMetaValue(Constants::UserParam::PEPTIDE_Q_VALUE, 0.123); }
+        id.insertHit(hit);
+      }
+      ids.push_back(id);
+    }
+    return ids;
+  };
+  // the outcome of a call: its result or the name of the exception, and the count; @p one_thread: on one OpenMP thread
+  auto run = [](PeptideIdentificationList& ids, bool one_thread, bool count)
+  {
+#ifdef _OPENMP
+    const int max_threads = omp_get_max_threads();
+    if (one_thread) { omp_set_num_threads(1); }
+#else
+    static_cast<void>(one_thread);
+#endif
+    Size target_peptides_1pct = 99;
+    std::string outcome;
+    try { outcome = ProSEAlgorithm::annotatePeptideQValues(ids, count ? &target_peptides_1pct : nullptr) ? "true" : "false"; }
+    catch (const Exception::BaseException& e) { outcome = std::string("exception ") + e.getName(); }
+#ifdef _OPENMP
+    omp_set_num_threads(max_threads);
+#endif
+    return outcome + " " + std::to_string(target_peptides_1pct);
+  };
+
+  // the first hit of the identification at @p i or the next one with hits
+  auto first_hit = [](PeptideIdentificationList& ids, Size i) -> PeptideHit&
+  {
+    while (ids[i].getHits().empty()) { ++i; }
+    return ids[i].getHits()[0];
+  };
+
+  // The names registered (those new to the registry), as FalseDiscoveryRate on copies of the first hits registers them:
+  // the rank's (PeptideHit's constructor, with the first copy, made if the first hit has both values and a PEP that is
+  // a number), then pep_type, then the q-value's name. (The hits have rank 0 here, so that the rank's name may still be
+  // new.)
+  {
+    auto new_of = [&registry](const std::vector<std::string>& names)
+    {
+      std::vector<std::string> unregistered;
+      for (const std::string& n : names)
+      {
+        if (registry.getIndex(n) == UInt(-1)) { unregistered.push_back(n); }
+      }
+      return unregistered;
+    };
+    STATUS("new to the registry: " << new_of({Constants::UserParam::RANK, pep_type, name}).size() << " of 3 (the rank's, pep_type, the q-value's)")
+    TEST_EQUAL(new_of({pep_type, name}).size(), Size(2)) // (else the order below proves little)
+    std::string outcome;
+    // the first hit stops before the first copy would be made: nothing is registered
+    PeptideIdentificationList ids = make_ids(300, 1, false, false);
+    first_hit(ids, 0).removeMetaValue("percolator_pep");
+    TEST_EQUAL(registered_by([&]() { outcome = run(ids, false, false); }).empty(), true)
+    TEST_EQUAL(outcome, "false 99")
+    ids = make_ids(300, 1, false, false);
+    first_hit(ids, 0).setMetaValue("percolator_pep", "no number");
+    TEST_EQUAL(registered_by([&]() { outcome = run(ids, false, false); }).empty(), true)
+    TEST_EQUAL(outcome.rfind("exception ", 0) == 0, true)
+    // a later first hit stops: the rank's name only
+    ids = make_ids(300, 1, false, false);
+    first_hit(ids, 10).removeMetaValue("target_decoy");
+    std::vector<std::string> expected = new_of({Constants::UserParam::RANK});
+    TEST_EQUAL(registered_by([&]() { outcome = run(ids, false, false); }) == expected, true)
+    TEST_EQUAL(outcome, "false 99")
+    // none stops: all three
+    ids = make_ids(300, 1, false, false);
+    expected = new_of({Constants::UserParam::RANK, pep_type, name});
+    TEST_EQUAL(registered_by([&]() { outcome = run(ids, false, false); }) == expected, true)
+    TEST_EQUAL(outcome, "true 99")
+    // later calls register nothing
+    ids = make_ids(300, 1);
+    TEST_EQUAL(registered_by([&]() { run(ids, false, true); }).empty(), true)
+  }
+
+  // The same identifications, count and outcome on one thread as on several; 5000: the rows in parallel (from 2048),
+  // 300: on one thread either way
+#ifdef _OPENMP
+  STATUS("OpenMP threads: " << omp_get_max_threads() << " (1: the 5000-row cases run on one thread too)")
+#endif
+  for (const auto& [n, seed, count] : std::vector<std::tuple<Size, unsigned, bool>>{{5000, 2, true}, {5000, 3, false}, {300, 4, true}})
+  {
+    const PeptideIdentificationList input = make_ids(n, seed);
+    PeptideIdentificationList parallel = input, serial = input;
+    const std::string outcome = run(parallel, false, count);
+    TEST_EQUAL(outcome, run(serial, true, count))
+    TEST_EQUAL(outcome.rfind("true ", 0) == 0, true)
+    TEST_EQUAL(same(parallel, serial), true)
+    TEST_EQUAL(same(parallel, input), false) // (they were annotated)
+    STATUS(n << " PSMs: " << outcome)
+  }
+
+  // A first hit without a PEP or label (none keeps a value), or with a PEP that is no number (an exception, nothing
+  // changed): the first of them in the order of the identifications decides, also in parallel.
+  // (at 5000: none; the label or the PEP missing; 0: the first identification with hits; two PEPs that are no number)
+  for (const auto& [missing_at, label, text_at, text_too_at] : std::vector<std::tuple<Size, bool, Size, Size>>{
+         {100, true, 3000, 5000}, {3000, false, 100, 5000}, {100, false, 5000, 5000}, {5000, false, 100, 5000},
+         {2500, true, 2500, 5000}, {0, false, 5000, 5000}, {0, true, 3000, 5000}, {5000, false, 0, 5000},
+         {5000, false, 100, 3900}, {3000, true, 10, 2000}})
+  {
+    PeptideIdentificationList input = make_ids(4000, 6);
+    if (missing_at < input.size()) { first_hit(input, missing_at).removeMetaValue(label ? "target_decoy" : "percolator_pep"); }
+    if (text_at < input.size()) { first_hit(input, text_at).setMetaValue("percolator_pep", "no number"); }
+    if (text_too_at < input.size()) { first_hit(input, text_too_at).setMetaValue("percolator_pep", "no number either"); }
+    PeptideIdentificationList parallel = input, serial = input;
+    const std::string outcome = run(parallel, false, true);
+    TEST_EQUAL(outcome, run(serial, true, true))
+    TEST_EQUAL(same(parallel, serial), true)
+    STATUS("missing at " << missing_at << ", no number at " << text_at << " and " << text_too_at << ": " << outcome)
+  }
+  PeptideIdentificationList none;
+  TEST_EQUAL(run(none, false, true), "true 0")
 }
 END_SECTION
 
@@ -2512,6 +2899,34 @@ START_SECTION(([EXTRA] ions:by_activation gives each file of a multi-file search
     test_same_top_hit(hcd_first.per_file[1].peptide_ids, etd_alone);
     test_same_top_hit(etd_first.per_file[0].peptide_ids, etd_alone);
   }
+
+  // Many files, read ahead: the index is built next to the search of the first one, without c and z+1 ions, and again with
+  // them for the second one. On the CPU, and on the GPU if there is one.
+  vector<std::string> many{store_first_file_(hcd_spectra), etd_file};
+  while (many.size() < 10) { many.push_back(many.size() % 2 == 0 ? hcd_file : etd_file); }
+  p.setValue("database:chunk_size", 0);
+#ifdef _OPENMP
+  const int threads = omp_get_max_threads();
+  omp_set_num_threads(12);
+#endif
+  for (const std::string gpu : {"off", "always"})
+  {
+    p.setValue("gpu", gpu);
+    algo.setParameters(p);
+    ProSEAlgorithm::MultiFileSearchResult res;
+    try { res = algo.searchWithModificationAnalysis(many, fasta_db, vector<std::string>{}, "", false); }
+    catch (const Exception::InvalidParameter&) // no device
+    {
+      TEST_STRING_EQUAL(gpu, "always")
+      SKIPPED_WITHOUT_GPU
+      continue;
+    }
+    TEST_EQUAL(res.per_file.size(), many.size())
+    for (Size f = 0; f < res.per_file.size(); ++f) { test_same_top_hit(res.per_file[f].peptide_ids, f % 2 == 0 ? hcd_alone : etd_alone); }
+  }
+#ifdef _OPENMP
+  omp_set_num_threads(threads);
+#endif
 }
 END_SECTION
 
@@ -3569,11 +3984,12 @@ START_SECTION((MultiFileSearchResult searchWithModificationAnalysis(const std::v
 #else
   const bool unbound = true;
 #endif
-  // the overlap ran wherever each thread has its own OpenMP thread count and threads are not bound
-  TEST_EQUAL(overlapped.shared.files_overlapped, unbound && !SysInfo::ompThreadCountIsGlobal())
+  // the overlap ran wherever threads are not bound
+  TEST_EQUAL(overlapped.shared.files_overlapped, unbound)
 
   // An unreadable third file fails on the main thread while the second one is post-processed next to it: the second
-  // file still reaches the consumer, as without the overlap.
+  // file still reaches the consumer, as without the overlap. Likewise after nine files, which several threads read ahead:
+  // each file gets the spectra of its own.
   {
     std::string corrupt;
     NEW_TMP_FILE(corrupt)
@@ -3583,18 +3999,93 @@ START_SECTION((MultiFileSearchResult searchWithModificationAnalysis(const std::v
       const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
       std::ofstream(corrupt, std::ios::binary) << content.substr(0, content.size() / 2) << "<garbage";
     }
-    std::vector<Size> consumed;
-    algo.setFileResultConsumer([&consumed](Size index, const ProSEAlgorithm::SearchResult&) { consumed.push_back(index); });
-    omp_set_num_threads(12);
-    bool threw = false;
-    try { algo.searchWithModificationAnalysis(vector<std::string>{files[0], files[1], corrupt}, fasta_file, vector<std::string>{}, "", false); }
-    catch (...) { threw = true; }
-    omp_set_num_threads(threads);
-    algo.setFileResultConsumer({});
-    TEST_TRUE(threw)
-    TEST_EQUAL(consumed.size(), 2)
+    for (const Size readable : {2, 9})
+    {
+      vector<std::string> in;
+      for (Size f = 0; f < readable; ++f) { in.push_back(files[f % 2]); }
+      in.push_back(corrupt);
+      std::mutex mutex; // (on a GPU, two threads take the results)
+      Size consumed = 0, as_expected = 0;
+      algo.setFileResultConsumer([&](Size index, const ProSEAlgorithm::SearchResult& result)
+      {
+        const std::lock_guard<std::mutex> lock(mutex);
+        ++consumed;
+        as_expected += same_psms(result.peptide_ids, expected_analysed[index % 2]);
+      });
+      omp_set_num_threads(12);
+      bool threw = false;
+      try { algo.searchWithModificationAnalysis(in, fasta_file, vector<std::string>{}, "", false); }
+      catch (...) { threw = true; }
+      omp_set_num_threads(threads);
+      algo.setFileResultConsumer({});
+      TEST_TRUE(threw)
+      TEST_EQUAL(consumed, readable)
+      TEST_EQUAL(as_expected, readable)
+    }
   }
   for (Size f = 0; f < files.size(); ++f) { TEST_TRUE(f < overlapped.per_file.size() && same_psms(overlapped.per_file[f].peptide_ids, expected_analysed[f])) }
+
+#ifdef WITH_ONNX
+  // PeptDeep: the files of a search share the two models, which the first of them loads, and predict next to each other.
+  // Each gets the features and the collision energy of a search of its own, which loads the models for itself.
+  if (File::exists("data/peptdeep_ms2_dynamic.onnx") && File::exists("data/peptdeep_rt_dynamic.onnx"))
+  {
+    ProSEAlgorithm deep;
+    Param dp = p;
+    dp.setValue("peptdeep:enable", "true");
+    dp.setValue("peptdeep:ms2_model", File::absolutePath("data/peptdeep_ms2_dynamic.onnx"));
+    dp.setValue("peptdeep:rt_model", File::absolutePath("data/peptdeep_rt_dynamic.onnx"));
+    deep.setParameters(dp); // ('annotate:PSM' is ALL: the fragment annotation PeptDeep needs)
+    omp_set_num_threads(12);
+    const ProSEAlgorithm::MultiFileSearchResult shared = deep.searchWithModificationAnalysis(files, fasta_file, vector<std::string>{}, "", false);
+    omp_set_num_threads(threads);
+    TEST_EQUAL(shared.shared.files_overlapped, overlapped.shared.files_overlapped)
+    ABORT_IF(shared.per_file.size() != files.size())
+    for (Size f = 0; f < files.size(); ++f)
+    {
+      PeakMap spectra;
+      FileHandler fh;
+      fh.getOptions().clearMSLevels();
+      fh.getOptions().addMSLevel(2);
+      fh.loadExperiment(files[f], spectra, {FileTypes::MZML});
+      spectra.sortSpectra(true);
+      const ProSEAlgorithm::SearchResult own = deep.searchWithModificationAnalysis(spectra, fasta_db, "");
+      Size with_features = 0;
+      for (const PeptideIdentification& id : own.peptide_ids)
+      {
+        with_features += !id.getHits().empty() && id.getHits()[0].metaValueExists(Constants::UserParam::MS2_COSINE);
+      }
+      TEST_TRUE(with_features > 400)
+      TEST_TRUE(same_psms(shared.per_file[f].peptide_ids, own.peptide_ids))
+      TEST_TRUE(shared.per_file[f].protein_ids[0].getMetaValue("peptdeep_nce") == own.protein_ids[0].getMetaValue("peptdeep_nce"))
+    }
+  }
+#endif
+
+  // The build of the index fails (a protein that is too long) next to the reads ahead and the first searches, which wait for
+  // it: the caller gets the error, the consumer no file. The next search has nothing left of it.
+  {
+    PeakMap run;
+    FileHandler().loadExperiment(files[0], run, {FileTypes::MZML});
+    vector<std::string> in{store_first_file_(run)};
+    while (in.size() < 10) { in.push_back(files[in.size() % 2]); }
+    vector<FASTAFile::FASTAEntry> too_long = fasta_db;
+    too_long.push_back({"TOO_LONG", "", std::string(70000, 'G')});
+    std::atomic<Size> consumed {0};
+    algo.setFileResultConsumer([&consumed](Size, const ProSEAlgorithm::SearchResult&) { ++consumed; });
+    omp_set_num_threads(12);
+    TEST_EXCEPTION(Exception::InvalidParameter, algo.searchWithModificationAnalysis(in, too_long, vector<std::string>{}, "", false))
+    TEST_EQUAL(consumed, 0)
+    algo.setFileResultConsumer({});
+    const ProSEAlgorithm::MultiFileSearchResult after = algo.searchWithModificationAnalysis(in, fasta_db, vector<std::string>{}, "", false);
+    omp_set_num_threads(threads);
+    TEST_EQUAL(after.per_file.size(), in.size())
+    for (Size f = 0; f < after.per_file.size(); ++f)
+    {
+      const PeptideIdentificationList& psms = after.per_file[f].peptide_ids;
+      TEST_TRUE(f == 0 ? psms.size() == expected_analysed[0].size() : same_psms(psms, expected_analysed[f % 2])) // (mzPeak rounds the retention times)
+    }
+  }
 #endif
   ABORT_IF(res.per_file.size() != files.size())
   for (Size f = 0; f < files.size(); ++f)
@@ -3882,6 +4373,624 @@ START_SECTION(([EXTRA] local fragment evidence on the ions of the scored charges
 }
 END_SECTION
 
+START_SECTION(([EXTRA] calibration in a multi-file search: each file gets the results it gets alone, next to files with other mass errors and after one with too few PSMs))
+{
+  // (before the other sections that calibrate: nothing has registered the meta value names of a calibration yet)
+  const vector<FASTAFile::FASTAEntry> fasta_db = calibration_fasta_db_();
+  vector<std::string> files(10);
+  for (Size f = 0; f < files.size(); ++f)
+  {
+    const double offset = 3.0 * (f % 4); // ppm
+    vector<double> ppm_shifts = {-1.0, 0.0, 0.0, 1.0, -0.5, 0.5, 0.0, -0.2, 0.2, 0.1, -0.1, 0.3};
+    for (double& shift : ppm_shifts) { shift += offset; }
+    if (f == 0) { ppm_shifts.resize(2); } // fewer than calibration:min_psms
+    const PeakMap spectra = build_calibration_spectra_(ppm_shifts, /*etd_ions*/ false, offset);
+    if (f == 0) // (the index is built next to the searches, whose calibrations wait for it)
+    {
+      files[f] = store_first_file_(spectra);
+      continue;
+    }
+    NEW_TMP_FILE_EXT(files[f], "_" + StringUtils::toStr(f) + ".mzML")
+    FileHandler().storeExperiment(files[f], spectra, {FileTypes::MZML});
+  }
+  const ScopedOpenMPThreads threads(12); // from 12 threads on, the files are searched next to each other
+  for (const std::string gpu : {"off", "always"})
+  {
+    for (const std::string recalibrate : {"offset", "none"}) // ('none': the tolerances hold the offset of the file)
+    {
+      ProSEAlgorithm_test algo;
+      configure_calibration_params_(algo, /*lower_ppm*/ 20.0, /*upper_ppm*/ 20.0, /*min_psms*/ 3);
+      Param p = algo.getParameters();
+      p.setValue("gpu", gpu);
+      p.setValue("calibration:recalibrate", recalibrate);
+      p.setValue("calibration:min_fragment_tolerance", 1.0);
+      algo.setParameters(p);
+
+      std::ostringstream warnings; // of all threads
+      getGlobalLogWarn().insert(warnings);
+      ProSEAlgorithm::MultiFileSearchResult together;
+      bool device = true;
+      try { together = algo.searchWithModificationAnalysis(files, fasta_db, vector<std::string>{}, "", false); }
+      catch (const Exception::InvalidParameter&) { device = false; }
+      getGlobalLogWarn().remove(warnings);
+      if (!device)
+      {
+        TEST_STRING_EQUAL(gpu, "always")
+        SKIPPED_WITHOUT_GPU
+        break;
+      }
+      TEST_TRUE(warnings.str().find("Calibration: insufficient PSMs") != std::string::npos)
+      TEST_TRUE(warnings.str().find("post-processed one at a time") == std::string::npos) // the names came with the first file
+      TEST_EQUAL(together.per_file.size(), files.size())
+      ABORT_IF(together.per_file.size() != files.size())
+
+      std::set<double> fragment_tolerances;
+      for (Size f = 0; f < files.size(); ++f)
+      {
+        const ProSEAlgorithm::MultiFileSearchResult alone
+          = algo.searchWithModificationAnalysis(vector<std::string>{files[f]}, fasta_db, vector<std::string>{}, "", false);
+        PeptideIdentificationList psms = together.per_file[f].peptide_ids, expected = alone.per_file[0].peptide_ids;
+        for (PeptideIdentification& psm : psms) { psm.setIdentifier(""); } // (it holds the time of the search)
+        for (PeptideIdentification& psm : expected) { psm.setIdentifier(""); }
+        TEST_FALSE(psms.empty())
+        TEST_TRUE(psms == expected)
+        const ProteinIdentification::SearchParameters& parameters = together.per_file[f].protein_ids[0].getSearchParameters();
+        const ProteinIdentification::SearchParameters& expected_parameters = alone.per_file[0].protein_ids[0].getSearchParameters();
+        TEST_TRUE(parameters == expected_parameters)
+        TEST_TRUE(static_cast<const MetaInfoInterface&>(parameters) == static_cast<const MetaInfoInterface&>(expected_parameters))
+        TEST_EQUAL(parameters.metaValueExists("calibration:psms"), f > 0)
+        fragment_tolerances.insert(parameters.fragment_mass_tolerance);
+      }
+      if (recalibrate == "none") { TEST_TRUE(fragment_tolerances.size() >= 4) }
+    }
+  }
+
+  // A spectrum that is not searched (its precursor charge is outside the range) keeps its peaks, by which the calibration picks
+  // its spectra; its copies have none
+  PeakMap spectra = build_calibration_spectra_({1.0, 1.0}), evidence, query;
+  FragmentIonLikelihoodModel::PeakLists lists;
+  spectra[1].getPrecursors()[0].setCharge(7);
+  ProSEAlgorithm_test::preprocessSpectra_(spectra, 20.0, true, true, 0, 20, "auto", ProSEAlgorithm_test::DeisotopingSettings_{}, &lists, false,
+                                          &evidence, &query, nullptr,
+                                          [](const MSSpectrum& spectrum) { return spectrum.getPrecursors()[0].getCharge() < 7; });
+  for (Size i = 0; i < 2; ++i)
+  {
+    TEST_FALSE(spectra[i].empty())
+    TEST_EQUAL(query[i].empty(), i == 1)
+    TEST_EQUAL(evidence[i].empty(), i == 1)
+    TEST_EQUAL(lists.peaks(i) == 0, i == 1)
+    TEST_EQUAL(query[i].getPrecursors().size(), 1)
+  }
+}
+END_SECTION
+
+START_SECTION(([EXTRA] a multi-file search planned as one part by the total memory of the GPU is planned again by its free memory if that does not hold the index))
+{
+  // The parts of the database are decided without a GPU context where a quarter of the device's total memory holds the
+  // search (FragmentIndex::databaseParts()). If other processes hold the device, the build of the index finds too little
+  // free memory (FragmentIndex::GPUMemoryTaken): the search then splits the database as a search does that asks for the
+  // free memory at once, with the same results, instead of failing ('gpu' 'always') or indexing the whole database on
+  // the CPU ('auto'). By the test hooks of FragmentIndex: the total memory told, and the peptides the free memory holds.
+  struct Hooks : FragmentIndex
+  {
+    static void set(const size_t total_memory, const size_t free_peptides)
+    {
+      gpuTestHooks_().total_memory = total_memory;
+      gpuTestHooks_().free_peptides = free_peptides;
+    }
+  };
+  const size_t unset = std::numeric_limits<size_t>::max();
+  // six proteins: the residues of one in other orders
+  vector<FASTAFile::FASTAEntry> fasta_db = calibration_fasta_db_();
+  for (const Size step : {3, 7, 11, 13, 17}) // (coprime to the 200 residues)
+  {
+    const std::string& first = fasta_db[0].sequence;
+    std::string sequence(first.size(), ' ');
+    for (Size k = 0; k < first.size(); ++k) { sequence[k] = first[(k * step) % first.size()]; }
+    fasta_db.push_back({"P" + StringUtils::toStr(step), "Test", sequence});
+  }
+  vector<std::string> files(4);
+  const PeakMap spectra = build_calibration_spectra_(vector<double>(12, 0.0));
+  files[0] = store_first_file_(spectra);
+  for (Size f = 1; f < files.size(); ++f)
+  {
+    NEW_TMP_FILE_EXT(files[f], "_" + StringUtils::toStr(f) + ".mzML")
+    FileHandler().storeExperiment(files[f], spectra, {FileTypes::MZML});
+  }
+  // false: no device ('always' fails)
+  const auto search = [&](ProSEAlgorithm::MultiFileSearchResult& result, Size& planned_again)
+  {
+    ProSEAlgorithm_test algo;
+    configure_calibration_params_(algo, /*lower_ppm*/ 20.0, /*upper_ppm*/ 20.0);
+    Param p = algo.getParameters();
+    p.setValue("calibration:enabled", "false");
+    p.setValue("gpu", "always");
+    algo.setParameters(p);
+    std::ostringstream log; // of all threads
+    getGlobalLogInfo().insert(log);
+    bool device = true;
+    try { result = algo.searchWithModificationAnalysis(files, fasta_db, vector<std::string>{}, "", false); }
+    catch (const Exception::InvalidParameter&) { device = false; }
+    getGlobalLogInfo().remove(log);
+    planned_again = 0;
+    const std::string text = log.str(), message = "the parts of the database are decided again";
+    for (size_t at = text.find(message); at != std::string::npos; at = text.find(message, at + 1)) { ++planned_again; }
+    return device;
+  };
+  for (const int num_threads : {12, 1}) // (from 12 threads on, the files are searched next to each other and to the build of the index)
+  {
+    const ScopedOpenMPThreads threads(num_threads);
+    ProSEAlgorithm::MultiFileSearchResult whole, split, again;
+    Size planned_again = 0;
+    Hooks::set(size_t(1) << 40, unset); // one part by a quarter of the total memory, and the device holds its index
+    if (!search(whole, planned_again))
+    {
+      SKIPPED_WITHOUT_GPU
+      break;
+    }
+    TEST_EQUAL(planned_again, 0)
+    TEST_FALSE(whole.shared.chunked)
+    const Size peptides = whole.shared.indexed_peptides;
+    TEST_TRUE(peptides > 100)
+    // free memory for four fifths of the peptides: not for the whole index, but for that of a half of the database
+    Hooks::set(0, peptides - peptides / 5); // (no total memory told: the free memory is asked at once)
+    const bool split_searched = search(split, planned_again);
+    TEST_EQUAL(planned_again, 0)
+    Hooks::set(size_t(1) << 40, peptides - peptides / 5);
+    const bool again_searched = search(again, planned_again);
+    Hooks::set(unset, unset);
+    TEST_TRUE(split_searched)
+    TEST_TRUE(again_searched)
+    ABORT_IF(!split_searched || !again_searched)
+    TEST_EQUAL(planned_again, 1)
+    TEST_TRUE(split.shared.chunked)
+    TEST_TRUE(again.shared.chunked)
+    TEST_EQUAL(again.shared.indexed_peptides, split.shared.indexed_peptides)
+    TEST_EQUAL(again.shared.indexed_fragments_gpu, split.shared.indexed_fragments_gpu)
+    TEST_EQUAL(again.per_file.size(), files.size())
+    ABORT_IF(again.per_file.size() != files.size() || split.per_file.size() != files.size() || whole.per_file.size() != files.size())
+    for (Size f = 0; f < files.size(); ++f)
+    {
+      PeptideIdentificationList psms = again.per_file[f].peptide_ids, expected = split.per_file[f].peptide_ids;
+      for (PeptideIdentification& psm : psms) { psm.setIdentifier(""); } // (it holds the time of the search)
+      for (PeptideIdentification& psm : expected) { psm.setIdentifier(""); }
+      TEST_FALSE(psms.empty())
+      TEST_TRUE(psms == expected)
+      TEST_EQUAL(psms.size(), whole.per_file[f].peptide_ids.size())
+    }
+  }
+  Hooks::set(unset, unset);
+}
+END_SECTION
+
+START_SECTION(([EXTRA] the spectra of a GPU batch are scored when the device has counted it, and those of a batch that fails are searched on the CPU: the PSMs of a search on the CPU))
+{
+  // By the test hooks of FragmentIndex: 'gpu' 'auto' takes the device for an index of any size, and of every second batch
+  // the first attempt fails, of every fourth the second one too (with 'always' that is an error).
+  struct Hooks : FragmentIndex
+  {
+    static void set(const Size batch_fault_every)
+    {
+      gpuTestHooks_().small_auto = batch_fault_every > 0;
+      gpuTestHooks_().batch_fault_every = batch_fault_every;
+    }
+    static void noRoom(const bool on, const bool setup_fault)
+    {
+      gpuTestHooks_().small_auto = on;
+      gpuTestHooks_().no_host_index = on;
+      gpuTestHooks_().setup_fault = setup_fault;
+      gpuTestHooks_().free_peptides = on && !setup_fault ? 1 : std::numeric_limits<size_t>::max();
+    }
+  };
+  vector<FASTAFile::FASTAEntry> fasta_db = calibration_fasta_db_();
+  // A second protein, a part of its own below: two residues of each peptide swapped, so that both match most ions of a spectrum
+  std::string swapped = fasta_db[0].sequence;
+  for (Size i = 0, start = 0; i < swapped.size(); ++i)
+  {
+    if (swapped[i] != 'K' && swapped[i] != 'R') continue;
+    if (i > start + 4) { std::swap(swapped[start + 2], swapped[start + 3]); }
+    start = i + 1;
+  }
+  fasta_db.push_back({"P02", "Test", swapped});
+  const PeakMap twelve = build_calibration_spectra_(vector<double>(12, 0.0));
+  PeakMap spectra; // four batches of at most 2,048 spectra
+  for (Size i = 0; i < 6200; ++i)
+  {
+    MSSpectrum spectrum = twelve[i % twelve.size()];
+    spectrum.setRT(100.0 + double(i));
+    spectrum.setNativeID("spectrum=" + StringUtils::toStr(i));
+    spectra.addSpectrum(std::move(spectrum));
+  }
+  // The PSMs; @p on_gpu: the spectra whose candidates the device gave. False: no device ('always' fails). @p chunk_size: in parts
+  Size queries = 0, scored = 0; // the queries on the device (one per part), and the spectra whose candidates it scored, by the last one
+  const auto search = [&](const std::string& gpu, PeptideIdentificationList& psms, Size& on_gpu, const bool calibrated = false, const int chunk_size = 0)
+  {
+    ProSEAlgorithm_test algo;
+    configure_calibration_params_(algo, /*lower_ppm*/ 20.0, /*upper_ppm*/ 20.0);
+    Param p = algo.getParameters();
+    p.setValue("calibration:enabled", calibrated ? "true" : "false");
+    p.setValue("gpu", gpu);
+    p.setValue("database:chunk_size", chunk_size);
+    algo.setParameters(p);
+    std::ostringstream log; // of all threads
+    getGlobalLogInfo().insert(log);
+    PeakMap searched = spectra;
+    vector<ProteinIdentification> proteins;
+    bool device = true;
+    try { TEST_EQUAL(algo.search(searched, fasta_db, proteins, psms) == ProSEAlgorithm::ExitCodes::EXECUTION_OK, true) }
+    catch (const Exception::InvalidParameter&) { device = false; }
+    catch (const FragmentIndex::GPUMemoryTaken& taken) { TEST_STRING_EQUAL(taken.what(), "") } // (only the search of files plans again)
+    getGlobalLogInfo().remove(log);
+    for (PeptideIdentification& psm : psms) { psm.setIdentifier(""); } // (it holds the time of the search)
+    const std::string text = log.str(), message = "[ProSE] Candidates of ";
+    const size_t at = text.find(message);
+    on_gpu = at == std::string::npos ? 0 : static_cast<Size>(std::atoll(text.c_str() + at + message.size()));
+    queries = 0;
+    for (size_t next = at; next != std::string::npos; next = text.find(message, next + 1)) { ++queries; }
+    const size_t there = text.rfind(" s, those of ");
+    scored = there == std::string::npos ? 0 : static_cast<Size>(std::atoll(text.c_str() + there + 13));
+    return device;
+  };
+  PeptideIdentificationList on_cpu, on_device, with_faults;
+  Size on_gpu = 0;
+  search("off", on_cpu, on_gpu);
+  TEST_EQUAL(on_gpu, 0)
+  TEST_TRUE(on_cpu.size() > 2000) // (of four of the twelve peptides)
+  if (search("always", on_device, on_gpu))
+  {
+    TEST_EQUAL(on_gpu, spectra.size())
+    TEST_TRUE(on_device == on_cpu)
+    Hooks::set(2);
+    search("auto", with_faults, on_gpu);
+    TEST_TRUE(on_gpu > 0 && on_gpu < spectra.size()) // (the fourth batch is left to the CPU)
+    TEST_TRUE(with_faults == on_cpu)
+    // The same in two parts of the database, each of which has its candidates scored (CUDA)
+    PeptideIdentificationList in_parts, in_parts_with_faults;
+    search("auto", in_parts_with_faults, on_gpu, false, 1);
+    TEST_TRUE(on_gpu > 0 && on_gpu < spectra.size())
+    TEST_EQUAL(queries, 2)
+    TEST_TRUE(in_parts_with_faults == on_cpu)
+    Hooks::set(0);
+    search("always", in_parts, on_gpu, false, 1);
+    TEST_EQUAL(on_gpu, spectra.size())
+    TEST_EQUAL(queries, 2)
+    TEST_TRUE(in_parts == on_cpu)
+#ifndef __APPLE__
+    TEST_TRUE(scored > on_cpu.size() / 2) // (in parts, those without a candidate do not count)
+#endif
+    // The device cannot take a part, and the memory does not hold its fragment index: nobody plans the parts of these spectra
+    // again, so they are searched on the CPU against all parts, without an index if the set-up of the device fails
+    for (const bool fails : {false, true})
+    {
+      PeptideIdentificationList without_device;
+      Hooks::noRoom(true, fails);
+      search("auto", without_device, on_gpu, false, 1);
+      Hooks::noRoom(false, false);
+      TEST_EQUAL(on_gpu, 0)
+      TEST_EQUAL(without_device.size(), on_cpu.size())
+      TEST_TRUE(without_device == on_cpu)
+    }
+    // every attempt fails, with 'always' an error on the thread that feeds the device: it reaches the caller
+    Hooks::set(1);
+    TEST_FALSE(search("always", with_faults, on_gpu))
+    TEST_FALSE(search("always", with_faults, on_gpu, true)) // (that of the calibration)
+    Hooks::set(0);
+  }
+  else SKIPPED_WITHOUT_GPU
+}
+END_SECTION
+
+START_SECTION(([EXTRA] a search of several files on a device without a fragment index indexes the fragments on the host beside it, and its cores search spectra as well: the PSMs of a search on the CPU))
+{
+  // By the test hooks of FragmentIndex: 'gpu' 'auto' takes the device for an index of any size, the device builds no
+  // fragment index, the first batch of the device lets the host index the fragments and waits for them, and the cores take
+  // every second of their blocks of 64 spectra of a file whose main query finds the host index ready (no timing decides
+  // which spectra). Of eight files, at most six are in flight: the last ones find it.
+  struct Hooks : FragmentIndex
+  {
+    static void set(const bool on, const int host_hold = 0, const bool host_holds = true)
+    {
+      gpuTestHooks_().small_auto = on;
+      gpuTestHooks_().device_index = on ? 0 : -1;
+      gpuTestHooks_().cpu_block_every = on ? 2 : -1;
+      gpuTestHooks_().host_pays = on;
+      gpuTestHooks_().host_hold = host_hold;
+      gpuTestHooks_().no_host_index = !host_holds;
+    }
+  };
+  const vector<FASTAFile::FASTAEntry> fasta_db = calibration_fasta_db_();
+  const PeakMap twelve = build_calibration_spectra_(vector<double>(12, 0.0));
+  PeakMap spectra; // two batches of the device
+  for (Size i = 0; i < 2500; ++i)
+  {
+    MSSpectrum spectrum = twelve[i % twelve.size()];
+    spectrum.setRT(100.0 + double(i));
+    spectrum.setNativeID("spectrum=" + StringUtils::toStr(i));
+    spectra.addSpectrum(std::move(spectrum));
+  }
+  vector<std::string> files(8);
+  for (Size f = 0; f < files.size(); ++f)
+  {
+    NEW_TMP_FILE_EXT(files[f], "_" + StringUtils::toStr(f) + ".mzML")
+    FileHandler().storeExperiment(files[f], spectra, {FileTypes::MZML});
+  }
+  // The PSMs of the files, the log of all threads and the fragments that the search reports as indexed
+  Size fragments = 0;
+  bool wide = false; // fragment tolerance: 0.5 Da, which no fragment index of a device takes
+  const auto search = [&](const std::string& gpu, const bool calibration, std::string& text)
+  {
+    ProSEAlgorithm_test algo;
+    configure_calibration_params_(algo, /*lower_ppm*/ 20.0, /*upper_ppm*/ 20.0);
+    Param p = algo.getParameters();
+    p.setValue("calibration:enabled", calibration ? "true" : "false");
+    p.setValue("gpu", gpu);
+    if (wide)
+    {
+      p.setValue("fragment:mass_tolerance", 0.5);
+      p.setValue("fragment:mass_tolerance_unit", "Da");
+    }
+    algo.setParameters(p);
+    std::ostringstream log;
+    getGlobalLogInfo().insert(log);
+    const ProSEAlgorithm::MultiFileSearchResult result = algo.searchWithModificationAnalysis(files, fasta_db, vector<std::string>{}, "", false);
+    getGlobalLogInfo().remove(log);
+    text = log.str();
+    fragments = result.shared.indexed_fragments;
+    vector<PeptideIdentificationList> psms;
+    for (const auto& file : result.per_file)
+    {
+      psms.push_back(file.peptide_ids);
+      for (PeptideIdentification& psm : psms.back()) { psm.setIdentifier(""); } // (it holds the time of the search)
+    }
+    return psms;
+  };
+  const auto count = [](const std::string& text, const std::string& message)
+  {
+    Size n = 0;
+    for (size_t at = text.find(message); at != std::string::npos; at = text.find(message, at + 1)) { ++n; }
+    return n;
+  };
+  const std::string host = "The host indexes the fragments beside the GPU", cores = "[ProSE] Beside the GPU, the cores searched the candidates of ",
+                    plan = "[ProSE] Plan: the whole database (";
+  for (const int num_threads : {12, 1}) // (one thread: no cores beside the device, and no index for them)
+  {
+    const ScopedOpenMPThreads threads(num_threads);
+    for (const bool calibration : {false, true})
+    {
+      std::string text;
+      const vector<PeptideIdentificationList> on_cpu = search("off", calibration, text);
+      const Size cpu_fragments = fragments;
+      TEST_EQUAL(on_cpu.size(), files.size())
+      TEST_EQUAL(count(text, host), 0)
+      TEST_EQUAL(count(text, plan), 1) // (one line for every search)
+      TEST_EQUAL(count(text, " is searched on the CPU ('gpu' is 'off')."), 1)
+      Hooks::set(true);
+      const vector<PeptideIdentificationList> shared = search("auto", calibration, text);
+      Hooks::set(false);
+      TEST_TRUE(shared == on_cpu)
+      TEST_FALSE(on_cpu.empty() || on_cpu[0].empty())
+      if (text.find("[ProSE] Candidates of ") == std::string::npos) // (no GPU backend, or no device)
+      {
+        SKIPPED_WITHOUT_GPU
+        continue;
+      }
+      TEST_EQUAL(count(text, host), num_threads > 1 ? 1 : 0)
+      TEST_EQUAL(count(text, cores) > 0, num_threads > 1)
+      TEST_EQUAL(count(text, plan), 1)
+      TEST_EQUAL(count(text, " is searched on the GPU ("), 1)
+      TEST_EQUAL(count(text, "The cores index the fragments on the host beside it ("), num_threads > 1 ? 1 : 0)
+      if (num_threads > 1) { TEST_EQUAL(fragments, cpu_fragments) } // (the report: those of the host index)
+      // of the last file, the cores searched every second block
+      Size by_cores = 0;
+      for (size_t at = text.find(cores); at != std::string::npos; at = text.find(cores, at + 1))
+      {
+        by_cores += static_cast<Size>(std::atoll(text.c_str() + at + cores.size()));
+      }
+      TEST_EQUAL(by_cores > 0, num_threads > 1)
+      // 'always': the device alone, as before
+      Hooks::set(true);
+      const vector<PeptideIdentificationList> alone = search("always", calibration, text);
+      Hooks::set(false);
+      TEST_TRUE(alone == on_cpu)
+      TEST_EQUAL(count(text, host) + count(text, cores), 0)
+      if (num_threads == 1 || calibration) { continue; } // (the rest once)
+      // A search that ends before the host has indexed its first fragment (hook: that build waits for it) gives the build
+      // up: the device has searched alone
+      Hooks::set(true, 60);
+      const vector<PeptideIdentificationList> ended = search("auto", calibration, text);
+      Hooks::set(false);
+      TEST_TRUE(ended == on_cpu)
+      TEST_EQUAL(count(text, host), 1)
+      TEST_EQUAL(count(text, "The search has ended: the fragments are not indexed on the host"), 1)
+      TEST_EQUAL(fragments, 0)
+      // Nor is one begun where the memory does not hold it
+      Hooks::set(true, 0, false);
+      const vector<PeptideIdentificationList> no_memory = search("auto", calibration, text);
+      Hooks::set(false);
+      TEST_TRUE(no_memory == on_cpu)
+      TEST_EQUAL(count(text, host) + count(text, cores), 0)
+      TEST_EQUAL(count(text, "The memory does not hold the fragments on the host beside it ("), 1)
+      // The host index does not depend on what the device could index
+      wide = true;
+      const vector<PeptideIdentificationList> wide_on_cpu = search("off", calibration, text);
+      Hooks::set(true);
+      const vector<PeptideIdentificationList> wide_shared = search("auto", calibration, text);
+      Hooks::set(false);
+      wide = false;
+      TEST_TRUE(wide_shared == wide_on_cpu)
+      TEST_FALSE(wide_on_cpu == on_cpu)
+      TEST_EQUAL(count(text, host), 1)
+      TEST_EQUAL(count(text, cores) > 0, true)
+      // and one file has no host index beside the device
+      const vector<std::string> all = std::exchange(files, vector<std::string>(1, files[0]));
+      Hooks::set(true);
+      const vector<PeptideIdentificationList> one = search("auto", calibration, text);
+      Hooks::set(false);
+      files = all;
+      TEST_TRUE(one.size() == 1 && one[0] == on_cpu[0])
+      TEST_EQUAL(count(text, host) + count(text, cores), 0)
+    }
+  }
+}
+END_SECTION
+
+START_SECTION(([EXTRA] a search of several files that starts again: the files whose results the consumer has keep their calibration, and it does not get them again))
+{
+  vector<FASTAFile::FASTAEntry> fasta_db = calibration_fasta_db_();
+  fasta_db.push_back({"P02", "Far", "GSDEAHLLNEFPIYTVSGDWQNLAEK"});
+  const PeakMap spectra = build_calibration_spectra_({0.0, 2.0, 4.0, 5.0, 6.0, 7.0, 7.0, 8.0, 9.0, 10.0, 12.0, 14.0});
+  vector<std::string> files(3);
+  for (Size f = 0; f < files.size(); ++f)
+  {
+    NEW_TMP_FILE_EXT(files[f], "_" + StringUtils::toStr(f) + ".mzML")
+    FileHandler().storeExperiment(files[f], spectra, {FileTypes::MZML});
+  }
+  for (const int chunk_size : {0, 1}) // (1: in parts)
+  for (const int num_threads : {12, 1})
+  {
+    const ScopedOpenMPThreads threads(num_threads);
+    ProSEAlgorithm_test algo;
+    configure_calibration_params_(algo, /*lower_ppm*/ 20.0, /*upper_ppm*/ 30.0);
+    Param p = algo.getParameters();
+    p.setValue("gpu", "off");
+    p.setValue("rescore", "false");
+    p.setValue("database:chunk_size", chunk_size);
+    algo.setParameters(p);
+    std::mutex m;
+    vector<Size> consumed;
+    algo.setFileResultConsumer([&](const Size i, const ProSEAlgorithm::SearchResult&)
+    {
+      const std::lock_guard<std::mutex> lock(m);
+      consumed.push_back(i);
+    });
+    // As after a restart: the consumer has the result of the first file, searched with a calibration that no pass measures here
+    auto known = std::make_shared<ProSEAlgorithm_test::CalibrationResult_>();
+    known->success = true;
+    known->cal_lower = 17.0;
+    known->cal_upper = 19.0;
+    known->fragment_tolerance = 18.5;
+    vector<std::shared_ptr<const ProSEAlgorithm_test::CalibrationResult_>> given(files.size());
+    given[0] = known;
+    algo.results_given_ = &given;
+    const auto result = algo.searchWithPlannedParts_(files, fasta_db, nullptr, {}, "", false, false);
+    algo.results_given_ = nullptr;
+    TEST_EQUAL(result.per_file.size(), files.size())
+    for (Size f = 0; f < result.per_file.size(); ++f)
+    {
+      TEST_FALSE(result.per_file[f].peptide_ids.empty())
+      TEST_EQUAL(result.per_file[f].protein_ids[0].getSearchParameters().fragment_mass_tolerance == 18.5, f == 0)
+    }
+    TEST_TRUE(consumed == vector<Size>(1, 1)) // (nor that of the last file: the caller writes it)
+    TEST_TRUE(given[0] == known)
+    TEST_TRUE(given[1] != nullptr && given[1]->fragment_tolerance == result.per_file[1].protein_ids[0].getSearchParameters().fragment_mass_tolerance)
+  }
+}
+END_SECTION
+
+START_SECTION(([EXTRA] a search that loses the GPU: the fragments are indexed on the host in its place, or the parts of the database are decided again for the CPU, with the PSMs of a search on the CPU))
+{
+  // By the test hooks of FragmentIndex: 'gpu' 'auto' takes the device for an index of any size, every batch fails, so that
+  // the device is given up in the second file (after three batches), and the host holds the fragment index or does not.
+  struct Hooks : FragmentIndex
+  {
+    static void set(const bool on, const bool no_host_index = false)
+    {
+      gpuTestHooks_().small_auto = on;
+      gpuTestHooks_().device_index = on ? 0 : -1;
+      gpuTestHooks_().batch_fault_every = on ? 1 : 0;
+      gpuTestHooks_().no_host_index = no_host_index;
+    }
+  };
+  const vector<FASTAFile::FASTAEntry> fasta_db = calibration_fasta_db_();
+  const PeakMap twelve = build_calibration_spectra_(vector<double>(12, 0.0));
+  PeakMap spectra; // two batches
+  for (Size i = 0; i < 2100; ++i)
+  {
+    MSSpectrum spectrum = twelve[i % twelve.size()];
+    spectrum.setRT(100.0 + double(i));
+    spectrum.setNativeID("spectrum=" + StringUtils::toStr(i));
+    spectra.addSpectrum(std::move(spectrum));
+  }
+  vector<std::string> files(3);
+  for (Size f = 0; f < files.size(); ++f)
+  {
+    NEW_TMP_FILE_EXT(files[f], "_" + StringUtils::toStr(f) + ".mzML")
+    FileHandler().storeExperiment(files[f], spectra, {FileTypes::MZML});
+  }
+  std::atomic<Size> consumed {0};
+  const auto search = [&](const std::string& gpu, const bool consumer, std::string& text)
+  {
+    ProSEAlgorithm_test algo;
+    configure_calibration_params_(algo, /*lower_ppm*/ 20.0, /*upper_ppm*/ 20.0);
+    Param p = algo.getParameters();
+    p.setValue("calibration:enabled", "false");
+    p.setValue("gpu", gpu);
+    p.setValue("rescore", "false"); // (else the consumer may have to wait for a model of all files)
+    algo.setParameters(p);
+    if (consumer) { algo.setFileResultConsumer([&consumed](Size, const ProSEAlgorithm::SearchResult&) { ++consumed; }); }
+    std::ostringstream log; // of all threads
+    getGlobalLogInfo().insert(log);
+    getGlobalLogWarn().insert(log);
+    ProSEAlgorithm::MultiFileSearchResult result;
+    const auto end_log = [&]()
+    {
+      getGlobalLogInfo().remove(log);
+      getGlobalLogWarn().remove(log);
+      text = log.str();
+    };
+    try { result = algo.searchWithModificationAnalysis(files, fasta_db, vector<std::string>{}, "", false); }
+    catch (...)
+    {
+      end_log();
+      throw;
+    }
+    end_log();
+    vector<PeptideIdentificationList> psms;
+    for (const auto& file : result.per_file)
+    {
+      psms.push_back(file.peptide_ids);
+      for (PeptideIdentification& psm : psms.back()) { psm.setIdentifier(""); } // (it holds the time of the search)
+    }
+    return psms;
+  };
+  const std::string given_up = "searching on the CPU from here on", again = "the parts of the database are decided again, for the CPU";
+  for (const int num_threads : {12, 1}) // (12: the files are searched next to each other)
+  {
+    const ScopedOpenMPThreads threads(num_threads);
+    std::string text;
+    const vector<PeptideIdentificationList> on_cpu = search("off", false, text);
+    TEST_EQUAL(on_cpu.size(), files.size())
+    TEST_FALSE(on_cpu.empty() || on_cpu[0].empty())
+    Hooks::set(true);
+    const vector<PeptideIdentificationList> in_place = search("auto", false, text);
+    Hooks::set(false);
+    TEST_TRUE(in_place == on_cpu)
+    if (text.find(given_up) == std::string::npos)
+    {
+      SKIPPED_WITHOUT_GPU
+      break;
+    }
+    TEST_TRUE(text.find("[FragmentIndex] Host index ") != std::string::npos)
+    TEST_TRUE(text.find(again) == std::string::npos)
+    Hooks::set(true, true);
+    const vector<PeptideIdentificationList> planned_again = search("auto", false, text);
+    TEST_TRUE(planned_again == on_cpu)
+    TEST_TRUE(text.find(given_up) != std::string::npos)
+    TEST_TRUE(text.find(again) != std::string::npos)
+    TEST_TRUE(text.find(" is searched on the CPU (the GPU failed, or its memory is taken).") != std::string::npos)
+    // One file after the other: the consumer has the result of the first file by then, and takes each only once (not that of the last one)
+    if (num_threads == 1)
+    {
+      TEST_TRUE(search("auto", true, text) == on_cpu)
+      TEST_TRUE(text.find(again) != std::string::npos)
+      TEST_EQUAL(consumed, files.size() - 1)
+    }
+    Hooks::set(false);
+  }
+  Hooks::set(false);
+}
+END_SECTION
+
 START_SECTION(([EXTRA] calibration preserves asymmetric bias - normal case))
 {
   // User sets an asymmetric [20, 30] ppm window (skewed toward a known positive
@@ -4051,6 +5160,137 @@ START_SECTION(([EXTRA] calibration pass windows: at least 20 ppm; in Da twice th
   const auto& cal = algo.last_calibration_result_;
   TEST_EQUAL(cal.success, true)
   TEST_EQUAL(cal.fragment_tolerance >= 0.02 - 1e-9 && cal.fragment_tolerance < 0.1, true)
+}
+END_SECTION
+
+START_SECTION(([EXTRA] calibration with a precursor window above 500 ppm or 0.5 Da: the search of a single run stays a closed one, on all peptides))
+{
+  // With calibration, the index of a single search holds the peptides in the windows of the calibration pass plus, for
+  // the shift of calibration:recalibrate offset, the configured ones (buildFragmentIndex_()). Above a configured 500 ppm
+  // or 0.5 Da these windows pass the limit of a closed search. As parameters of the index during the build they made
+  // it take the search for an open one: every peptide indexed with its fragments, an open-search warning, and 'gpu'
+  // ignored, also 'always'. The search is a closed one now, on the device if asked, and still on every peptide.
+  vector<FASTAFile::FASTAEntry> fasta_db = calibration_fasta_db_();
+  fasta_db.push_back({"P02", "Far", "GSDEAHLLNEFPIYTVSGDWQNLAEK"}); // (one tryptic peptide, for the charge 5 spectrum below)
+  const AASequence far = AASequence::fromString(fasta_db[1].sequence);
+  const auto without_run_identifier = [](PeptideIdentificationList psms) // (it holds the time of the search)
+  {
+    for (PeptideIdentification& psm : psms) { psm.setIdentifier(""); }
+    return psms;
+  };
+  struct Case { bool ppm; double window, shift; }; // (shift: of the measured precursors, in Th)
+  for (const auto& [is_ppm, window_size, shift_th] : {Case{true, 600.0, 0.0}, Case{false, 0.6, 0.25}, Case{false, 0.2, 0.15}})
+  {
+    const bool ppm = is_ppm;
+    const double window = window_size, shift = shift_th;
+    PeakMap spectra = build_calibration_spectra_({0.0, 2.0, 4.0, 5.0, 6.0, 7.0, 7.0, 8.0, 9.0, 10.0, 12.0, 14.0});
+    if (!ppm)
+    {
+      // In Da every precursor is measured 0.25 Th too high. For the charge 2 spectra that is 0.5 Da, within the 0.6 Da
+      // of the pass, which finds the offset. For a charge 5 spectrum it is 1.25 Da: the main search finds its peptide
+      // around the corrected m/z, but 1.2 Da (the window of the pass and the configured one) around the measured mass
+      // do not hold it. An index restricted to those windows would lose the PSM. The same with a window of 0.2 Da, whose
+      // sum with that of the pass, 0.4 Da, is within the limit of a closed search: 0.75 Da for charge 5.
+      spectra = build_calibration_spectra_(vector<double>(12, 0.0));
+      bool far_alone = true; // (no window of another spectrum holds the peptide)
+      for (MSSpectrum& spectrum : spectra)
+      {
+        Precursor precursor = spectrum.getPrecursors()[0];
+        far_alone = far_alone && std::fabs((precursor.getMZ() - Constants::PROTON_MASS_U) * precursor.getCharge() - far.getMonoWeight()) > 8.0;
+        precursor.setMZ(precursor.getMZ() + shift);
+        spectrum.setPrecursors({precursor});
+      }
+      TEST_EQUAL(far_alone, true)
+      TheoreticalSpectrumGenerator tsg;
+      Param tsg_param = tsg.getParameters();
+      tsg_param.setValue("add_first_prefix_ion", "true");
+      tsg.setParameters(tsg_param);
+      MSSpectrum spectrum;
+      tsg.getSpectrum(spectrum, far, 1, 2);
+      spectrum.sortByPosition();
+      spectrum.setMSLevel(2);
+      spectrum.setRT(spectra[spectra.size() - 1].getRT() + 1.0);
+      Precursor precursor;
+      precursor.setMZ(far.getMZ(5) + shift);
+      precursor.setCharge(5);
+      spectrum.setPrecursors({precursor});
+      spectrum.setNativeID("spectrum=" + StringUtils::toStr(spectra.size()));
+      spectra.addSpectrum(std::move(spectrum));
+    }
+    const std::string far_spectrum = spectra[spectra.size() - 1].getNativeID();
+    const std::function<const PeakMap*(Size)> searched = [&spectra](Size) { return &spectra; };
+    const auto configure = [ppm, window](ProSEAlgorithm& algo, const std::string& gpu)
+    {
+      configure_calibration_params_(algo, /*lower_ppm*/ 600.0, /*upper_ppm*/ 600.0, /*min_psms*/ 3);
+      Param p = algo.getParameters();
+      if (!ppm)
+      {
+        p.setValue("precursor:mass_tolerance_lower", window);
+        p.setValue("precursor:mass_tolerance_upper", window);
+        p.setValue("precursor:mass_tolerance_unit", "Da");
+        p.setValue("precursor:isotope_error_min", 0); // (the windows of another isotope peak would hold the peptide)
+        p.setValue("precursor:isotope_error_max", 0);
+        p.setValue("calibration:precursor_sigma_factor", 0.0); // (the default: the main search keeps the configured window)
+      }
+      p.setValue("calibration:recalibrate", "offset"); // (the default of the tool)
+      p.setValue("gpu", gpu);
+      algo.setParameters(p);
+    };
+    // the peptide of the last spectrum's PSM
+    const auto last_hit = [&far_spectrum](const PeptideIdentificationList& psms)
+    {
+      for (const PeptideIdentification& psm : psms)
+      {
+        if (psm.getMetaValue("spectrum_reference", DataValue("")).toString() == far_spectrum && !psm.getHits().empty())
+        {
+          return std::string(psm.getHits()[0].getSequence().toString());
+        }
+      }
+      return std::string("(no PSM)");
+    };
+    ProSEAlgorithm_test algo;
+    configure(algo, "off");
+    ProSEAlgorithm::SearchContext full = algo.prepareContext(fasta_db, false);
+    std::ostringstream warnings;
+    getGlobalLogWarn().insert(warnings);
+    const Size indexed = algo.prepareContext_(vector<FASTAFile::FASTAEntry>(fasta_db), false, searched).fragment_index.getPeptides().size();
+    getGlobalLogWarn().remove(warnings);
+    TEST_EQUAL(indexed, full.fragment_index.getPeptides().size())
+    TEST_TRUE(warnings.str().find("Open-search mode") == std::string::npos)
+
+    // the PSMs of an index built without the spectra
+    PeakMap for_single = spectra, for_full = spectra;
+    vector<ProteinIdentification> proteins, expected_proteins;
+    PeptideIdentificationList psms, expected;
+    TEST_EQUAL(algo.search(for_single, fasta_db, proteins, psms) == ProSEAlgorithm::ExitCodes::EXECUTION_OK, true)
+    TEST_EQUAL(algo.last_calibration_result_.success, true)
+    TEST_EQUAL(algo.search(for_full, full, expected_proteins, expected) == ProSEAlgorithm::ExitCodes::EXECUTION_OK, true)
+    TEST_FALSE(psms.empty())
+    TEST_TRUE(without_run_identifier(psms) == without_run_identifier(expected))
+    if (!ppm)
+    {
+      TEST_REAL_SIMILAR(algo.last_calibration_result_.precursor_raw_shift, shift)
+      TEST_EQUAL(last_hit(psms), far.toString())
+    }
+
+    // 'gpu' 'always': an error without a device, else the search is the device's, with the same PSMs
+    ProSEAlgorithm_test on_device;
+    configure(on_device, "always");
+    bool device = true, without_fragments = false;
+    try { without_fragments = on_device.prepareContext_(vector<FASTAFile::FASTAEntry>(fasta_db), false, searched).fragment_index.isWithoutFragments(); }
+    catch (const Exception::InvalidParameter&) { device = false; }
+    TEST_EQUAL(without_fragments, device)
+    if (device)
+    {
+      PeakMap for_device = spectra;
+      vector<ProteinIdentification> device_proteins;
+      PeptideIdentificationList device_psms;
+      TEST_EQUAL(on_device.search(for_device, fasta_db, device_proteins, device_psms) == ProSEAlgorithm::ExitCodes::EXECUTION_OK, true)
+      TEST_TRUE(without_run_identifier(device_psms) == without_run_identifier(expected))
+      if (!ppm) { TEST_EQUAL(last_hit(device_psms), far.toString()) }
+    }
+    else SKIPPED_WITHOUT_GPU
+  }
 }
 END_SECTION
 
@@ -4585,6 +5825,79 @@ START_SECTION(([EXTRA] calibration:recalibrate corrects the co-isolated precurso
   algo.applyRecalibration_(cal, untouched, nullptr, nullptr);
   TEST_EQUAL(untouched[0].getPrecursors()[0].getMZ() == 700.0 && untouched[0][0].getMZ() == 400.0, true)
   TEST_EQUAL(untouched[0].metaValueExists(ProSEAlgorithm_test::OBSERVED_COISOLATED_MZ), false)
+}
+END_SECTION
+
+START_SECTION(([EXTRA] calibration:recalibrate offset: the constant error of a spectrum is taken once, and every peak gets the m/z of correct()))
+{
+  using Model = ProSEAlgorithm_test::MzRecalibration_;
+  // constant(): the error of the model at one retention time does not depend on the m/z (no slope and no curve, in
+  // the chunk or in both chunks it is interpolated between)
+  Model none, offset, linear, mixed, curve;
+  offset.chunks = {{100.0, 5.3, 0.0, 10}, {300.0, -2.1, 0.0, 10}};
+  linear.chunks = {{100.0, 5.3, 0.004, 10}};
+  mixed.chunks = {{100.0, 5.3, 0.0, 10}, {300.0, -2.1, 0.004, 10}};
+  curve.chunks = {{100.0, 5.3, 0.0, 10}};
+  curve.chunks[0].c2 = 0.7;
+  curve.chunks[0].s_lo = 10.0;
+  curve.chunks[0].s_hi = 45.0;
+  TEST_EQUAL(offset.chunks[0].constant(), true)
+  TEST_EQUAL(linear.chunks[0].constant(), false)
+  TEST_EQUAL(curve.chunks[0].constant(), false) // (no slope, but a curve)
+  TEST_EQUAL(none.at(100.0).constant(), true)   // (no correction at all)
+  TEST_EQUAL(offset.at(50.0).constant(), true)
+  TEST_EQUAL(offset.at(200.0).constant(), true) // between the two chunks
+  TEST_EQUAL(linear.at(100.0).constant(), false)
+  TEST_EQUAL(mixed.at(50.0).constant(), true)   // the first chunk alone
+  TEST_EQUAL(mixed.at(200.0).constant(), false) // interpolated with a line
+  TEST_EQUAL(mixed.at(400.0).constant(), false) // the line alone
+  TEST_EQUAL(curve.at(100.0).constant(), false)
+
+  // applyRecalibration_() takes the error of such a model out of the loop over the peaks: the peaks of the searched
+  // spectra and of their copies get the m/z of correct(), bit for bit, as with every other model, in ppm and in Da
+  std::mt19937 rng(5);
+  std::uniform_real_distribution<double> mz(100.0, 2000.0);
+  Size peaks = 0, moved = 0, different = 0;
+  for (const bool ppm : {true, false})
+  {
+    for (Model model : {offset, linear, mixed, curve})
+    {
+      model.ppm = ppm;
+      ProSEAlgorithm_test algo;
+      ProSEAlgorithm_test::CalibrationResult_ cal;
+      cal.success = true;
+      cal.fragment_recalibration = model;
+      PeakMap spectra;
+      for (const double rt : {50.0, 100.0, 200.0, 250.0, 300.0, 400.0})
+      {
+        MSSpectrum spectrum;
+        spectrum.setMSLevel(2);
+        spectrum.setRT(rt);
+        for (Size i = 0; i < 60; ++i) { spectrum.emplace_back(mz(rng), 1.0f); }
+        spectrum.sortByPosition();
+        spectra.addSpectrum(spectrum);
+      }
+      const PeakMap measured = spectra;
+      PeakMap query = spectra, evidence = spectra;
+      // (a curve with the measured peaks at hand makes the searched spectra again: here it corrects them in place)
+      if (model.curve()) { algo.applyRecalibration_(cal, spectra, nullptr, &evidence); }
+      else { algo.applyRecalibration_(cal, spectra, &query, &evidence); }
+      for (Size s = 0; s < measured.size(); ++s)
+      {
+        for (Size k = 0; k < measured[s].size(); ++k)
+        {
+          const double expected = model.correct(measured[s][k].getMZ(), measured[s].getRT());
+          ++peaks;
+          if (expected != measured[s][k].getMZ()) { ++moved; }
+          if (spectra[s][k].getMZ() != expected || evidence[s][k].getMZ() != expected
+              || (!model.curve() && query[s][k].getMZ() != expected)) { ++different; }
+        }
+      }
+    }
+  }
+  TEST_EQUAL(peaks, 2 * 4 * 6 * 60)
+  TEST_EQUAL(moved, peaks)
+  TEST_EQUAL(different, 0)
 }
 END_SECTION
 
@@ -5909,6 +7222,313 @@ START_SECTION(([EXTRA] raw retrieval recovers a candidate removed by scoring pea
 }
 END_SECTION
 
+START_SECTION(([EXTRA] filterLocalPeaks_ keeps the most intense peaks of each window by counted ranks or by selection, and hands the unfiltered peaks over))
+{
+  // The most intense peaks of each 100 Th window, of equally intense ones those at the lower m/z. Three routes give
+  // them: a window of up to `top` peaks is kept whole, up to 256 peaks the peaks before each one are counted over all
+  // pairs, above that the first `top` are selected. Reference: a stable sort of every window.
+  const auto windows = [](const MSSpectrum& spectrum, const std::function<void(std::vector<Size>&)>& first_peaks) {
+    std::vector<Size> kept;
+    for (Size begin = 0; begin < spectrum.size();)
+    {
+      Size end = begin + 1;
+      while (end < spectrum.size() && spectrum[end].getMZ() - spectrum[begin].getMZ() < 100.0) { ++end; }
+      std::vector<Size> window(end - begin);
+      std::iota(window.begin(), window.end(), begin);
+      first_peaks(window);
+      std::sort(window.begin(), window.end());
+      kept.insert(kept.end(), window.begin(), window.end());
+      begin = end;
+    }
+    MSSpectrum result = spectrum;
+    result.select(kept);
+    return result;
+  };
+  const auto reference = [&windows](const MSSpectrum& spectrum, Size top) {
+    return windows(spectrum, [&spectrum, top](std::vector<Size>& window) {
+      std::stable_sort(window.begin(), window.end(), [&spectrum](Size a, Size b) { return spectrum[a].getIntensity() > spectrum[b].getIntensity(); });
+      window.resize(std::min(window.size(), top));
+    });
+  };
+  // three windows: `first` peaks from m/z 100 on, five from 200 on (kept whole), `last` from 300 on; intensities of
+  // `levels` different values (1: all equal), among them zeros of both signs and infinity
+  std::mt19937 rng(99);
+  const auto spectrum_of = [&rng](Size first, Size last, int levels, bool arrays) {
+    MSSpectrum spectrum;
+    const auto add = [&](double from, Size count) {
+      for (Size i = 0; i < count; ++i)
+      {
+        float intensity = static_cast<float>(std::uniform_int_distribution<int>(1, levels)(rng));
+        switch (levels == 1 ? 9 : std::uniform_int_distribution<int>(0, 29)(rng))
+        {
+          case 0: intensity = 0.0f; break;
+          case 1: intensity = -0.0f; break;
+          case 2: intensity = std::numeric_limits<float>::infinity(); break;
+          default: break;
+        }
+        spectrum.emplace_back(from + 99.0 * static_cast<double>(i) / static_cast<double>(count), intensity);
+      }
+    };
+    add(100.0, first);
+    add(200.0, 5);
+    add(300.0, last);
+    if (arrays)
+    {
+      spectrum.getIntegerDataArrays().resize(1);
+      spectrum.getIntegerDataArrays()[0].setName("original_index");
+      for (Size i = 0; i < spectrum.size(); ++i) { spectrum.getIntegerDataArrays()[0].push_back(static_cast<Int>(i)); }
+    }
+    return spectrum;
+  };
+  const auto same_peaks = [](const MSSpectrum& a, const MSSpectrum& b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
+  };
+
+  Size compared = 0, wrong = 0, wrong_all_peaks = 0;
+  for (const Size top : {1, 3, 20})
+  {
+    // (20, 21: the last window kept whole and the first one counted for the usual 20 peaks; 256, 257: the last one
+    // counted and the first one selected)
+    for (const Size peaks : {1, 2, 3, 4, 19, 20, 21, 22, 60, 255, 256, 257, 258, 600})
+    {
+      for (const int levels : {1, 4, 100000})
+      {
+        for (const bool arrays : {false, true})
+        {
+          const MSSpectrum input = spectrum_of(peaks, peaks > 1 ? peaks - 1 : 1, levels, arrays);
+          const MSSpectrum expected = reference(input, top);
+          MSSpectrum filtered = input;
+          ProSEAlgorithm_test::filterLocalPeaks_(filtered, top);
+          ++compared;
+          if (!(filtered == expected)) { ++wrong; }
+          // with the unfiltered peaks handed over: the same peaks kept, and all peaks in the other spectrum
+          MSSpectrum handed = input, all_peaks;
+          ProSEAlgorithm_test::filterLocalPeaks_(handed, top, &all_peaks);
+          if (!(handed == expected) || !same_peaks(all_peaks, input)) { ++wrong_all_peaks; }
+        }
+      }
+    }
+  }
+  TEST_EQUAL(compared, 3 * 14 * 3 * 2)
+  TEST_EQUAL(wrong, 0)
+  TEST_EQUAL(wrong_all_peaks, 0)
+
+  // nothing to remove, and no peak at all
+  MSSpectrum few = spectrum_of(20, 20, 7, false), all_peaks;
+  const MSSpectrum few_input = few;
+  ProSEAlgorithm_test::filterLocalPeaks_(few, 20, &all_peaks);
+  TEST_TRUE(few == few_input)
+  TEST_TRUE(same_peaks(all_peaks, few_input))
+  MSSpectrum none, none_peaks;
+  ProSEAlgorithm_test::filterLocalPeaks_(none, 20, &none_peaks);
+  TEST_TRUE(none.empty() && none_peaks.empty())
+
+  // An intensity that is not a number has no place in the order: such a window keeps the peaks that the partial sort
+  // of its indices puts first, as before (in ascending m/z, as every window).
+  for (const Size peaks : {30, 300})
+  {
+    MSSpectrum with_nan = spectrum_of(peaks, peaks, 50, false);
+    for (Size i = 3; i < with_nan.size(); i += 7) { with_nan[i].setIntensity(std::numeric_limits<float>::quiet_NaN()); }
+    const MSSpectrum expected = windows(with_nan, [&with_nan](std::vector<Size>& window) {
+      if (window.size() <= 20) { return; }
+      std::partial_sort(window.begin(), window.begin() + 20, window.end(), [&with_nan](Size a, Size b) {
+        if (with_nan[a].getIntensity() != with_nan[b].getIntensity()) { return with_nan[a].getIntensity() > with_nan[b].getIntensity(); }
+        return a < b;
+      });
+      window.resize(20);
+    });
+    MSSpectrum filtered = with_nan, handed = with_nan, unfiltered;
+    ProSEAlgorithm_test::filterLocalPeaks_(filtered, 20);
+    ProSEAlgorithm_test::filterLocalPeaks_(handed, 20, &unfiltered);
+    TEST_EQUAL(filtered.size(), 45)
+    const auto same_bits = [](const MSSpectrum& a, const MSSpectrum& b) { // (two intensities that are not numbers are equal here)
+      return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const Peak1D& p, const Peak1D& q) {
+        return p.getMZ() == q.getMZ() && (p.getIntensity() == q.getIntensity() || (std::isnan(p.getIntensity()) && std::isnan(q.getIntensity())));
+      });
+    };
+    TEST_TRUE(same_bits(filtered, expected))
+    TEST_TRUE(same_bits(handed, expected))
+    TEST_TRUE(same_bits(unfiltered, with_nan))
+  }
+
+  // localPeakDensity_(): the density of one peak, as localPeakDensities_() gives it for all (peaks of equal m/z, and
+  // peaks exactly 50 Th apart, which belong to the window)
+  {
+    MSSpectrum dense;
+    std::uniform_real_distribution<double> mz(100.0, 400.0);
+    for (Size i = 0; i < 300; ++i) { dense.emplace_back(mz(rng), 1.0f); }
+    for (const double at : {150.0, 200.0, 200.0, 250.0, 250.0, 300.0}) { dense.emplace_back(at, 1.0f); }
+    dense.sortByPosition();
+    const std::vector<double> densities = ProSEAlgorithm_test::localPeakDensities_(dense);
+    Size different = 0;
+    for (Size i = 0; i < dense.size(); ++i)
+    {
+      if (ProSEAlgorithm_test::localPeakDensity_(dense, i) != densities[i]) { ++different; }
+    }
+    TEST_EQUAL(densities.size(), 306)
+    TEST_EQUAL(different, 0)
+    const MSSpectrum single{{500.0, 1.0f}};
+    TEST_REAL_SIMILAR(ProSEAlgorithm_test::localPeakDensity_(single, 0), 0.01)
+
+    // the evidence with the densities of the matched peaks only (no list given) is that with the densities of all peaks
+    MSSpectrum theoretical;
+    for (Size i = 0; i < dense.size(); i += 5) { theoretical.emplace_back(dense[i].getMZ() + 0.002, 1.0f); }
+    theoretical.getIntegerDataArrays().resize(1); // (the charges of the ions)
+    for (Size i = 0; i < theoretical.size(); ++i) { theoretical.getIntegerDataArrays()[0].push_back(1); }
+    for (const bool ppm : {false, true})
+    {
+      const double tolerance = ppm ? 20.0 : 0.02;
+      const auto with_list = ProSEAlgorithm_test::localFragmentEvidence_(dense, theoretical, densities, tolerance, ppm);
+      const auto on_demand = ProSEAlgorithm_test::localFragmentEvidence_(dense, theoretical, std::vector<double>(), tolerance, ppm);
+      TEST_TRUE(with_list.chance_match_surprise > 0.0)
+      TEST_TRUE(on_demand.chance_match_surprise == with_list.chance_match_surprise)
+      TEST_TRUE(on_demand.mass_competition_evidence == with_list.mass_competition_evidence)
+    }
+  }
+
+  // preprocessSpectra_(): the fragment-evidence copy of a searched spectrum takes the unfiltered peaks over. It holds
+  // the peaks after the isotope removal and before the filters (a run with filters that keep every peak gives them),
+  // the searched peaks are those of a run without the copies, and a spectrum that is not searched gets no copy.
+  {
+    PeakMap input;
+    for (Size s = 0; s < 6; ++s)
+    {
+      MSSpectrum spectrum = spectrum_of(40 + 30 * s, 25, 100000, false);
+      for (Peak1D& peak : spectrum) // (every intensity above 0 and finite)
+      {
+        if (!(peak.getIntensity() > 0.0f) || std::isinf(peak.getIntensity())) { peak.setIntensity(1.0f); }
+      }
+      for (Size i = 0; i + 1 < spectrum.size(); i += 9) // some isotope pairs for the deisotoper
+      {
+        spectrum[i + 1].setMZ(spectrum[i].getMZ() + Constants::C13C12_MASSDIFF_U / 2.0);
+        spectrum[i + 1].setIntensity(0.5f * spectrum[i].getIntensity());
+      }
+      spectrum.sortByPosition();
+      spectrum.setMSLevel(2);
+      spectrum.setRT(static_cast<double>(s));
+      spectrum.setNativeID("scan=" + std::to_string(s));
+      Precursor precursor;
+      precursor.setMZ(600.0);
+      precursor.setCharge(2);
+      spectrum.setPrecursors({precursor});
+      input.addSpectrum(spectrum);
+    }
+    // (spectrum 4 with a peak whose intensity is not a number, spectrum 5 also with one without intensity and a
+    // negative one: they are removed before all else; the other spectra have none and are not filtered for them)
+    PeakMap clean = input;
+    input.getSpectra()[4].emplace_back(450.0, std::numeric_limits<float>::quiet_NaN());
+    MSSpectrum& odd = input.getSpectra()[5];
+    odd.emplace_back(450.0, 0.0f);
+    odd.emplace_back(460.0, -1.0f);
+    odd.emplace_back(470.0, std::numeric_limits<float>::quiet_NaN());
+    const auto searched = [](const MSSpectrum& spectrum) { return spectrum.getNativeID() != "scan=2"; };
+    const ProSEAlgorithm_test::DeisotopingSettings_ settings{2, true, true}; // (envelopes of two peaks, summed)
+
+    PeakMap with_copies = input, copies, without_copies = input, unfiltered = input, from_clean = clean;
+    ProSEAlgorithm_test::preprocessSpectra_(with_copies, 20.0, true, true, 0, 20, "auto", settings, nullptr, false, &copies, nullptr, nullptr, searched);
+    ProSEAlgorithm_test::preprocessSpectra_(without_copies, 20.0, true, true, 0, 20, "auto", settings, nullptr, false, nullptr, nullptr, nullptr, searched);
+    ProSEAlgorithm_test::preprocessSpectra_(unfiltered, 20.0, true, true, 100000, 100000, "auto", settings);
+    ProSEAlgorithm_test::preprocessSpectra_(from_clean, 20.0, true, true, 0, 20, "auto", settings);
+    ABORT_IF(copies.size() != 6 || with_copies.size() != 6 || without_copies.size() != 6 || unfiltered.size() != 6 || from_clean.size() != 6)
+    for (Size s = 0; s < 6; ++s)
+    {
+      TEST_TRUE(same_peaks(with_copies[s], without_copies[s]))
+      TEST_TRUE(with_copies[s].size() < unfiltered[s].size()) // (the window filter removed peaks)
+      TEST_EQUAL(copies[s].getNativeID(), with_copies[s].getNativeID())
+      if (s == 2) { TEST_TRUE(copies[s].empty()) }
+      else { TEST_TRUE(same_peaks(copies[s], unfiltered[s])) }
+    }
+    TEST_TRUE(same_peaks(with_copies[4], from_clean[4]))
+    TEST_TRUE(same_peaks(with_copies[5], from_clean[5]))
+    TEST_EQUAL(unfiltered[5].size() + 3 < input[5].size(), true) // (the three peaks and isotope peaks are gone)
+
+    // Every peak list is kept for the whole run, so it takes storage of its number of peaks: the copy that took the
+    // unfiltered peaks over does not keep the storage of the spectrum as read (isotope peaks removed in place left it
+    // a sixth larger in an Astral run).
+    const auto unused = [](MSSpectrum& spectrum) { // (MSSpectrum does not export capacity())
+      std::vector<Peak1D> storage;
+      spectrum.swap(storage);
+      const Size slots = storage.capacity() - storage.size();
+      spectrum.swap(storage);
+      return slots;
+    };
+    for (Size s = 0; s < 6; ++s)
+    {
+      TEST_TRUE(copies[s].size() < input[s].size()) // (isotope peaks were removed, or it is not searched)
+      TEST_EQUAL(unused(copies[s]), 0)
+      TEST_EQUAL(unused(with_copies[s]), 0)
+      TEST_EQUAL(unused(without_copies[s]), 0)
+    }
+
+    // With a query spectrum, the peaks as read stay in the storage they came in and are that spectrum (of the searched
+    // spectra, and if they fill it: `loose` has room for ten peaks more), and the preprocessing goes on with the copy.
+    // (Spectra 4 and 5 lose peaks before the copy is made, spectrum 2 is not searched.)
+    PeakMap tight = input, loose = input, evidence, query, loose_evidence, loose_query;
+    std::vector<const Peak1D*> read;
+    for (Size s = 0; s < 6; ++s)
+    {
+      loose.getSpectra()[s].reserve(loose[s].size() + 10);
+      read.push_back(&tight[s][0]);
+      TEST_EQUAL(unused(tight.getSpectra()[s]), 0)
+    }
+    ProSEAlgorithm_test::preprocessSpectra_(tight, 20.0, true, true, 0, 20, "auto", settings, nullptr, false, &evidence, &query, nullptr, searched);
+    ProSEAlgorithm_test::preprocessSpectra_(loose, 20.0, true, true, 0, 20, "auto", settings, nullptr, false, &loose_evidence, &loose_query, nullptr, searched);
+    ABORT_IF(tight.size() != 6 || evidence.size() != 6 || query.size() != 6 || loose.size() != 6 || loose_evidence.size() != 6 || loose_query.size() != 6)
+    for (Size s = 0; s < 6; ++s)
+    {
+      TEST_TRUE(same_peaks(tight[s], with_copies[s]))
+      TEST_TRUE(same_peaks(loose[s], with_copies[s]))
+      TEST_TRUE(same_peaks(evidence[s], copies[s]))
+      TEST_TRUE(same_peaks(loose_evidence[s], copies[s]))
+      TEST_TRUE(same_peaks(query[s], loose_query[s]))
+      TEST_EQUAL(query[s].size(), s == 2 ? 0 : clean[s].size())
+      if (s < 4 && s != 2) { TEST_TRUE(&query[s][0] == read[s]) }
+      for (PeakMap* map : {&tight, &evidence, &query, &loose, &loose_evidence, &loose_query})
+      {
+        TEST_EQUAL(unused(map->getSpectra()[s]), 0)
+      }
+    }
+  }
+
+  // The spectra that are not searched for their precursor charge lose their peaks before the preprocessing, and the
+  // storage with them (clear() alone keeps it: more than the searched spectra hold in a class II run).
+  {
+    PeakMap spectra;
+    for (const Int charge : {1, 2, 1, 3})
+    {
+      MSSpectrum spectrum = spectrum_of(60, 25, 100000, false);
+      spectrum.setMSLevel(2);
+      spectrum.setRT(static_cast<double>(spectra.size()));
+      Precursor precursor;
+      precursor.setMZ(600.0);
+      precursor.setCharge(charge);
+      spectrum.setPrecursors({precursor});
+      spectra.addSpectrum(spectrum);
+    }
+    ProSEAlgorithm_test algorithm;
+    Param param = algorithm.getParameters();
+    param.setValue("calibration:enabled", "false");
+    param.setValue("precursor:min_charge", 2);
+    param.setValue("precursor:max_charge", 5);
+    algorithm.setParameters(param);
+    FragmentIonLikelihoodModel::PeakLists lists;
+    PeakMap evidence, query;
+    algorithm.preprocessSearchedSpectra_(spectra, "", lists, &evidence, &query);
+    ABORT_IF(spectra.size() != 4 || evidence.size() != 4 || query.size() != 4)
+    for (Size s = 0; s < 4; ++s)
+    {
+      std::vector<Peak1D> storage;
+      spectra.getSpectra()[s].swap(storage);
+      TEST_EQUAL(storage.capacity(), storage.size())
+      TEST_EQUAL(storage.empty(), s % 2 == 0)
+      TEST_EQUAL(evidence[s].empty(), s % 2 == 0)
+      TEST_EQUAL(query[s].empty(), s % 2 == 0)
+      TEST_EQUAL(lists.peaks(s) == 0, s % 2 == 0)
+    }
+  }
+}
+END_SECTION
+
 START_SECTION(([EXTRA] high resolution local filtering preserves short final windows and aligned peak data))
 {
   auto filter = [](double tolerance, bool ppm, const std::string& mode) {
@@ -6940,7 +8560,7 @@ START_SECTION((static bool annotatePeptideQValues(PeptideIdentificationList& pep
     }
     return ids;
   };
-  const std::string& name = Constants::UserParam::PEPTIDE_Q_VALUE;
+  const std::string name = Constants::UserParam::PEPTIDE_Q_VALUE;
   auto q_of = [&name](const PeptideIdentification& id)
   {
     return id.getHits().empty() || !id.getHits()[0].metaValueExists(name) ? -1.0 : static_cast<double>(id.getHits()[0].getMetaValue(name));
@@ -8471,6 +10091,31 @@ START_SECTION(([EXTRA] files all too small for their own Percolator model are re
     combined.insert(combined.end(), file.peptide_ids.begin(), file.peptide_ids.end());
   }
   TEST_TRUE(run_peptide_q_values(combined))
+  {
+    // The files take their PSMs of the joint rescoring in parallel, after the first file that has PSMs: each file has
+    // the PSMs that it gets with one thread, where they are taken one after another.
+    {
+      // No file of the parallel part registers a meta value name (here they are all known by now: only a search in a
+      // process of its own, as ProSE's, shows that the first file with PSMs sets them all).
+      std::ostringstream warnings; // of all threads
+      getGlobalLogWarn().insert(warnings);
+      const auto again = algo.searchWithModificationAnalysis(files, merge_database_file);
+      getGlobalLogWarn().remove(warnings);
+      TEST_EQUAL(again.per_file.size(), files.size())
+      TEST_TRUE(warnings.str().find("Meta value names were registered while the files took their rescored PSMs in parallel") == std::string::npos)
+    }
+    const ScopedOpenMPThreads one_thread(1);
+    auto serial = algo.searchWithModificationAnalysis(files, merge_database_file);
+    ABORT_IF(serial.per_file.size() != unfiltered.per_file.size())
+    for (Size i = 0; i < serial.per_file.size(); ++i)
+    {
+      // (the run identifier holds the time of the search)
+      for (PeptideIdentification& id : serial.per_file[i].peptide_ids) { id.setIdentifier(""); }
+      for (PeptideIdentification& id : unfiltered.per_file[i].peptide_ids) { id.setIdentifier(""); }
+      TEST_TRUE(serial.per_file[i].peptide_ids == unfiltered.per_file[i].peptide_ids)
+      TEST_EQUAL(serial.per_file[i].percolator.warning, unfiltered.per_file[i].percolator.warning)
+    }
+  }
   for (const std::string mode : {"joint", "static", "own"})
   {
     params.setValue("rescore_reuse:mode", mode);
@@ -8595,6 +10240,108 @@ START_SECTION(([EXTRA] with a training cap, a multi-file search keeps only the P
     TEST_FALSE(sampled.per_file[i].peptide_ids.empty())
     TEST_TRUE(psms(sampled.per_file[i].peptide_ids) == psms(kept.per_file[i].peptide_ids))
   }
+  // The PSMs that trained the transferred model stay with the result (they are not released during the search): at most
+  // the cap, of the two files rescored on their own, and the same whether they were moved out of the files' copies or
+  // copied (setKeepPreFdrPsms(): the copies returned are whole)
+  TEST_FALSE(sampled.rescoring_training.empty())
+  TEST_TRUE(sampled.rescoring_training.size() <= 600)
+  TEST_TRUE(std::all_of(sampled.rescoring_training.begin(), sampled.rescoring_training.end(), [](const PeptideIdentification& id)
+  {
+    const int file = id.getMetaValue(Constants::UserParam::ID_MERGE_INDEX);
+    return (file == 0 || file == 2) && !id.getHits().empty();
+  }))
+  const auto spectra = [](const PeptideIdentificationList& ids)
+  {
+    std::vector<std::tuple<int, std::string, Size, std::string>> out; // (file, spectrum, hits, the first one's sequence)
+    for (const PeptideIdentification& id : ids)
+    {
+      out.emplace_back(static_cast<int>(id.getMetaValue(Constants::UserParam::ID_MERGE_INDEX)), id.getSpectrumReference(),
+                       id.getHits().size(), id.getHits().empty() ? std::string() : id.getHits()[0].getSequence().toString());
+    }
+    return out;
+  };
+  TEST_TRUE(spectra(sampled.rescoring_training) == spectra(kept.rescoring_training))
+  for (Size i : {Size(0), Size(2)})
+  {
+    TEST_TRUE(std::none_of(kept.per_file[i].pre_fdr_peptide_ids.begin(), kept.per_file[i].pre_fdr_peptide_ids.end(),
+                           [](const PeptideIdentification& id) { return id.getSpectrumReference().empty() || id.getHits().empty(); }))
+  }
+}
+END_SECTION
+
+START_SECTION(([EXTRA] the files of a multi-file search get their meta value names in file order: the idXML files and the names of a search on 16 threads are those of 8 threads, which searches one file after the other))
+{
+#ifdef _WIN32
+  STATUS("SKIPPED: the searches run in child processes that a POSIX shell starts")
+#else
+  // The meta value names are registered once per process, and their order is the order of the UserParams in the idXML:
+  // each search runs in a process of its own (this test program, see fileOrderChild()). Three sets of files, in each a
+  // later file registers a name before the file before it has registered all of its own, unless it waits for it:
+  // - "im": the second of three files has ion mobilities, a name (IM) that the other files lack. It waits until the
+  //   result of the first file is taken.
+  // - "charge": a file too small for Percolator, a large one, and a small one of charge 3 only, whose PIN column
+  //   charge3 is a new name: its core waits until the large one, the first that Percolator rescores, has left its
+  //   rescoring. (PIN column names are on no hit: only the registered names show their order.)
+  // - "plain": without rescoring, a large file and a small one with ion mobilities: one post-processing at a time.
+  // (A core that registers no new name, and the write-back of a core, wait for the file before as well. No files show
+  // that: runs that Percolator rescores register the same names in the same order, also next to each other.)
+  std::string out;
+  NEW_TMP_FILE(out)
+  const auto lines = [](const std::string& name, const bool remove = true)
+  {
+    std::vector<std::string> text;
+    std::ifstream in(name);
+    for (std::string line; std::getline(in, line);)
+    {
+      if (line.find("<IdentificationRun ") == std::string::npos) { text.push_back(line); } // (not the date)
+    }
+    in.close();
+    if (remove) { File::remove(name); }
+    return text;
+  };
+  const auto position = [](const std::vector<std::string>& names, const std::string& name)
+  {
+    return std::find(names.begin(), names.end(), name) - names.begin();
+  };
+  for (const std::string files : {"im", "charge", "plain"})
+  {
+    const Size n_files = files == "plain" ? 2 : 3;
+    std::vector<std::vector<std::string>> idxml, names; // of the files on 16 threads, then on 8
+    for (const std::string threads : {"16", "8"})
+    {
+      const std::string command = "OPENMS_PROSE_TEST_FILE_ORDER_CHILD='" + threads + " " + files + " " + out + "' '" + argv[0] + "'";
+      TEST_EQUAL(std::system(command.c_str()), 0)
+      for (Size i = 0; i < n_files; ++i) { idxml.push_back(lines(out + "." + threads + "." + std::to_string(i) + ".idXML")); }
+      names.push_back(lines(out + "." + threads + ".names"));
+    }
+    for (Size i = 0; i < n_files; ++i)
+    {
+      TEST_FALSE(idxml[i].empty())
+      TEST_TRUE(idxml[i] == idxml[n_files + i])
+    }
+    TEST_TRUE(names[0] == names[1])
+    const auto has_ion_mobility = [](const std::vector<std::string>& text)
+    {
+      return std::any_of(text.begin(), text.end(), [](const std::string& line) { return line.find("name=\"IM\"") != std::string::npos; });
+    };
+    if (files == "im")
+    {
+      for (Size i = 0; i < n_files; ++i) { TEST_EQUAL(has_ion_mobility(idxml[i]), i == 1) }
+    }
+    else if (files == "charge")
+    {
+      // the names that the large file registers in its rescoring, then that of the small one
+      TEST_TRUE(position(names[1], "charge2") < position(names[1], "MS:1001492"))
+      TEST_TRUE(position(names[1], "MS:1001492") < position(names[1], "charge3"))
+      TEST_TRUE(position(names[1], "charge3") < static_cast<std::ptrdiff_t>(names[1].size()))
+    }
+    else
+    {
+      TEST_EQUAL(has_ion_mobility(idxml[0]), false)
+      TEST_EQUAL(has_ion_mobility(idxml[1]), true)
+    }
+  }
+#endif
 }
 END_SECTION
 
@@ -10303,6 +12050,13 @@ START_SECTION(([EXTRA] closed multi-file mass partitions reproduce unpartitioned
       if (expected.empty()) expected = rows;
       TEST_TRUE(expected == rows)
     }
+    if (strategy != "protein") // a mass partition is searched on the CPU
+    {
+      p.setValue("gpu", "always");
+      engine.setParameters(p);
+      TEST_EXCEPTION(Exception::InvalidParameter,
+                     engine.searchWithModificationAnalysis(std::vector<std::string>{file, file}, db, std::vector<std::string>{}, "", false))
+    }
   }
 }
 END_SECTION
@@ -10327,7 +12081,7 @@ START_SECTION(([EXTRA] self-trained ion priors are learned per file and agree be
     p.setValue("database:chunk_size", chunk_size);
     algo.setParameters(p);
 
-    // single file, in memory: search(spectra, ctx) without chunks, searchChunked_ with chunks
+    // single file, in memory: search(spectra, ctx) without chunks, DatabaseParts_ before it with chunks
     PeakMap single_spectra = stored;
     std::vector<ProteinIdentification> prot_ids;
     PeptideIdentificationList pep_ids;
@@ -10376,7 +12130,7 @@ START_SECTION(([EXTRA] protein mapping from the fragment index writes what Pepti
     }
     db.push_back({(i % 3 == 0 ? "DECOY_P" : "P") + std::to_string(i), "", sequence});
   }
-  struct Config { string enzyme, clip, deduplicate; vector<string> fixed, variable; Int aaa_max; Size min_size = 5; };
+  struct Config { string enzyme, clip, deduplicate; vector<string> fixed, variable; Int aaa_max; Size min_size = 5; string specificity = "full"; };
   const vector<Config> configs = {
     {"Trypsin", "true", "true", {"Carbamidomethyl (C)"}, {"Oxidation (M)"}, 3},
     {"Trypsin", "false", "true", {"Carbamidomethyl (C)"}, {"Oxidation (M)"}, 3},
@@ -10390,22 +12144,57 @@ START_SECTION(([EXTRA] protein mapping from the fragment index writes what Pepti
     {"Trypsin", "true", "true", {"Carbamidomethyl (C)"}, {"Oxidation (M)", "Acetyl (Protein N-term)"}, 3},
     {"Trypsin", "false", "false", {}, {"Acetyl (Protein N-term)", "Amidated (Protein C-term)"}, 3},
     {"Lys-C", "true", "true", {"Carbamidomethyl (C)"}, {"Oxidation (M)", "Acetyl (Protein N-term)"}, 2},
-    // short peptides (prefixes of 1 to 4 residues; keys of fewer than 8) and an enzyme whose rule is not a simple one
+    // short peptides (prefixes of 1 to 4 residues; keys of fewer than 7) and an enzyme whose rule is not a simple one
     // (Lys-N: the cleavage validity from ProteaseDigestion's regex)
     {"Trypsin", "true", "true", {}, {"Acetyl (Protein N-term)"}, 3, 1},
     {"Trypsin/P", "false", "false", {}, {"Oxidation (M)", "Acetyl (Protein N-term)"}, 3, 3},
-    {"Lys-N", "true", "true", {}, {"Acetyl (Protein N-term)"}, 3, 2}};
+    {"Lys-N", "true", "true", {}, {"Acetyl (Protein N-term)"}, 3, 2},
+    // long peptides only (the key of 7 residues is shorter than the shortest sequence: the cache's Met-start table for
+    // that key length also holds the positions with 7 to 9 residues from there, which cannot match)
+    {"Trypsin", "false", "true", {}, {"Oxidation (M)"}, 3, 10},
+    // unspecific digestion (specificity none; the enzyme 'unspecific cleavage')
+    {"Trypsin", "true", "true", {"Carbamidomethyl (C)"}, {"Oxidation (M)"}, 3, 8, "none"},
+    {"unspecific cleavage", "true", "false", {}, {"Oxidation (M)"}, 2, 7, "full"}};
   Size mapped = 0, m_start = 0, over_ambiguous = 0, shared = 0;
+  // The parts that depend on the database alone from one cache for all configurations (other aaa_max and
+  // shortest candidates, so other key lengths), one cache filled and read at four threads, one at one thread, and a new
+  // cache per configuration filled by two searches at once (as files in flight): the same mappings
+  const auto cache_4 = ProSEAlgorithm_test::newProteinMappingCache_(), cache_1 = ProSEAlgorithm_test::newProteinMappingCache_();
+  TEST_STRING_EQUAL(ProSEAlgorithm_test::proteinMappingCacheSummary_(*cache_4), "") // (unused)
   for (const Config& config : configs)
   {
     MappingCase c;
     c.db = db;
-    prepareMappingCase(c, config.enzyme, config.clip, config.deduplicate, config.fixed, config.variable, config.aaa_max, config.min_size);
+    prepareMappingCase(c, config.enzyme, config.clip, config.deduplicate, config.fixed, config.variable, config.aaa_max, config.min_size,
+                       config.specificity);
     TEST_TRUE(c.peptides.size() > 10)
     vector<ProteinIdentification> proteins = c.proteins;
     PeptideIdentificationList peptides = c.peptides;
     const ProSEAlgorithm_test::ProteinMapping_ mapping = ProSEAlgorithm_test::buildProteinMapping_(c.index, c.db, c.candidates, c.indexer_parameters);
     TEST_STRING_EQUAL(mapping.fallback_reason, "")
+    for (const auto& [threads, cache] : {std::make_pair(4, cache_4.get()), std::make_pair(1, cache_1.get())})
+    {
+      ScopedOpenMPThreads scoped(threads);
+      TEST_TRUE(sameMapping(ProSEAlgorithm_test::buildProteinMapping_(c.index, c.db, c.candidates, c.indexer_parameters, cache), mapping))
+    }
+    {
+      const auto cache = ProSEAlgorithm_test::newProteinMappingCache_();
+      std::array<ProSEAlgorithm_test::ProteinMapping_, 2> concurrent;
+      vector<std::thread> searches;
+      for (Size t = 0; t < concurrent.size(); ++t)
+      {
+        searches.emplace_back([&, t]
+        {
+          ScopedOpenMPThreads scoped(2);
+          concurrent[t] = ProSEAlgorithm_test::buildProteinMapping_(c.index, c.db, c.candidates, c.indexer_parameters, cache.get());
+        });
+      }
+      for (std::thread& search : searches) search.join();
+      TEST_TRUE(sameMapping(concurrent[0], mapping))
+      TEST_TRUE(sameMapping(concurrent[1], mapping))
+    }
+    // a database in parts: the spans of the sequences of the hits from one pass over it
+    TEST_TRUE(mapsAsPeptideIndexing(c, ProSEAlgorithm_test::buildProteinMapping_(sequencesOf(c.peptides), c.db, c.indexer_parameters)))
     string reason;
     TEST_TRUE(ProSEAlgorithm_test::applyProteinMapping_(mapping, c.db, c.indexer_parameters, proteins, peptides, reason))
     TEST_STRING_EQUAL(reason, "")
@@ -10437,6 +12226,97 @@ START_SECTION(([EXTRA] protein mapping from the fragment index writes what Pepti
   TEST_TRUE(shared > 0)
   TEST_TRUE(m_start > 0)
   TEST_TRUE(over_ambiguous > 0)
+  const string reused = "reused by " + std::to_string(configs.size() - 1) + " of " + std::to_string(configs.size()) + " searches";
+  TEST_TRUE(ProSEAlgorithm_test::proteinMappingCacheSummary_(*cache_4).find(reused) != string::npos)
+  TEST_TRUE(ProSEAlgorithm_test::proteinMappingCacheSummary_(*cache_1).find(reused) != string::npos)
+}
+END_SECTION
+
+START_SECTION(([EXTRA] protein mapping of databases with long runs of X writes what PeptideIndexing writes))
+{
+  struct Config { string enzyme, specificity; Size min_size; Int aaa_max; vector<string> variable; };
+  const vector<Config> configs = {
+    {"Trypsin", "full", 5, 3, {"Oxidation (M)"}}, {"Trypsin", "full", 6, 3, {"Acetyl (Protein N-term)"}}, {"Trypsin/P", "full", 4, 2, {}},
+    {"Lys-N", "full", 5, 3, {}}, {"Trypsin", "none", 7, 3, {}}, {"unspecific cleavage", "full", 4, 3, {}}, {"Trypsin", "none", 6, 5, {}},
+    {"Trypsin", "none", 7, 0, {}}, {"Trypsin", "semi", 6, 3, {}}};
+  Size at_run = 0, at_run_specific = 0;
+  for (const unsigned seed : {1, 2, 3})
+  {
+    const vector<FASTAFile::FASTAEntry> db = databaseWithRunsOfX(120, seed);
+    const auto cache = ProSEAlgorithm_test::newProteinMappingCache_();
+    for (const Config& config : configs)
+    {
+      MappingCase c;
+      c.db = db;
+      prepareMappingCase(c, config.enzyme, "true", "true", {}, config.variable, config.aaa_max, config.min_size, config.specificity);
+      TEST_TRUE(c.peptides.size() > 10)
+      // from the index (not semi-specific: there it does not hold every span), without and with the cache, and from the
+      // pass over the database for a search in parts: the same with one thread and with four
+      if (config.specificity != "semi")
+      {
+        const ProSEAlgorithm_test::ProteinMapping_ mapping = ProSEAlgorithm_test::buildProteinMapping_(c.index, c.db, c.candidates, c.indexer_parameters);
+        TEST_STRING_EQUAL(mapping.fallback_reason, "")
+        TEST_TRUE(mapsAsPeptideIndexing(c, mapping))
+        for (const int threads : {1, 4})
+        {
+          ScopedOpenMPThreads scoped(threads);
+          TEST_TRUE(sameMapping(ProSEAlgorithm_test::buildProteinMapping_(c.index, c.db, c.candidates, c.indexer_parameters, cache.get()), mapping))
+        }
+      }
+      const ProSEAlgorithm_test::ProteinMapping_ parts = ProSEAlgorithm_test::buildProteinMapping_(sequencesOf(c.peptides), c.db, c.indexer_parameters);
+      TEST_STRING_EQUAL(parts.fallback_reason, "")
+      TEST_TRUE(mapsAsPeptideIndexing(c, parts))
+      {
+        ScopedOpenMPThreads scoped(1);
+        TEST_TRUE(sameMapping(ProSEAlgorithm_test::buildProteinMapping_(sequencesOf(c.peptides), c.db, c.indexer_parameters), parts))
+      }
+      // spans that reach into a run of more than aaa_max X
+      const string long_run(config.aaa_max + 1, 'X');
+      for (Size k = 0; k < parts.sequences.size(); ++k)
+      {
+        for (const auto& [protein, position] : parts.occurrences[k])
+        {
+          const string& sequence = c.db[protein].sequence;
+          const Size begin = position, end = position + parts.sequences[k].size();
+          for (Size run = sequence.find(long_run); run != string::npos; run = sequence.find(long_run, run + 1))
+          {
+            if (run >= end || run + long_run.size() <= begin) continue;
+            ++at_run;
+            at_run_specific += config.specificity == "full" && config.enzyme != "unspecific cleavage" ? 1 : 0;
+            break;
+          }
+        }
+      }
+    }
+    // the cache is not used for another database (another number of proteins)
+    {
+      MappingCase c;
+      c.db = databaseWithRunsOfX(121, seed + 10);
+      prepareMappingCase(c, "Trypsin", "true", "true", {}, {}, 3);
+      TEST_TRUE(sameMapping(ProSEAlgorithm_test::buildProteinMapping_(c.index, c.db, c.candidates, c.indexer_parameters, cache.get()),
+                            ProSEAlgorithm_test::buildProteinMapping_(c.index, c.db, c.candidates, c.indexer_parameters)))
+      TEST_TRUE(ProSEAlgorithm_test::proteinMappingCacheSummary_(*cache).find("reused by 15 of 16 searches") != string::npos)
+    }
+    // sequences of at most aaa_max residues: a span of X alone may lie in none or in two of the pieces PeptideIndexing
+    // splits the proteins into, so these stay with it; one residue more is mapped
+    for (const Size min_size : {2, 3, 4})
+    {
+      MappingCase c;
+      c.db = db;
+      prepareMappingCase(c, "Trypsin", "true", "true", {}, {}, 3, min_size, "none");
+      for (const auto& mapping : {ProSEAlgorithm_test::buildProteinMapping_(c.index, c.db, c.candidates, c.indexer_parameters),
+                                  ProSEAlgorithm_test::buildProteinMapping_(sequencesOf(c.peptides), c.db, c.indexer_parameters)})
+      {
+        vector<ProteinIdentification> proteins = c.proteins;
+        PeptideIdentificationList peptides = c.peptides;
+        string reason;
+        TEST_EQUAL(ProSEAlgorithm_test::applyProteinMapping_(mapping, c.db, c.indexer_parameters, proteins, peptides, reason), min_size > 3)
+        TEST_EQUAL(reason.empty(), min_size > 3)
+      }
+    }
+  }
+  TEST_TRUE(at_run > 1000)
+  TEST_TRUE(at_run_specific > 0)
 }
 END_SECTION
 
@@ -10447,8 +12327,8 @@ START_SECTION(([EXTRA] protein mapping from the fragment index leaves PeptideInd
   // {database change, index modifications, PeptideIndexing parameter change}
   struct Case { string what; vector<FASTAFile::FASTAEntry> db; vector<string> variable; string key; ParamValue value; };
   vector<Case> cases;
-  cases.push_back({"stretch of more than aaa_max X", base, {}, "", ParamValue()});
-  cases.back().db[3].sequence = "PEPTIDEKAMXXXXEQK";
+  cases.push_back({"stretch of more than aaa_max X and a sequence no longer than aaa_max", base, {}, "aaa_max", ParamValue(6)}); // (AMDEQK)
+  cases.back().db[3].sequence = "PEPTIDEKAMXXXXXXXEQK";
   cases.push_back({"symbol", base, {}, "", ParamValue()});
   cases.back().db[1].sequence = "QPEPTIDEMR*";
   cases.push_back({"mismatches", base, {}, "mismatches_max", ParamValue(1)});
@@ -10467,52 +12347,42 @@ START_SECTION(([EXTRA] protein mapping from the fragment index leaves PeptideInd
     vector<ProteinIdentification> proteins = c.proteins;
     PeptideIdentificationList peptides = c.peptides;
     const ProSEAlgorithm_test::ProteinMapping_ mapping = ProSEAlgorithm_test::buildProteinMapping_(c.index, c.db, c.candidates, c.indexer_parameters);
+    const auto cache = ProSEAlgorithm_test::newProteinMappingCache_(); // (with the cache: the same fallback)
+    TEST_TRUE(sameMapping(ProSEAlgorithm_test::buildProteinMapping_(c.index, c.db, c.candidates, c.indexer_parameters, cache.get()), mapping))
     string reason;
     TEST_FALSE(ProSEAlgorithm_test::applyProteinMapping_(mapping, c.db, c.indexer_parameters, proteins, peptides, reason))
     TEST_TRUE(!reason.empty())
     TEST_TRUE(peptides == c.peptides) // unchanged
     TEST_TRUE(proteins == c.proteins)
   }
-  // more spans over ambiguous residues than the lookup budget (2^22): decided before any lookup, from an exact count; beyond
-  // it the proteins with ambiguous residues are searched for the sequences (Aho-Corasick), with the same result.
-  // Proteins without cleavage sites (no peptides of their own) with B, Z, J and isolated X around them, added up to the
-  // budget and one more.
+  // sequences of more than 127 residues: PeptideIndexing does not find those of 128 and reports those of 130 128 residues too
+  // far behind (unspecific digestion accepts these spans)
+  for (const Size length : {127, 128, 130})
   {
-    const string ambiguous_protein = string(25, 'A') + "BGZJAX" + string(3, 'G') + "X" + string(25, 'A');
-    MappingCase probe;
-    probe.db = base;
-    probe.db.push_back({"AMB", "", ambiguous_protein});
-    prepareMappingCase(probe, "Trypsin", "true", "true", {}, {}, 3);
-    std::set<Size> lengths;
-    for (const UInt32 candidate : probe.candidates) lengths.insert(probe.index.getPeptides()[candidate].sequence_.second);
-    const Size per_protein = ambiguousSpanLookups(ambiguous_protein, lengths, 3);
-    TEST_TRUE(per_protein > 0)
-    Size in_base = 0;
-    for (const auto& entry : base) in_base += ambiguousSpanLookups(entry.sequence, lengths, 3);
-    const Size budget = Size(1) << 22;
-    const Size under = (budget - in_base) / per_protein; // proteins that fit
-    for (const Size copies : {under, under + 1})
-    {
-      MappingCase c;
-      c.db = base;
-      for (Size i = 0; i < copies; ++i) c.db.push_back({"AMB" + std::to_string(i), "", ambiguous_protein});
-      prepareMappingCase(c, "Trypsin", "true", "true", {}, {}, 3);
-      TEST_TRUE(c.candidates.size() == probe.candidates.size()) // the same lengths
-      const ProSEAlgorithm_test::ProteinMapping_ mapping = ProSEAlgorithm_test::buildProteinMapping_(c.index, c.db, c.candidates, c.indexer_parameters);
-      vector<ProteinIdentification> proteins = c.proteins;
-      PeptideIdentificationList peptides = c.peptides;
-      string reason;
-      {
-        TEST_STRING_EQUAL(mapping.fallback_reason, "")
-        TEST_TRUE(ProSEAlgorithm_test::applyProteinMapping_(mapping, c.db, c.indexer_parameters, proteins, peptides, reason))
-        PeptideIndexing indexer;
-        indexer.setParameters(c.indexer_parameters);
-        vector<FASTAFile::FASTAEntry> db_copy = c.db;
-        TEST_EQUAL(indexer.run(db_copy, c.proteins, c.peptides) == PeptideIndexing::ExitCodes::EXECUTION_OK, true)
-        TEST_TRUE(peptides == c.peptides)
-        TEST_TRUE(proteins == c.proteins)
-      }
-    }
+    MappingCase c;
+    c.db = base;
+    c.db.push_back({"P5", "", string(length - 1, 'G') + "K"});
+    prepareMappingCase(c, "Trypsin", "true", "true", {}, {}, 3, 5, length == 130 ? "none" : "full");
+    c.peptides[0].getHits()[0].setSequence(AASequence::fromString(c.db.back().sequence));
+    const ProSEAlgorithm_test::ProteinMapping_ mapping = ProSEAlgorithm_test::buildProteinMapping_(sequencesOf(c.peptides), c.db, c.indexer_parameters);
+    if (length == 127) TEST_TRUE(mapsAsPeptideIndexing(c, mapping))
+    string reason;
+    TEST_EQUAL(ProSEAlgorithm_test::applyProteinMapping_(mapping, c.db, c.indexer_parameters, c.proteins, c.peptides, reason), length == 127)
+  }
+  // a hit with an ambiguous residue (the index holds J): only the search with such a hit is left to PeptideIndexing
+  {
+    MappingCase c;
+    c.db = base;
+    c.db.push_back({"P5", "", "GGJMSTMK"});
+    prepareMappingCase(c, "Trypsin", "true", "true", {}, {}, 3);
+    vector<string> sequences = sequencesOf(c.peptides);
+    sequences.push_back("GGJMSTMK");
+    const ProSEAlgorithm_test::ProteinMapping_ mapping = ProSEAlgorithm_test::buildProteinMapping_(sequences, c.db, c.indexer_parameters);
+    TEST_STRING_EQUAL(mapping.fallback_reason, "")
+    TEST_TRUE(mapsAsPeptideIndexing(c, mapping))
+    c.peptides[0].getHits()[0].setSequence(AASequence::fromString("GGJMSTMK"));
+    string reason;
+    TEST_FALSE(ProSEAlgorithm_test::applyProteinMapping_(mapping, c.db, c.indexer_parameters, c.proteins, c.peptides, reason))
   }
   // identifications the mapping does not cover
   {
@@ -10551,7 +12421,8 @@ START_SECTION(([EXTRA] peptide:protein_mapping index and PeptideIndexing give th
     {"P2", "", "MATHQPSANLDIKHASGDFLKPIVEQNCTMYRGWSADELK"},
     {"P3", "", "RHASGDFLKPIVEQNCTMYRGWSADELKHPFNQGTICMSYR"},
     {"DECOY_P4", "", "KDLWYCITSANPMRQHFGLVKERTHQPSANLDIK"},
-    {"DECOY_P5", "", "WWWWWWWWWWWWWWWWWWWWK"}}; // that 'decoys' auto takes the database (one decoy per two targets at least)
+    {"DECOY_P5", "", "WWWWWWWWWWWWWWWWWWWWK"}, // that 'decoys' auto takes the database (one decoy per two targets at least)
+    {"P6", "", "MXXXXXXGWSADELKXXXXKHPFNQGTICMSYRXXXXXXXVLGFHQRMPNASTICYWXXK"}}; // runs of more than aaa_max X (PeptideIndexing splits there)
   TheoreticalSpectrumGenerator tsg;
   Param tsg_param = tsg.getParameters();
   tsg_param.setValue("add_first_prefix_ion", "true");
@@ -10571,6 +12442,17 @@ START_SECTION(([EXTRA] peptide:protein_mapping index and PeptideIndexing give th
     spectrum.setPrecursors({precursor});
     spectra.addSpectrum(spectrum);
   }
+  // three files of three spectra each, which have one or two in common
+  vector<string> spectrum_files(3);
+  NEW_TMP_FILE(spectrum_files[0]) // (named by the line)
+  NEW_TMP_FILE(spectrum_files[1])
+  NEW_TMP_FILE(spectrum_files[2])
+  for (Size f = 0; f < spectrum_files.size(); ++f)
+  {
+    PeakMap run;
+    for (Size i = 0; i < 3; ++i) run.addSpectrum(spectra[f + i]);
+    MzMLFile().store(spectrum_files[f], run);
+  }
   ProSEAlgorithm algo;
   Param p = algo.getParameters();
   p.setValue("fragment:mass_tolerance", 20.0);
@@ -10583,6 +12465,7 @@ START_SECTION(([EXTRA] peptide:protein_mapping index and PeptideIndexing give th
   p.setValue("modifications:fixed", vector<string> {});
   p.setValue("peptide:missed_cleavages", 2);
   p.setValue("decoys", "auto");
+  p.setValue("rescore", "false"); // too few PSMs: they would be rescored together after the last file
   // with protein-terminal modifications, the index lists the spans of a protein terminus with their own entries: the
   // spans of the hits are found by a pass over the database instead (also with the decoys of keep_termini)
   for (const vector<string>& variable : {vector<string> {"Oxidation (M)"}, vector<string> {"Oxidation (M)", "Acetyl (Protein N-term)"},
@@ -10593,19 +12476,58 @@ START_SECTION(([EXTRA] peptide:protein_mapping index and PeptideIndexing give th
   p.setValue("modifications:variable", variable);
   p.setValue("decoys", decoys);
   p.setValue("decoy_method", "keep_termini");
+  for (const int chunk_size : {0, 2}) // the database in one index and in parts
+  {
+  p.setValue("database:chunk_size", chunk_size);
   vector<ProteinIdentification> proteins[2];
   PeptideIdentificationList ids[2];
+  // several files in one search: with a database in parts, the hits of all are mapped at once
+  vector<vector<ProteinIdentification>> file_proteins[2];
+  vector<PeptideIdentificationList> file_ids[2];
+  const auto without_run = [](vector<ProteinIdentification>& runs, PeptideIdentificationList& hits)
+  {
+    // the run identifier and date are those of the moment of the search
+    for (auto& id : hits) id.setIdentifier("");
+    for (auto& run : runs)
+    {
+      run.setIdentifier("");
+      run.setDateTime(DateTime());
+    }
+  };
   for (int i = 0; i < 2; ++i)
   {
     p.setValue("peptide:protein_mapping", i == 0 ? "index" : "PeptideIndexing");
     algo.setParameters(p);
     PeakMap input = spectra;
+    std::ostringstream info;
+    OPENMS_LOG_INFO.insert(info);
     TEST_EQUAL(algo.search(input, db, proteins[i], ids[i]) == ProSEAlgorithm::ExitCodes::EXECUTION_OK, true)
-    // the run identifier and date are those of the moment of the search
-    for (auto& id : ids[i]) id.setIdentifier("");
-    proteins[i][0].setIdentifier("");
-    proteins[i][0].setDateTime(DateTime());
+    without_run(proteins[i], ids[i]);
+    // (every file but the last goes to the consumer once it is final)
+    vector<Size> consumed;
+    algo.setFileResultConsumer([&](Size file, const ProSEAlgorithm::SearchResult& result)
+    {
+      if (result.peptide_ids.size() == 3 && !result.peptide_ids[0].getHits()[0].getPeptideEvidences().empty()) consumed.push_back(file);
+    });
+    ProSEAlgorithm::MultiFileSearchResult files = algo.searchWithModificationAnalysis(spectrum_files, db, vector<string>{}, "", false);
+    algo.setFileResultConsumer({});
+    OPENMS_LOG_INFO.remove(info);
+    TEST_EQUAL(files.shared.chunked, chunk_size > 0)
+    TEST_TRUE(consumed == vector<Size>({0, 1}))
+    for (auto& file : files.per_file)
+    {
+      TEST_EQUAL(file.exit_code == ProSEAlgorithm::ExitCodes::EXECUTION_OK, true)
+      without_run(file.protein_ids, file.peptide_ids);
+      file_proteins[i].push_back(file.protein_ids);
+      file_ids[i].push_back(file.peptide_ids);
+    }
+    // the mapping does without PeptideIndexing
+    TEST_EQUAL(info.str().find(chunk_size > 0 ? "Protein mapping from one pass over the database" : "Protein mapping from the fragment index") != string::npos, i == 0)
+    TEST_EQUAL(info.str().find("Protein mapping with PeptideIndexing"), string::npos)
   }
+  TEST_EQUAL(file_ids[0].size(), spectrum_files.size())
+  TEST_TRUE(file_ids[0] == file_ids[1])
+  TEST_TRUE(file_proteins[0] == file_proteins[1])
   TEST_EQUAL(ids[0].size(), peptides.size())
   TEST_EQUAL(ids[1].size(), peptides.size())
   TEST_TRUE(ids[0] == ids[1])
@@ -10616,6 +12538,7 @@ START_SECTION(([EXTRA] peptide:protein_mapping index and PeptideIndexing give th
     for (const auto& hit : id.getHits()) target_decoy += hit.getMetaValue("target_decoy").toString() == "target+decoy" ? 1 : 0;
   }
   if (decoys == "auto") TEST_TRUE(target_decoy > 0)
+  }
   }
   }
 }
@@ -10841,6 +12764,155 @@ START_SECTION(([EXTRA] an exception after the calibration pass leaves the tolera
     TEST_EQUAL(starts > 0, true)
     TEST_EQUAL(starts, ends)
   }
+}
+END_SECTION
+
+START_SECTION(([EXTRA] several files searched against a database in parts get the results of the whole database, in input order, also in groups of files))
+{
+  // A search of several files with a database in parts searches them against all parts but the last one several at a time, next to
+  // the build of the first index, and goes on with each file as without parts (DatabaseParts_). If the memory does not hold all
+  // files (here: by the test hook), group after group. One of the files has ETD spectra: the index of the first part, built
+  // meanwhile without c and z+1 ions, does not do for it.
+  struct Hooks : ProSEAlgorithm
+  {
+    static void filesPerGroup(const Size files) { filesPerGroup_() = files; }
+    ~Hooks() { filesPerGroup(0); }
+  } reset;
+  // six proteins: the residues of one in other orders, with their decoys in parts of five: three parts
+  vector<FASTAFile::FASTAEntry> fasta_db = calibration_fasta_db_();
+  for (const Size step : {3, 7, 11, 13, 17}) // (coprime to the 200 residues)
+  {
+    const std::string& first = fasta_db[0].sequence;
+    std::string sequence;
+    for (Size i = 0; i < first.size(); ++i) sequence += first[i * step % first.size()];
+    fasta_db.push_back({"P" + std::to_string(step), "Test", sequence});
+  }
+  // files of different spectra: the calibration spectra from the f-th on, with other precursor errors in each file
+  vector<string> files;
+  std::string name;
+  NEW_TMP_FILE(name)
+  for (Size f = 0; f < 5; ++f)
+  {
+    PeakMap run;
+    const PeakMap spectra = f == 3 ? build_etd_hcd_spectra_() : build_calibration_spectra_({1.0 + f, 2.0 + f, 3.0 + f, 4.0 + f, 5.0 + f, 6.0 + f, 7.0 + f, 8.0 + f});
+    for (Size i = f == 3 ? 0 : f; i < spectra.size(); ++i) run.addSpectrum(spectra[i]);
+    files.push_back(name + "." + std::to_string(f) + ".mzML"); // (removed at the end)
+    FileHandler().storeExperiment(files.back(), run, {FileTypes::MZML});
+  }
+
+  ProSEAlgorithm algo;
+  configure_calibration_params_(algo, 20.0, 30.0, 3);
+  Param p = algo.getParameters();
+  p.setValue("decoys", "generate");
+  p.setValue("ions:by_activation", "true");
+  p.setValue("modifications:fixed", vector<string> {});
+  p.setValue("modifications:variable", vector<string> {});
+  p.setValue("rescore", "false");
+  p.setValue("FDR:PSM", 0.0); // all PSMs
+  vector<Size> consumed; // (the consumer runs on one helper thread, joined when the search ends)
+  algo.setFileResultConsumer([&consumed](Size file, const ProSEAlgorithm::SearchResult&) { consumed.push_back(file); });
+  const auto search = [&](const Int chunk_size, const std::string& calibration, const int threads, const Size group)
+  {
+    p.setValue("database:chunk_size", chunk_size);
+    p.setValue("calibration:enabled", calibration);
+    algo.setParameters(p);
+    Hooks::filesPerGroup(group);
+    consumed.clear();
+    const ScopedOpenMPThreads scoped(threads);
+    ProSEAlgorithm::MultiFileSearchResult result = algo.searchWithModificationAnalysis(files, fasta_db, vector<string> {}, "", false);
+    TEST_EQUAL(result.shared.chunked, chunk_size > 0)
+    TEST_TRUE(consumed == vector<Size>({0, 1, 2, 3})) // (all but the last one, in input order)
+    for (auto& file : result.per_file) // (the run identifier and date are those of the moment of the search)
+    {
+      for (auto& id : file.peptide_ids) id.setIdentifier("");
+      for (auto& run : file.protein_ids)
+      {
+        run.setIdentifier("");
+        run.setDateTime(DateTime());
+      }
+    }
+    return result;
+  };
+  for (const std::string calibration : {"false", "true"})
+  {
+    const ProSEAlgorithm::MultiFileSearchResult whole = search(0, calibration, 1, 0);
+    ABORT_IF(whole.per_file.size() != files.size())
+    Size indexed_peptides = 0, indexed_fragments = 0;
+    for (const int threads : {1, 16}) // one file after the other; several at a time
+    {
+      for (const Size group : {0, 2, 1})
+      {
+        std::ostringstream log; // (of this thread, which does it all if it is the only one)
+        OPENMS_LOG_INFO.insert(log);
+        const ProSEAlgorithm::MultiFileSearchResult parts = search(5, calibration, threads, group);
+        OPENMS_LOG_INFO.remove(log);
+        ABORT_IF(parts.per_file.size() != files.size())
+        if (threads == 1)
+        {
+          // three parts for each group of files, five with the calibration, but one less for the later groups, which find the last part
+          // indexed (not that with the ETD spectra, the second one of two files or the fourth one of one)
+          Size builds = 0;
+          for (Size at = 0; (at = log.str().find(" of the database\n", at)) != std::string::npos; ++at) ++builds;
+          const Size groups = group == 0 ? 1 : (files.size() + group - 1) / group;
+          TEST_EQUAL(builds, calibration == "false" ? 3 * groups : 5 * groups - (groups > 1 ? groups - 2 : 0))
+        }
+        for (Size f = 0; f < files.size(); ++f)
+        {
+          TEST_EQUAL(parts.per_file[f].exit_code == ProSEAlgorithm::ExitCodes::EXECUTION_OK, true)
+          TEST_STRING_EQUAL(parts.per_file[f].stats.input_file, File::basename(files[f]))
+          TEST_EQUAL(parts.per_file[f].peptide_ids.size() > 0, true)
+          TEST_TRUE(parts.per_file[f].peptide_ids == whole.per_file[f].peptide_ids)
+          TEST_TRUE(parts.per_file[f].protein_ids == whole.per_file[f].protein_ids)
+          // the mass errors measured (but in the file of two spectra)
+          ABORT_IF(parts.per_file[f].protein_ids.empty() || whole.per_file[f].protein_ids.empty())
+          const auto& measured = parts.per_file[f].protein_ids[0].getSearchParameters();
+          TEST_EQUAL(measured.metaValueExists("calibration:psms"), calibration == "true" && f != 3)
+          if (calibration == "false" || f == 3) { continue; }
+          for (const std::string error : {"psms", "precursor_error_offset", "precursor_error_sigma", "fragment_error_offset", "fragment_error_sigma"})
+          {
+            TEST_TRUE(measured.getMetaValue("calibration:" + error) == whole.per_file[f].protein_ids[0].getSearchParameters().getMetaValue("calibration:" + error))
+          }
+        }
+        // every part counts once, also if it is indexed for each group, with the c and z+1 ions of the index of the last group
+        if (indexed_peptides == 0) { indexed_peptides = parts.shared.indexed_peptides; indexed_fragments = parts.shared.indexed_fragments; }
+        TEST_EQUAL(parts.shared.indexed_peptides, indexed_peptides)
+        TEST_EQUAL(parts.shared.indexed_fragments, indexed_fragments)
+      }
+    }
+    // The same where a device searches the parts, without a fragment index on it and with one
+    struct Device : FragmentIndex
+    {
+      static void set(const bool on, const int device_index = -1)
+      {
+        gpuTestHooks_().small_auto = on;
+        gpuTestHooks_().device_index = device_index;
+      }
+    };
+    for (const int device_index : {0, 1})
+    {
+      if (!FragmentIndex::hasGPUBackend()) { SKIPPED_WITHOUT_GPU break; }
+      Device::set(true, device_index);
+      const ProSEAlgorithm::MultiFileSearchResult parts = search(5, calibration, 16, 3);
+      Device::set(false);
+      ABORT_IF(parts.per_file.size() != files.size())
+      for (Size f = 0; f < files.size(); ++f) { TEST_TRUE(parts.per_file[f].peptide_ids == whole.per_file[f].peptide_ids) }
+    }
+  }
+  // A file that cannot be read ends the search, but the files before it have been searched and their results given, as without parts
+  std::ofstream(files[2]) << "no mzML";
+  for (const Int chunk_size : {0, 5})
+  {
+    for (const int threads : {1, 16})
+    {
+      bool thrown = false;
+      try { search(chunk_size, "false", threads, 0); }
+      catch (const Exception::BaseException&) { thrown = true; }
+      TEST_TRUE(thrown)
+      TEST_TRUE(consumed == vector<Size>({0, 1}))
+    }
+  }
+  algo.setFileResultConsumer({});
+  for (const string& file : files) File::remove(file);
 }
 END_SECTION
 
@@ -11233,6 +13305,617 @@ START_SECTION((static void stratumQValues(PeptideIdentificationList& peptide_ids
     for (Size i = 0; i < many.size(); ++i) equal += static_cast<double>(many[i].getHits()[0].getMetaValue("stratum_q_value")) == expected_q[i] ? 1 : 0;
     TEST_EQUAL(equal, many.size())
   }
+}
+END_SECTION
+
+START_SECTION(([EXTRA] IdXMLFile::store() writes the same bytes with any number of threads, also the same partial file))
+{
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  // the value classes of the conversions: NaN (StringUtils writes "NaN", a stream "nan"), the infinities, zero and
+  // negative zero, integers, the bounds of the fixed notation (1e-2, 1e4), large and small exponents, a subnormal
+  const std::vector<double> specials = {nan, inf, -inf, 0.0, -0.0, 1.0, -1.0, 5.0, 0.1, 1.0 / 3.0, 0.01, 0.0099999, 9999.99, 10000.0,
+                                        123456.789, -2.5e-7, 1e-300, 1e300, 4.9e-324, std::numeric_limits<double>::max(), 1234567890123456789.0};
+  const std::vector<long long> integers = {0, -1, 42, std::numeric_limits<long long>::max(), std::numeric_limits<long long>::min()};
+  const std::vector<std::string> texts = {"", "plain", "a&b", "<tag attr=\"v\">", "it's", "&amp; already", "\xc3\xb6 UTF-8 \xe2\x82\xac",
+                                          std::string("nul\0inside", 10), "'\"<>&", "x,y,z", "back\\slash|bar"};
+  const std::vector<std::string> sequences = {"PEPTIDEK", "PEPM(Oxidation)TIDER", "AC(Carbamidomethyl)DEFGHIK", "S(Phospho)EQENCER"};
+  const std::vector<char> flanks = {'K', 'R', PeptideEvidence::N_TERMINAL_AA, PeptideEvidence::C_TERMINAL_AA, '-', PeptideEvidence::UNKNOWN_AA};
+  const std::string run_a = "run_A", run_b = "run_B & <B>";
+  const Size proteins_a = 700, proteins_b = 5;
+
+  // escaping: the characters of writeXMLEscape(), appended to what is there
+  Size escape_differences = 0;
+  for (int c = 0; c < 256; ++c)
+  {
+    const std::string text = std::string("x") + static_cast<char>(c) + "y";
+    std::string appended = "pre";
+    Internal::XMLHandler::appendXMLEscape(appended, text);
+    escape_differences += appended == "pre" + Internal::XMLHandler::writeXMLEscape(text) ? 0 : 1;
+  }
+  for (const std::string& text : texts)
+  {
+    std::string appended = "pre";
+    Internal::XMLHandler::appendXMLEscape(appended, text);
+    escape_differences += appended == "pre" + Internal::XMLHandler::writeXMLEscape(text) ? 0 : 1;
+  }
+  TEST_EQUAL(escape_differences, 0)
+
+  std::vector<ProteinIdentification> proteins(2);
+  for (Size r = 0; r < 2; ++r)
+  {
+    ProteinIdentification& run = proteins[r];
+    run.setIdentifier(r == 0 ? run_a : run_b);
+    run.setSearchEngine("ProSE");
+    run.setScoreType("q&value");
+    run.setDateTime(DateTime::fromString("2026-12-20T12:00:00"));
+    ProteinIdentification::SearchParameters parameters;
+    parameters.db = "db<&>.fasta";
+    run.setSearchParameters(parameters);
+    std::vector<ProteinHit> hits;
+    for (Size j = 0; j < (r == 0 ? proteins_a : proteins_b); ++j)
+    {
+      ProteinHit hit;
+      hit.setAccession("P" + StringUtils::toStr(j) + (j % 7 == 0 ? "&<'\">" : ""));
+      hit.setScore(specials[j % specials.size()]);
+      if (j % 3 == 0) hit.setCoverage(specials[(j / 3) % specials.size()]);
+      hit.setSequence(j % 5 == 0 ? texts[j % texts.size()] : "PEPTIDEK");
+      if (j % 2 == 0) hit.setMetaValue("target_decoy", j % 4 == 0 ? "target" : "decoy");
+      hit.setMetaValue("s22x_protein_value", specials[(j + 3) % specials.size()]);
+      hit.setMetaValue("s22x_protein_text", texts[j % texts.size()]);
+      hits.push_back(hit);
+    }
+    run.setHits(hits);
+  }
+
+  PeptideIdentificationList peptides;
+  for (Size k = 0; k < 1200; ++k)
+  {
+    PeptideIdentification id;
+    const bool in_b = k % 50 == 7;
+    const ProteinIdentification& run = proteins[in_b ? 1 : 0];
+    id.setIdentifier(run.getIdentifier());
+    id.setScoreType(k % 9 == 0 ? "score<&>" : "q-value");
+    id.setHigherScoreBetter(k % 2 == 0);
+    id.setSignificanceThreshold(specials[k % specials.size()]);
+    if (k % 4 != 1) id.setMZ(specials[(k + 1) % specials.size()]); // (NaN: no MZ)
+    if (k % 4 != 2) id.setRT(specials[(k + 2) % specials.size()]);
+    if (k % 3 != 0) id.setMetaValue("spectrum_reference", "scan=" + StringUtils::toStr(k) + (k % 11 == 0 ? " & <x>" : ""));
+    id.setMetaValue("s22x_id_value", specials[(k + 5) % specials.size()]);
+    if (k % 13 == 0) id.setMetaValue("s22x_id_list", DoubleList{nan, -0.0, 1e-300, 2.5, inf});
+    std::vector<PeptideHit> hits;
+    const Size num_hits = k % 23 == 3 ? 0 : 1 + k % 3; // (no hits: not written)
+    for (Size h = 0; h < num_hits; ++h)
+    {
+      PeptideHit hit;
+      hit.setScore(k % 5 == 0 ? 1.0 : specials[(k + 2 * h) % specials.size()]); // ties, and NaN (sorted as a copy)
+      hit.setSequence(AASequence::fromString(sequences[(k + h) % sequences.size()]));
+      hit.setCharge(static_cast<Int>(k % 5) - 1);
+      std::vector<PeptideEvidence> evidences;
+      for (Size e = 0; e < (k + h) % 4; ++e)
+      {
+        PeptideEvidence evidence;
+        const Size protein = (k * 7 + e * 13) % run.getHits().size();
+        evidence.setProteinAccession(e == 2 ? std::string() : run.getHits()[protein].getAccession()); // (empty: not written)
+        evidence.setAABefore(flanks[(k + e) % flanks.size()]);
+        evidence.setAAAfter(flanks[(k + e + 1) % flanks.size()]);
+        evidence.setStart(k % 6 == 0 ? PeptideEvidence::UNKNOWN_POSITION : static_cast<Int>(k + e));
+        evidence.setEnd(k % 7 == 0 ? PeptideEvidence::UNKNOWN_POSITION : static_cast<Int>(k + e + 8));
+        evidences.push_back(evidence);
+      }
+      if (k % 8 == 0 && !evidences.empty()) evidences.push_back(evidences[0]); // a reference twice
+      hit.setPeptideEvidences(evidences);
+      if (k % 10 == 0)
+      {
+        std::vector<PeptideHit::PeakAnnotation> annotations(2);
+        annotations[0].annotation = "y3\"-H2O, <&>";
+        annotations[0].mz = specials[(k / 10) % specials.size()];
+        annotations[0].intensity = 100.0;
+        annotations[0].charge = 1;
+        annotations[1].annotation = "b2\\'";
+        annotations[1].mz = 200.25;
+        annotations[1].intensity = -0.0;
+        annotations[1].charge = -2;
+        hit.setPeakAnnotations(annotations);
+      }
+      hit.setMetaValue("target_decoy", (k + h) % 3 == 0 ? "decoy" : "target");
+      hit.setMetaValue("s22x_value", specials[(k * 3 + h) % specials.size()]);
+      hit.setMetaValue("s22x_int", DataValue(integers[(k + h) % integers.size()]));
+      hit.setMetaValue("s22x_text", texts[(k + h) % texts.size()]);
+      if (k % 19 == 0) hit.setMetaValue("s22x_int_list", IntList{1, -2, 2147483647});
+      if (k % 17 == 0) hit.setMetaValue("s22x_text_list", StringList{"a,b", "<&>", "", "\"q\""});
+      hits.push_back(hit);
+    }
+    id.setHits(hits);
+    peptides.push_back(id);
+  }
+
+  const auto read_file = [](const std::string& name)
+  {
+    std::ifstream in(name, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  };
+  // the first byte where a and b differ (npos: none)
+  const auto difference = [](const std::string& a, const std::string& b) -> Size
+  {
+    const auto mismatch = std::mismatch(a.begin(), a.end(), b.begin(), b.end());
+    return mismatch.first == a.end() && mismatch.second == b.end() ? std::string::npos : static_cast<Size>(mismatch.first - a.begin());
+  };
+  // store() with these threads; the name and message of its error ("" if none), the file named "<file>"
+  const auto store = [](const std::string& file, const std::vector<ProteinIdentification>& runs, const PeptideIdentificationList& ids,
+                        const int threads)
+  {
+    IdXMLFile idxml;
+    SysInfo::setOmpThreadsOfThisThread(threads);
+    std::string message;
+    try
+    {
+      idxml.store(file, runs, ids);
+    }
+    catch (const Exception::BaseException& e)
+    {
+      message = std::string(e.getName()) + ": " + e.what();
+    }
+    SysInfo::setOmpThreadsOfThisThread(0);
+    for (Size at = message.find(file); at != std::string::npos; at = message.find(file)) message.replace(at, file.size(), "<file>");
+    return message;
+  };
+  std::string reference_file, file;
+  NEW_TMP_FILE_EXT(reference_file, ".idXML")
+  NEW_TMP_FILE_EXT(file, ".idXML")
+
+  // one thread
+  TEST_EQUAL(store(reference_file, proteins, peptides, 1), "")
+  const std::string reference = read_file(reference_file);
+  TEST_EQUAL(reference.size() > 500000, true)
+  // what the data reaches
+  for (const char* expected : {"value=\"NaN\"", "score=\"-inf\"", "score=\"inf\"", "value=\"-0.0\"", "e-300\"", "e300\"", "&lt;tag attr=&quot;v&quot;&gt;",
+                               "it&apos;s", "protein_refs=\"PH_", "aa_before=\"", "start=\"", "fragment_annotation", "type=\"floatList\"",
+                               "type=\"intList\"", "type=\"stringList\"", "value=\"-9223372036854775808\"", "spectrum_reference=\"scan=11 &amp; &lt;x&gt;\"",
+                               "accession=\"P0&amp;&lt;&apos;&quot;&gt;\"", "coverage=\"", "MZ=\"", "RT=\""})
+  {
+    TEST_EQUAL(reference.find(expected) != std::string::npos, true)
+  }
+  TEST_EQUAL(reference.find(std::string("nul\0inside", 10)) != std::string::npos, true)
+
+#ifdef _OPENMP
+  // the cases with 4 threads run a team of more than one (not so with OMP_THREAD_LIMIT=1, or a team cut by OMP_DYNAMIC)
+  int team = 1;
+#pragma omp parallel num_threads(4)
+  {
+#pragma omp single
+    team = omp_get_num_threads();
+  }
+  TEST_EQUAL(team > 1, true)
+#endif
+  TEST_EQUAL(store(file, proteins, peptides, 4), "")
+  TEST_EQUAL(difference(read_file(file), reference), std::string::npos)
+  // through FileHandler
+  FileHandler().storeIdentifications(file, proteins, peptides, {FileTypes::IDXML});
+  TEST_EQUAL(difference(read_file(file), reference), std::string::npos)
+
+  // An item that cannot be written: the blocks (16 identifications, 64 protein hits) before the block of the item are
+  // written, with any number of threads, and the same error.
+  // the index in peptides of the t-th identification written of run A
+  const auto written = [&](const Size t)
+  {
+    Size seen = 0;
+    for (Size k = 0; k < peptides.size(); ++k)
+    {
+      if (peptides[k].getIdentifier() != run_a || peptides[k].getHits().empty()) continue;
+      if (seen++ == t) return k;
+    }
+    return peptides.size();
+  };
+  struct Failure
+  {
+    Size item; // of the run's identifications written (or protein hits)
+    int kind; // 0: a protein accession not in the run, 1: an empty meta value of the identification, 2: of a protein hit
+    const char* error;
+  };
+  for (const Failure& failure : {Failure{37, 0, "ElementNotFound"}, Failure{300, 1, "ConversionError"}, Failure{5, 1, "ConversionError"},
+                                 Failure{100, 2, "ConversionError"}})
+  {
+    std::vector<ProteinIdentification> broken_proteins = proteins;
+    PeptideIdentificationList broken = peptides;
+    if (failure.kind == 2)
+    {
+      std::vector<ProteinHit> hits = broken_proteins[0].getHits();
+      hits[failure.item].setMetaValue("s22x_empty", DataValue());
+      broken_proteins[0].setHits(hits);
+    }
+    else
+    {
+      PeptideIdentification& id = broken[written(failure.item)];
+      if (failure.kind == 1)
+      {
+        id.setMetaValue("s22x_empty", DataValue());
+      }
+      else
+      {
+        std::vector<PeptideHit> hits = id.getHits();
+        hits.back().setPeptideEvidences(std::vector<PeptideEvidence>{PeptideEvidence("not_in_the_run")});
+        id.setHits(hits);
+      }
+    }
+    const std::string reference_error = store(reference_file, broken_proteins, broken, 1);
+    TEST_EQUAL(reference_error.starts_with(failure.error), true)
+    const std::string partial = read_file(reference_file);
+    // a prefix of the complete file: up to the block of the item
+    TEST_EQUAL(partial.size() > 1000 && partial.size() < reference.size(), true)
+    TEST_EQUAL(reference.compare(0, partial.size(), partial), 0)
+    TEST_EQUAL(store(file, broken_proteins, broken, 4), reference_error)
+    TEST_EQUAL(difference(read_file(file), partial), std::string::npos)
+  }
+}
+END_SECTION
+
+START_SECTION((static FilesInFlight ProSEResources::filesInFlight(Size files, Size threads)))
+{
+  const auto limits = [](Size files, Size threads)
+  {
+    const auto l = ProSEResources::filesInFlight(files, threads);
+    return std::vector<Size>{l.most, l.ahead, l.read_ahead, l.reads};
+  };
+  TEST_TRUE((limits(0, 96) == std::vector<Size>{3, 1, 1, 1}))    // unknown memory or size
+  TEST_TRUE((limits(1, 96) == std::vector<Size>{1, 1, 0, 1}))    // one after the other, as without the overlap
+  TEST_TRUE((limits(3, 32) == std::vector<Size>{2, 1, 1, 1}))
+  TEST_TRUE((limits(8, 16) == std::vector<Size>{6, 2, 2, 2}))
+  TEST_TRUE((limits(1000, 16) == std::vector<Size>{6, 2, 8, 2})) // the threads limit
+  TEST_TRUE((limits(1000, 32) == std::vector<Size>{12, 4, 12, 3}))
+  TEST_TRUE((limits(1000, 64) == std::vector<Size>{24, 6, 28, 7}))
+  TEST_TRUE((limits(1000, 96) == std::vector<Size>{36, 6, 40, 10}))
+  // A limit of the threads that can be started: fewer files in flight, then fewer threads
+  const auto within = [](Size threads, Size startable) { return ProSEResources::filesInFlight(1000, threads, startable); };
+  TEST_TRUE(!within(96, 3000).few_threads && within(96, 3000).most == 36)
+  TEST_TRUE(within(96, 2000).few_threads && within(96, 2000).most == 30)
+  TEST_TRUE(within(96, 600).few_threads && within(96, 600).most == 1)
+  TEST_EQUAL(ProSEResources::threadsWithin(96, std::numeric_limits<Size>::max()), 96)
+  TEST_EQUAL(ProSEResources::threadsWithin(96, 600), 96)
+  for (const Size startable : {500, 300, 100}) { TEST_TRUE(ProSEResources::threadsWithin(96, startable) < startable / 4) }
+  TEST_EQUAL(ProSEResources::threadsWithin(96, 0), 1)
+  for (const auto& [threads, feeder] : {std::pair(1, 1), {8, 8}, {16, 16}, {96, 16}, {192, 32}}) { TEST_EQUAL(ProSEResources::feederThreads(threads), feeder) }
+  for (Size files = 1; files < 40; ++files) // never more in memory than fit
+  {
+    const auto l = ProSEResources::filesInFlight(files, 64);
+    TEST_TRUE(l.most + l.read_ahead <= files)
+  }
+  MSExperiment spectra;
+  spectra.addSpectrum(MSSpectrum());
+  const size_t empty = ProSEResources::spectraMemory(spectra);
+  spectra[0].resize(1000);
+  TEST_EQUAL(ProSEResources::spectraMemory(spectra) - empty, 1000 * sizeof(Peak1D))
+  {
+    // the bytes of an input: a file, or the files of a folder (a .d folder)
+    std::string folder;
+    NEW_TMP_FILE(folder)
+    std::filesystem::create_directories(std::filesystem::path(folder) / "inner");
+    std::ofstream(std::filesystem::path(folder) / "a.bin") << std::string(1000, 'a');
+    std::ofstream(std::filesystem::path(folder) / "inner" / "b.bin") << std::string(234, 'b');
+    TEST_EQUAL(ProSEResources::inputBytes(folder), 1234)
+    TEST_EQUAL(ProSEResources::inputBytes((std::filesystem::path(folder) / "a.bin").string()), 1000)
+    TEST_EQUAL(ProSEResources::inputBytes(folder + "/none"), 0)
+    std::filesystem::remove_all(folder);
+  }
+  TEST_EQUAL(ProSEResources::filesInMemory(0), 0)
+#ifndef OPENMS_WINDOWSPLATFORM
+  {
+    // no memory left (a SLURM request of 1 MB, as in SysInfo_test) is not unknown memory, which is 0
+    const char* before = std::getenv("SLURM_MEM_PER_NODE");
+    const std::string saved = before == nullptr ? "" : before;
+    setenv("SLURM_MEM_PER_NODE", "1", 1);
+    TEST_EQUAL(ProSEResources::availableMemory(), 1)
+    TEST_EQUAL(ProSEResources::filesInMemory(1000), 1)
+    if (before == nullptr) { unsetenv("SLURM_MEM_PER_NODE"); }
+    else { setenv("SLURM_MEM_PER_NODE", saved.c_str(), 1); }
+  }
+#endif
+  const size_t available = ProSEResources::availableMemory();
+  if (available > 0) // (about: other processes take and free memory)
+  {
+    const auto about = [](Size files, Size expected) { return files + expected / 4 >= expected && files <= expected + expected / 4; };
+    const size_t file = available / 2 / 100;
+    TEST_TRUE(about(ProSEResources::filesInMemory(file), 90)) // (a tenth stays free)
+    TEST_TRUE(about(ProSEResources::filesInMemory(file, available / 2), 40))            // an index still to be built
+    TEST_TRUE(about(ProSEResources::filesInMemory(file, available / 2, 30 * file), 70)) // files read already
+    TEST_EQUAL(ProSEResources::filesInMemory(file, available - available / 20), 1)      // no room beside the tenth
+    TEST_EQUAL(ProSEResources::filesInMemory(file, 2 * available), 1)
+    // An index on the host: 8.5 bytes per fragment (with the bucket directories). Beside a device that searches the
+    // peptides without one, the host needs what its index of the peptides takes more than the device's, and the spectra
+    // of the files and a tenth of the memory stay free
+    using R = ProSEResources;
+    const size_t GiB = size_t(1) << 30, fragments = 80 * GiB / 17 * 2; // 80 GiB
+    TEST_EQUAL(R::hostIndexFits(fragments, 0, 0, 90 * GiB), true)
+    TEST_EQUAL(R::hostIndexFits(fragments, 0, 0, 88 * GiB), false)
+    TEST_EQUAL(R::hostIndexFits(fragments, 0, 10 * GiB, 101 * GiB), true)
+    TEST_EQUAL(R::hostIndexFits(fragments, 0, 10 * GiB, 99 * GiB), false)
+    TEST_EQUAL(R::hostIndexFits(fragments, 0, std::numeric_limits<size_t>::max(), 101 * GiB), false)
+    TEST_EQUAL(R::hostIndexFits(fragments, 2 * GiB, 0, 90 * GiB), R::indexMemory({1, 0, 0}, false) == R::indexMemory({1, 0, 0}, true))
+    TEST_EQUAL(R::hostIndexFits(1, 0, 0, 0), false) // (an unknown memory: no)
+  }
+}
+END_SECTION
+
+START_SECTION((static bool ProSEResources::hostIndexPays(double seconds_left, size_t num_fragments, Size threads)))
+{
+  // An A30 node, 56 threads for the build, at most 17.81e9 fragments (13.13e9 counted in 8.7 s): the device alone takes 33.9 s
+  // for ten files, of which 5.6 s pass before its first batch, and 13.1 s for five. With the host index beside it, 21.6 and 13.2 s.
+  const size_t fragments = 17810000000;
+  TEST_EQUAL(ProSEResources::hostIndexPays(33.9 - 5.6, fragments, 56), true)
+  TEST_EQUAL(ProSEResources::hostIndexPays(13.1 - 5.6, fragments, 56), false)
+  TEST_EQUAL(ProSEResources::hostIndexPays(33.9 - 5.6, fragments, 14), false) // (four times the build)
+  // With 28 threads (14.7 s), the device alone needs 30 s for the rest of ten files, 9 s for that of five
+  TEST_EQUAL(ProSEResources::hostIndexPays(30.0, fragments, 28), true)
+  TEST_EQUAL(ProSEResources::hostIndexPays(9.0, fragments, 28), false)
+  TEST_EQUAL(ProSEResources::hostIndexPays(0.0, 0, 1), false)
+}
+END_SECTION
+
+START_SECTION((static size_t ProSEResources::spectraBound(const std::vector<std::string>& files, Size most)))
+{
+  // 4 times the bytes of an mzML file, 8 times those of an mzPeak file; a file that is not there counts nothing
+  std::string mzml, mzpeak;
+  NEW_TMP_FILE_EXT(mzml, ".mzML")
+  NEW_TMP_FILE_EXT(mzpeak, ".mzpeak")
+  std::ofstream(mzml) << std::string(1000, ' ');
+  std::ofstream(mzpeak) << std::string(600, ' ');
+  const vector<std::string> files {mzml, "s3://somewhere/file.mzML", mzpeak, mzml};
+  TEST_EQUAL(ProSEResources::spectraBound(files, 0), 0)
+  TEST_EQUAL(ProSEResources::spectraBound(files, 1), 4800)
+  TEST_EQUAL(ProSEResources::spectraBound(files, 2), 8800)
+  TEST_EQUAL(ProSEResources::spectraBound(files, 100), 12800)
+}
+END_SECTION
+
+START_SECTION((static Size ProSEResources::databaseParts(const std::function<SearchSize(Size)>& largest_part, size_t memory_whole, size_t memory_parts, bool without_fragments, const std::function<bool(const SearchSize&)>& fits_gpu, bool gpu_only = false, bool gpu_index_in_memory = false, size_t reserve = 0, const std::function<bool(const SearchSize&)>& fits_gpu_index = {})))
+{
+  using R = ProSEResources;
+  const size_t GiB = size_t(1) << 30;
+  const std::function<bool(const R::SearchSize&)> cpu; // the search stays on the CPU
+  const auto gpu = [GiB](size_t gib) { return [=](const R::SearchSize& s) { return 16 * s.peptides + s.residues + 3 * GiB <= gib * GiB; }; };
+
+  // human, semi-tryptic with phosphorylation: 1.8e9 peptides, 5.2e10 fragments; 481 GiB measured on the CPU, 46 GiB with the GPU
+  const auto parts_of = [](const R::SearchSize s) { return [s](const Size n) { return R::SearchSize{s.peptides / n, s.fragments / n, s.residues / n}; }; };
+  const R::SearchSize human_size{1842068858, 52431258916, 22800000};
+  const auto human = parts_of(human_size);
+  TEST_EQUAL(R::indexMemory(human_size, false) / GiB, 497) // (48 bytes per peptide, 8.5 per fragment: with the bucket directories)
+  TEST_EQUAL(R::databaseParts(human, 700 * GiB, 700 * GiB, true, cpu), 1)
+  TEST_EQUAL(R::databaseParts(human, 230 * GiB, 230 * GiB, true, cpu), 3)
+  TEST_EQUAL(R::databaseParts(human, 230 * GiB, 60 * GiB, true, cpu), 10)
+  TEST_EQUAL(R::databaseParts(human, 230 * GiB, 230 * GiB, true, gpu(140)), 1) // H200
+  TEST_EQUAL(R::databaseParts(human, 380 * GiB, 380 * GiB, true, gpu(23)), 2)  // A30
+
+  // Proteins of different parts share most peptides: of n parts, each has 1 / sqrt(n) of the whole
+  const auto shared = [&](const Size n) { return R::SearchSize{size_t(human_size.peptides / std::sqrt(n)), size_t(human_size.fragments / std::sqrt(n)), 1}; };
+  TEST_EQUAL(R::databaseParts(shared, 230 * GiB, 230 * GiB, true, cpu), 6)
+
+  // A GPU too small for up to 8 parts: the whole database on the CPU if the memory holds it, else as many parts as the GPU needs
+  TEST_EQUAL(R::databaseParts(human, 700 * GiB, 700 * GiB, true, gpu(5)), 1)
+  TEST_EQUAL(R::databaseParts(human, 380 * GiB, 380 * GiB, true, gpu(5)) > R::GPU_MAX_PARTS, true)
+  // gpu 'always': never the CPU
+  TEST_EQUAL(R::databaseParts(human, 700 * GiB, 700 * GiB, true, gpu(5), true) > R::GPU_MAX_PARTS, true)
+  TEST_EQUAL(R::databaseParts(human, 700 * GiB, 700 * GiB, true, gpu(3), true), 0)
+  // No memory left next to the spectra; a GPU that holds nothing
+  TEST_EQUAL(R::databaseParts(human, 230 * GiB, 0, true, cpu), 0)
+  TEST_EQUAL(R::databaseParts(human, 700 * GiB, 700 * GiB, true, gpu(3)), 1)
+  // More peptides than 32 bits number are split in any memory
+  TEST_EQUAL(R::databaseParts(parts_of({size_t(5) << 30, 1, 1}), 9999 * GiB, 9999 * GiB, true, cpu), 2)
+
+  // A GPU that takes its memory from the host's (Metal) keeps its fragment index there as well (gpu_index_in_memory): 4 bytes
+  // per fragment and 16 per peptide, measured as 87.37 GiB below, and for parts the 8 GiB (macOS) that the index leaves free.
+  // Mac Studio, 256 GiB of which the GPU may take 222.7, 26 Dec: one Astral file of 17.1 GB as mzPeak (spectra up to
+  // 127.4 GiB) against an ocean metagenome, 'gpu' 'always', 212 GiB available: 84.6 GiB next to the spectra.
+  const R::SearchSize quarter_size{808912611, 20294394627, 3330000000};
+  TEST_EQUAL(R::deviceIndexMemory(quarter_size) / GiB, 87)
+  const size_t file = 17100312414;
+  const auto next_to_spectra = [=](size_t available_gib) { return available_gib * GiB - 8 * file; };
+  // (what gpuHolds_() asks of a device: the peptides, the residues, 3 GiB, and residues that 32 bits number)
+  const auto device = [GiB](size_t tenths_of_gib)
+  {
+    return [=](const R::SearchSize& s)
+    {
+      return 16 * s.peptides + s.residues + 3 * GiB <= tenths_of_gib * GiB / 10 && s.residues < std::numeric_limits<uint32_t>::max() - 16;
+    };
+  };
+  const auto studio = device(2227);
+  // (a) A quarter of the database, 0.81e9 peptides: planned as one part, as the memory held the 36.2 GiB of its peptides.
+  // The 87.7 GiB of its index on the device were not counted: the search ended at 217 GiB or was killed at 222 GiB.
+  // Two parts with 18.1 + 43.8 GiB each are planned now: 189.3 GiB with the spectra (195.5 with a tenth more), and 8 GiB free.
+  const auto quarter = parts_of(quarter_size);
+  size_t memory = next_to_spectra(212);
+  TEST_EQUAL(R::databaseParts(quarter, memory, memory, true, studio, true), 1)
+  TEST_EQUAL(R::databaseParts(quarter, memory, memory, true, studio, true, true), 2)
+  TEST_EQUAL(R::databaseParts(quarter, memory, memory, true, studio, false, true), 2) // ('auto')
+  // the smaller databases stay whole, as measured (0.44e9 peptides with 47.7 GiB on the device ended at 184 GiB)
+  TEST_EQUAL(R::databaseParts(parts_of({443828056, 11073947765, 1665000000}), memory, memory, true, studio, true, true), 1)
+  TEST_EQUAL(R::databaseParts(parts_of({237264823, 5893127089, 832500000}), memory, memory, true, studio, true, true), 1)
+  // (b) The whole database, 2.625e9 peptides (647 GiB with their 66.9e9 fragments on the CPU) and 13.3e9 residues: four
+  // parts, the fewest whose residues 32 bits number. The device then found no room for the index of a part (0.88e9
+  // peptides: 39 GiB on the host, 97 GiB on the device) and searched each part without it, in 211 s. The parts share
+  // peptides: the largest of the four had 878,882,106 and not a quarter of all. Ten parts of 0.43e9 peptides (19.1 +
+  // 46.9 GiB, 193.3 GiB with the spectra) keep their index on the device; with 215 GiB available nine of 0.46e9 do
+  // (20.7 + 50.9 GiB, 199.0 GiB with the spectra), which took 13 s each when they were set by hand.
+  const R::SearchSize ocean_size{2625000000, 66930000000, 13300000000};
+  const double sharing = std::log(4.0 * 878882106 / double(ocean_size.peptides)) / std::log(4.0);
+  const auto ocean = [&](const Size n)
+  {
+    const double part = std::pow(double(n), sharing) / double(n);
+    return R::SearchSize{size_t(double(ocean_size.peptides) * part), size_t(double(ocean_size.fragments) * part), ocean_size.residues / n};
+  };
+  TEST_EQUAL(R::indexMemory(ocean_size, false) / GiB, 647) // (8.5 bytes per fragment, as above)
+  // (elsewhere a peptide of the GPU search takes 40 bytes of main memory, not 48, and the index leaves 2 GiB free, not 8:
+  // eight parts with these)
+  const Size ocean_parts = R::GPU_SHARES_MEMORY ? 10 : 8;
+  TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, true), 4)
+  TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, true, true), ocean_parts)
+  TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, false, true), ocean_parts) // ('auto': the CPU does not hold the whole)
+  // (few estimates: of the whole, of the four parts, and of two more numbers of parts, as the four share peptides)
+  std::vector<Size> estimated;
+  const auto counted = [&](const Size n) { estimated.push_back(n); return ocean(n); };
+  TEST_EQUAL(R::databaseParts(counted, memory, memory, true, studio, true, true), ocean_parts)
+  TEST_EQUAL(estimated.size(), 4)
+  memory = next_to_spectra(215);
+  TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, true, true), R::GPU_SHARES_MEMORY ? 9 : 8)
+  TEST_EQUAL(R::databaseParts(quarter, memory, memory, true, studio, true, true), 2)
+  // Parts leave a reserve unused. Measured with 224 GiB reported as available: the eight parts planned without it took
+  // 215.8 GiB, of which macOS compressed 34 GiB (a search in parts keeps more next to its index than the bound of the
+  // spectra counts); ten parts set by hand 200.5 GiB (3.4 GiB compressed), twelve 190.2 GiB (none). With a tenth of the
+  // available memory as the reserve (chooseChunkSize_()): twelve parts, and three of a quarter of the database
+  memory = next_to_spectra(224);
+  const size_t tenth = 224 * GiB / 10;
+  TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, true, true), R::GPU_SHARES_MEMORY ? 8 : 7)
+  TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, true, true, tenth), R::GPU_SHARES_MEMORY ? 12 : 10)
+  TEST_EQUAL(R::databaseParts(quarter, memory, memory, true, studio, true, true, tenth), R::GPU_SHARES_MEMORY ? 3 : 2)
+  // A database that fits is not split: neither the reserve nor the 8 GiB are asked of it (an eighth of the database,
+  // planned at 67.7 GiB in 96.6 GiB next to a bound of the spectra of 127.4 GiB, ended at 166.5 GiB)
+  TEST_EQUAL(R::databaseParts(parts_of({443828056, 11073947765, 1665000000}), memory, memory, true, studio, true, true, tenth), 1)
+  // Laptop: an HLA class II file (1,465 MiB of spectra counted) against 136.9e6 peptides with 24,047 MiB available: the
+  // search took 15.7 GiB in one part (17.6 GiB with calibration, 556 hits). With the 8 GiB it was planned in two parts,
+  // although 6.1 GiB of peptides and 14.5 GiB on the device fit the 22.05 GiB (calibration: 512 hits)
+  const R::SearchSize laptop_size{136874628, 3358710386, 5700000};
+  const size_t laptop = (size_t(24047) << 20) - (size_t(1465) << 20), fitting = R::indexMemory(laptop_size, true) + R::deviceIndexMemory(laptop_size);
+  TEST_EQUAL(R::databaseParts(parts_of(laptop_size), laptop, laptop, true, device(1000), true, true, (size_t(24047) << 20) / 10), 1)
+  TEST_EQUAL(R::databaseParts(parts_of(laptop_size), fitting, fitting, true, device(1000), true, true, GiB), 1)
+  TEST_EQUAL(R::databaseParts(parts_of(laptop_size), fitting - 1, fitting - 1, true, device(1000), true, true, GiB), 2)
+  // 'gpu' 'auto': the set-up of a device pays from fewer fragments on where up to eight files share it
+  TEST_EQUAL(R::gpuMinFragments(0), 350000000)
+  TEST_EQUAL(R::gpuMinFragments(1), 350000000)
+  TEST_EQUAL(R::gpuMinFragments(8), 43750000)
+  TEST_EQUAL(R::gpuMinFragments(1000), 43750000)
+  // An index on the device is worth up to GPU_INDEX_GAIN times the parts: with 40 GiB next to the spectra 22 to 29 instead
+  // of 4 or 5. With 20 GiB it would take more (12 GiB next to the 8 that stay free on macOS; 5 GiB with 2 elsewhere): then
+  // GPU_INDEX_GAIN times the parts of the peptides (11, or 49) are taken, at most 256, as the device builds the index of a
+  // part by the memory of the machine in any case. (Laptop, 16.4 GiB available, HLA class II against human SwissProt:
+  // the two parts of the peptides took 28.4 and 29.1 GiB on the device, 35.7 to 44.1 GiB in all.)
+  const Size without_index = R::databaseParts(ocean, 40 * GiB, 40 * GiB, true, studio, true);
+  const Size with_index = R::databaseParts(ocean, 40 * GiB, 40 * GiB, true, studio, true, true);
+  TEST_TRUE(with_index > 5 * without_index && with_index <= R::GPU_INDEX_GAIN * without_index)
+  memory = 5 * R::GPU_INDEX_KEEP_FREE / 2;
+  TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, true), R::GPU_SHARES_MEMORY ? 11 : 49)
+  TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, true, true), R::GPU_SHARES_MEMORY ? 88 : 256)
+  // An unknown memory is no limit; an open search keeps its fragments on the host; the CPU has no index on a device
+  const size_t unknown = std::numeric_limits<size_t>::max();
+  TEST_EQUAL(R::databaseParts(ocean, unknown, unknown, true, studio, true, true), 4)
+  TEST_EQUAL(R::databaseParts(quarter, 200 * GiB, 200 * GiB, false, studio, true, true), 1)
+  TEST_EQUAL(R::databaseParts(human, 230 * GiB, 230 * GiB, true, cpu, false, true), 3)
+
+  // A device with memory of its own (CUDA): the main memory holds no index of it, whatever that takes on the device.
+  // HLA class II, 533.9e6 peptides with 13.13e9 fragments (56.9 GiB on the device), on the H100 (80 GiB), the H200
+  // (141 GiB) and the A30 (24 GiB, which searches without the index): one part. Counted as main memory, it would be two.
+  const auto hla = parts_of({533900000, 13130000000, 22800000});
+  for (const size_t gpu_gib : {80, 141, 24})
+  {
+    TEST_EQUAL(R::databaseParts(hla, 60 * GiB, 60 * GiB, true, device(10 * gpu_gib)), 1)
+    TEST_EQUAL(R::databaseParts(hla, 60 * GiB, 60 * GiB, true, device(10 * gpu_gib), true), 1)
+  }
+  TEST_EQUAL(R::databaseParts(hla, 60 * GiB, 60 * GiB, true, device(800), true, true), 2)
+  // Asked whether it holds the index as well, the fewest parts whose index it holds: three on the A30 (measured with 90 files:
+  // 123 s; four parts 128 s, the whole database without an index on the device 264 s), one on the other two. A
+  // device of 8 GiB needs eleven; one of 5 GiB would need 21, more than GPU_MAX_INDEXED_PARTS: the ones that hold the peptides.
+  const auto holds_index = [GiB](const size_t tenths) { return [=](const R::SearchSize& s) { return R::deviceIndexMemory(s) + 2 * GiB <= tenths * GiB / 10; }; };
+  for (const bool always : {false, true})
+  {
+    for (const auto& [tenths, parts] : std::vector<std::pair<size_t, Size>>{{235, 3}, {800, 1}, {1410, 1}, {80, 11}, {50, 5}})
+    {
+      TEST_EQUAL(R::databaseParts(hla, 60 * GiB, 60 * GiB, true, device(tenths), always, false, 0, holds_index(tenths)), parts)
+    }
+  }
+  // The ocean runs on the H200 (26 Dec), as under a job limit of 700 GiB: the quarter with 87 files whole (the spectra of
+  // two files are counted), the whole database with ten files in four parts (a quarter of the memory is left to a part)
+  const auto h200 = device(1410);
+  TEST_EQUAL(R::databaseParts(quarter, 700 * GiB - 2 * 8 * file, 700 * GiB / 4, true, h200, true), 1)
+  TEST_EQUAL(R::databaseParts(ocean, 700 * GiB - 2 * 8 * file, 700 * GiB / 4, true, h200, true), 4)
+#ifdef __APPLE__
+  TEST_TRUE(R::GPU_SHARES_MEMORY)
+#else
+  TEST_FALSE(R::GPU_SHARES_MEMORY)
+#endif
+}
+END_SECTION
+
+START_SECTION(([EXTRA] OmpRootThread: a job logs the line that the job before it on the same thread logged, too))
+{
+  std::ostringstream log;
+  getGlobalLogWarn().insert(log);
+  for (int job = 0; job < 3; ++job)
+  {
+    Internal::ProSEAlgorithmHelpers::OmpRootThread thread([]() { OPENMS_LOG_WARN << "the same warning" << std::endl; });
+    thread.join();
+  }
+  getGlobalLogWarn().remove(log);
+  Size lines = 0;
+  for (Size at = log.str().find("the same warning"); at != std::string::npos; at = log.str().find("the same warning", at + 1)) { ++lines; }
+  TEST_EQUAL(lines, 3)
+}
+END_SECTION
+
+START_SECTION(([EXTRA] the helper threads of the consumer come on top of the search threads on the GPU hand-over, else as without it))
+{
+  // the choice without the hand-over (BackgroundConsumer::start(), ProSEImpl.h), at the top level, with the threads given
+  // (readBorrowsThreads(): fewer than the cores, or as many as the CPUs; helpersOversubscribe(): as many as the CPUs)
+  const auto without_hand_over = [](const int threads, const int cores, const int cpus, const int wanted, bool& lend)
+  {
+    const bool oversubscribe = threads >= cpus;
+    const bool read_borrows = threads < cores || oversubscribe;
+    int helper = 0;
+    lend = true;
+    if (threads > 1 && !read_borrows) { helper = wanted > 0 ? std::min(wanted, threads - 1) : std::min(2, std::max(1, threads / 4)); }
+    else if (threads > 1 && (wanted > 0 || oversubscribe)) { helper = wanted > 0 ? wanted : 1; lend = false; }
+    return helper;
+  };
+  bool lend = true;
+  // -threads 32 on 32 cores with their 32 hardware threads (64 CPUs): the writer's 2 threads on top
+  TEST_EQUAL(ProSEAlgorithm_test::consumerHelperThreads_(32, 32, 64, 2, true, lend), 2)
+  TEST_EQUAL(lend, false)
+  // without the hardware threads (32 CPUs): on top as well (as many threads as CPUs)
+  TEST_EQUAL(ProSEAlgorithm_test::consumerHelperThreads_(32, 32, 32, 2, true, lend), 2)
+  TEST_EQUAL(lend, false)
+  // fewer threads than cores: on top (a read borrows threads of the searching thread)
+  TEST_EQUAL(ProSEAlgorithm_test::consumerHelperThreads_(16, 32, 64, 2, true, lend), 2)
+  TEST_EQUAL(lend, false)
+  // the path without the hand-over (no threads asked for, no queue): lent next to the hardware threads
+  TEST_EQUAL(ProSEAlgorithm_test::consumerHelperThreads_(32, 32, 64, 0, false, lend), 2)
+  TEST_EQUAL(lend, true)
+  // threads asked for without a queue: lent
+  TEST_EQUAL(ProSEAlgorithm_test::consumerHelperThreads_(32, 32, 64, 4, false, lend), 4)
+  TEST_EQUAL(lend, true)
+  // more threads asked for than the searching thread has: on top they are all the helper's
+  TEST_EQUAL(ProSEAlgorithm_test::consumerHelperThreads_(3, 2, 8, 4, true, lend), 4)
+  TEST_EQUAL(lend, false)
+  // one thread: no helper on any path
+  TEST_EQUAL(ProSEAlgorithm_test::consumerHelperThreads_(1, 1, 2, 2, true, lend), 0)
+  // Every combination: without threads asked for or without a queue as without the hand-over; otherwise the helper gets
+  // the threads asked for on top. The first case that differs is named.
+  std::string first_difference;
+  for (const int cores : {1, 2, 8, 16, 32, 64})
+  {
+    for (const int cpus : {cores, 2 * cores})
+    {
+      for (int threads = 1; threads <= 2 * cpus + 1; ++threads)
+      {
+        for (const int wanted : {0, 1, 2, 4})
+        {
+          for (const bool queued : {false, true})
+          {
+            bool expected_lend = true;
+            const int expected = without_hand_over(threads, cores, cpus, wanted, expected_lend);
+            const int helper = ProSEAlgorithm_test::consumerHelperThreads_(threads, cores, cpus, wanted, queued, lend);
+            const bool as_without = wanted == 0 || !queued || threads <= 1 || !expected_lend || expected == 0;
+            const bool as_specified = as_without ? helper == expected && (helper == 0 || lend == expected_lend)
+                                                 : helper == wanted && !lend;
+            if (!as_specified && first_difference.empty())
+            {
+              first_difference = "threads " + std::to_string(threads) + ", cores " + std::to_string(cores) + ", cpus " + std::to_string(cpus)
+                                 + ", wanted " + std::to_string(wanted) + ", queued " + std::to_string(queued) + ": helper "
+                                 + std::to_string(helper) + " lend " + std::to_string(lend) + " (without the hand-over: "
+                                 + std::to_string(expected) + " lend " + std::to_string(expected_lend) + ")";
+            }
+          }
+        }
+      }
+    }
+  }
+  TEST_STRING_EQUAL(first_difference, "")
 }
 END_SECTION
 

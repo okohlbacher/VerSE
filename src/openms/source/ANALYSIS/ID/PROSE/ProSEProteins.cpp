@@ -13,6 +13,7 @@
 #include <OpenMS/ANALYSIS/ID/BasicProteinInferenceAlgorithm.h>
 #include <OpenMS/ANALYSIS/ID/FalseDiscoveryRate.h>
 #include <OpenMS/ANALYSIS/ID/IDScoreSwitcherAlgorithm.h>
+#include <OpenMS/ANALYSIS/ID/PeptideIndexing.h>
 #include <OpenMS/ANALYSIS/ID/Scores.h>
 #include <OpenMS/ANALYSIS/ID/FragmentIndex.h>
 #include <OpenMS/CHEMISTRY/ProteaseDB.h>
@@ -31,6 +32,9 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <new>
 #include <string_view>
 #include <tuple>
 #include <unordered_set>
@@ -48,27 +52,30 @@ namespace OpenMS
 
   namespace
   {
+    // Whether a fully specific span may start at @p pos (< protein.size()): a site of @p rule, the protein start, or within
+    // the first three residues of a protein that starts with M
+    bool isSpecificStart(const SegmentRule& rule, const std::string& protein, Size pos)
+    {
+      return pos == 0 || (pos <= 2 && protein[0] == 'M')
+             || (rule.after[static_cast<unsigned char>(protein[pos - 1])] && !rule.not_before[static_cast<unsigned char>(protein[pos])]);
+    }
+
     // ProteaseDigestion::isValidProduct(protein, pos, length, true, true, false) of a fully specific digestion with the
-    // enzyme of @p rule, without the regex: the start is a site (or the protein start, or within the first three residues
-    // of a protein that starts with M), and the end is a site or the protein end. (isValidProduct_() tokenizes
-    // [pos - 2, end + 2): every site p inside it with pos - 2 < p < end + 2 sees the residues p - 1 and p.)
-    // Requires 0 <= pos, 0 < length, pos + length <= protein.size().
+    // enzyme of @p rule, without the regex: isSpecificStart(), and the end is a site or the protein end.
+    // (isValidProduct_() tokenizes [pos - 2, end + 2): every site p inside it with pos - 2 < p < end + 2 sees the residues
+    // p - 1 and p.) Requires 0 <= pos, 0 < length, pos + length <= protein.size().
     bool isValidFullySpecific(const SegmentRule& rule, const std::string& protein, Size pos, Size length)
     {
-      const auto site = [&rule, &protein](Size p)
-      {
-        return rule.after[static_cast<unsigned char>(protein[p - 1])] && !rule.not_before[static_cast<unsigned char>(protein[p])];
-      };
       const Size end = pos + length;
-      const bool spec_n = pos == 0 || (pos <= 2 && protein[0] == 'M') || site(pos);
-      const bool spec_c = end == protein.size() || site(end);
-      return spec_n && spec_c;
+      return isSpecificStart(rule, protein, pos)
+             && (end == protein.size()
+                 || (rule.after[static_cast<unsigned char>(protein[end - 1])] && !rule.not_before[static_cast<unsigned char>(protein[end])]));
     }
 
   // =====================================================================
   // Protein mapping from the fragment index (peptide:protein_mapping = index):
   // what PeptideIndexing::run() writes, without PeptideIndexing (the spans of the hits from the index, or with a
-  // protein-terminal modification from a pass over the database for the hits' sequences)
+  // protein-terminal modification or a database in parts from a pass over the database for the hits' sequences)
   // =====================================================================
     bool isAmbiguousResidue(const char c)
     {
@@ -108,363 +115,203 @@ namespace OpenMS
 
     using Occurrence = std::pair<UInt32, UInt32>; // {protein index, position}
 
-    /**
-      @brief The spans that step 3 of buildProteinMapping_() looks up for one ambiguous residue of a protein: those
-      with no ambiguous residue before it and 1 to aaa_max ambiguous residues from it on (so every span over ambiguous
-      residues belongs to its first one).
+    /// Sorts @p v, whose elements all differ (large ones in parallel)
+    template <typename T>
+    void sortDistinct(std::vector<T>& v)
+    {
+#ifdef PROSE_GNU_PARALLEL
+      if (v.size() >= 65536 && omp_get_max_threads() > 1) { __gnu_parallel::sort(v.begin(), v.end()); }
+      else
+#endif
+      { std::sort(v.begin(), v.end()); }
+    }
 
-      With r_0 = position < r_1 < ... the ambiguous residues from the position on, a span [start, end) with start <=
-      r_0 contains exactly k of them if r_{k-1} < end <= r_k (r_k = the protein end if there is none). Each span is
-      looked up once per combination of the residues its ambiguous ones stand for. Used for both the count (before
-      any lookup, to decide on the fallback) and the lookups, so the two agree.
+    /**
+      @brief The spans of a protein over 1 to aaa_max ambiguous residues that match one of a set of sequences, each
+      ambiguous residue standing for one of residuesMatchedBy() (the matches of AhoCorasickAmbiguous).
+
+      The sequences are sorted by their first residues, once read forward and once backward. The search from a position
+      narrows the range of the sequences that begin as the protein does there; an ambiguous residue branches into the
+      residues it stands for. A span with at least as many residues before its first ambiguous one as behind its last one
+      is searched forward, the others backward. So little of the range is left at the first branch, also next to a long
+      run of X (the search from within the run would branch into 22^aaa_max prefixes). The positions inside of a
+      long run cost next to nothing: no span starts there that is longer than aaa_max.
     */
     class AmbiguousSpans
     {
     public:
-      /// PeptideIndexing's maximum of aaa_max
-      static constexpr Size MAX_AMBIGUOUS = 10;
-
-      AmbiguousSpans(const std::string& protein, const Size position, const Size max_length, const Size aaa_max) :
-        protein_(protein), first_start_(position), aaa_max_(std::min(aaa_max, MAX_AMBIGUOUS))
+      AmbiguousSpans(const std::vector<std::string_view>& sequences, const Size min_length, const Size max_length, const Size aaa_max) :
+        sequences_(sequences), min_length_(min_length), max_length_(max_length), aaa_max_(aaa_max)
       {
-        // the first start: after the previous ambiguous residue, and close enough to reach the position
-        while (first_start_ > 0 && position - first_start_ + 1 < max_length && !isAmbiguousResidue(protein[first_start_ - 1]))
+        for (const bool backward : {false, true})
         {
-          --first_start_;
-        }
-        // the ambiguous residues from the position on that a span can reach: up to aaa_max + 1 (the last one only
-        // bounds the spans with aaa_max)
-        const Size reach = std::min(protein.size(), position + max_length);
-        ambiguous_[0] = position;
-        for (Size i = position + 1; i < reach && count_ <= aaa_max_; ++i)
-        {
-          if (isAmbiguousResidue(protein[i])) ambiguous_[count_++] = i;
+          std::vector<SortedSequence>& sorted = sorted_[backward];
+          sorted.resize(sequences.size());
+#pragma omp parallel for schedule(static)
+          for (SignedSize i = 0; i < static_cast<SignedSize>(sequences.size()); ++i)
+          {
+            const std::string_view residues = sequences[i];
+            uint64_t key = 0;
+            for (Size k = 0; k < std::min(residues.size(), KEY_RESIDUES); ++k)
+            {
+              key += keyOf_(residues[backward ? residues.size() - 1 - k : k], k);
+            }
+            sorted[i] = {key, static_cast<UInt32>(i)};
+          }
+          sortDistinct(sorted);
         }
       }
 
-      /// The largest number of ambiguous residues in a span
-      Size maxAmbiguous() const { return std::min(aaa_max_, count_); }
-
-      /// The k-th ambiguous residue from the position on (k = 0: the position)
-      Size ambiguous(const Size k) const { return ambiguous_[k]; }
-
-      /// The starts [first, last] of the spans of @p length with exactly @p k (1..maxAmbiguous()) ambiguous residues
-      /// (first > last if there are none)
-      std::pair<SignedSize, SignedSize> starts(const Size length, const Size k) const
+      /// Appends the spans of @p protein (letters A-Z) as {sequence, position}, some of them twice
+      void find(const std::string& protein, std::vector<std::pair<UInt32, UInt32>>& found) const
       {
-        const SignedSize end_after = static_cast<SignedSize>(ambiguous_[k - 1]);
-        const SignedSize end_at_most = static_cast<SignedSize>(k < count_ ? ambiguous_[k] : protein_.size());
-        const SignedSize len = static_cast<SignedSize>(length);
-        return {std::max(static_cast<SignedSize>(first_start_), end_after + 1 - len),
-                std::min(static_cast<SignedSize>(ambiguous_[0]), end_at_most - len)};
-      }
-
-      /// The sequences looked up for the spans of @p length (combinations saturate at 2^32, far above any budget)
-      Size lookups(const Size length) const
-      {
-        Size total = 0, combinations = 1;
-        for (Size k = 1; k <= maxAmbiguous(); ++k)
+        for (const bool backward : {false, true})
         {
-          combinations = std::min(combinations * residuesMatchedBy(protein_[ambiguous_[k - 1]]).size(), Size(1) << 32);
-          const auto [first, last] = starts(length, k);
-          if (first <= last) total += combinations * static_cast<Size>(last - first + 1);
+          const std::string text = backward ? std::string(protein.rbegin(), protein.rend()) : protein;
+          std::vector<Size> ambiguous; // the positions of the ambiguous residues, then the end
+          for (Size i = 0; i < text.size(); ++i)
+          {
+            if (isAmbiguousResidue(text[i])) ambiguous.push_back(i);
+          }
+          ambiguous.push_back(text.size());
+          Size next = 0; // of them, the first one from the start on
+          for (Size start = 0; start + min_length_ <= text.size(); ++start)
+          {
+            if (ambiguous[next] < start) ++next;
+            const Size before = ambiguous[next] - start;
+            if (before >= max_length_) continue;
+            // the longest span from here with at most `before` residues behind its last ambiguous one
+            Size longest = 0;
+            for (Size k = next; k < next + aaa_max_ && k + 1 < ambiguous.size(); ++k)
+            {
+              longest = std::max(longest, std::min(ambiguous[k] + 1 + before, ambiguous[k + 1]) - start);
+            }
+            if (longest < min_length_) continue;
+            const Size depth = std::min(before, KEY_RESIDUES);
+            uint64_t key = 0;
+            for (Size k = 0; k < depth; ++k) key += keyOf_(text[start + k], k);
+            const auto first = std::lower_bound(sorted_[backward].begin(), sorted_[backward].end(), SortedSequence{key, 0});
+            const auto last = std::lower_bound(first, sorted_[backward].end(), SortedSequence{key + keyStep_(depth), 0});
+            narrow_({protein, text, start, backward}, first, last, key, depth, 0, found);
+          }
         }
-        return total;
       }
 
     private:
-      const std::string& protein_;
-      Size first_start_;
-      Size aaa_max_;
-      std::array<Size, MAX_AMBIGUOUS + 1> ambiguous_{};
-      Size count_ = 1; ///< entries of ambiguous_
-    };
-  }
-
-  ProSEAlgorithm::ProteinMapping_ ProSEAlgorithm::buildProteinMapping_(const FragmentIndex& index,
-                                                                      const std::vector<FASTAFile::FASTAEntry>& db,
-                                                                      std::vector<UInt32> candidates,
-                                                                      const Param& indexer_parameters)
-  {
-    ProteinMapping_ mapping;
-
-    // PeptideIndexing settings the mapping reproduces (see ProteinMapping_)
-    if (static_cast<Int>(indexer_parameters.getValue("mismatches_max")) != 0
-        || indexer_parameters.getValue("IL_equivalent").toBool()
-        || !indexer_parameters.getValue("allow_nterm_protein_cleavage").toBool()
-        || indexer_parameters.getValue("write_protein_sequence").toBool()
-        || indexer_parameters.getValue("write_protein_description").toBool()
-        || indexer_parameters.getValue("keep_unreferenced_proteins").toBool()
-        || indexer_parameters.getValue("decoy_string").toString().empty())
-    {
-      mapping.fallback_reason = "PeptideIndexing settings other than no mismatches, no I/L equivalence, N-terminal methionine "
-                                "cleavage, no protein sequences or descriptions, no unreferenced proteins and a given decoy string";
-      return mapping;
-    }
-    const std::string enzyme_name = indexer_parameters.getValue("enzyme:name").toString();
-    const std::string specificity = indexer_parameters.getValue("enzyme:specificity").toString();
-    const Param index_parameters = index.getParameters();
-    if (specificity != EnzymaticDigestion::NamesOfSpecificity[EnzymaticDigestion::SPEC_FULL]
-        || enzyme_name == EnzymaticDigestion::UnspecificCleavage || enzyme_name == EnzymaticDigestion::NoCleavage
-        || index_parameters.getValue("enzyme").toString() != enzyme_name
-        || index_parameters.getValue("peptide:enzyme_specificity").toString() != specificity)
-    {
-      mapping.fallback_reason = "not a fully specific digestion with the enzyme of the fragment index";
-      return mapping;
-    }
-    // The spans with the residues of a hit come from the index entries if they list them all; with a protein-terminal
-    // modification they do not (the entries of a span depend on its position in its protein), and the spans are found
-    // by a pass over the database instead (1. below).
-    const bool index_occurrences = index.hasProteinOccurrences(db);
-    if (!index_occurrences && !index.isBuiltFrom(db))
-    {
-      mapping.fallback_reason = "the fragment index does not list every protein occurrence of its peptides "
-                                "(low_memory, or not built from this database)";
-      return mapping;
-    }
-    const Size aaa_max = static_cast<Size>(static_cast<Int>(indexer_parameters.getValue("aaa_max")));
-    ProteaseDigestion enzyme;
-    enzyme.setEnzyme(enzyme_name);
-    enzyme.setSpecificity(EnzymaticDigestion::SPEC_FULL);
-
-    // The candidates, once each, and the lengths of their sequences. A hit with an ambiguous residue leaves the
-    // mapping to PeptideIndexing; checked first, since it needs no pass over the database.
-#ifdef PROSE_GNU_PARALLEL
-    if (candidates.size() >= 65536 && omp_get_max_threads() > 1) { __gnu_parallel::sort(candidates.begin(), candidates.end()); }
-    else
-#endif
-    { std::sort(candidates.begin(), candidates.end()); }
-    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
-    if (candidates.empty()) return mapping; // nothing to map (applyProteinMapping_() decides)
-    const std::vector<FragmentIndex::Peptide>& peptides = index.getPeptides();
-    if (candidates.back() >= peptides.size())
-    {
-      mapping.fallback_reason = "a candidate the fragment index does not hold";
-      return mapping;
-    }
-    const auto residues_of = [&](const UInt32 candidate)
-    {
-      const FragmentIndex::Peptide& peptide = peptides[candidate];
-      return std::string_view(db[peptide.protein_idx].sequence).substr(peptide.sequence_.first, peptide.sequence_.second);
-    };
-    bool unambiguous_candidates = true;
-#pragma omp parallel for schedule(dynamic, 256) reduction(&& : unambiguous_candidates)
-    for (SignedSize i = 0; i < static_cast<SignedSize>(candidates.size()); ++i)
-    {
-      const std::string_view residues = residues_of(candidates[i]);
-      unambiguous_candidates = unambiguous_candidates && std::none_of(residues.begin(), residues.end(), isAmbiguousResidue);
-    }
-    if (!unambiguous_candidates)
-    {
-      mapping.fallback_reason = "a hit with an ambiguous residue";
-      return mapping;
-    }
-    Size min_length = std::numeric_limits<Size>::max(), max_length = 0;
-    for (const UInt32 candidate : candidates)
-    {
-      min_length = std::min<Size>(min_length, peptides[candidate].sequence_.second);
-      max_length = std::max<Size>(max_length, peptides[candidate].sequence_.second);
-    }
-    std::vector<uint8_t> length_used(max_length + 1, 0);
-    for (const UInt32 candidate : candidates) length_used[peptides[candidate].sequence_.second] = 1;
-
-    // The database: letters A-Z only (PeptideIndexing removes '*' and skips other symbols, which shifts positions),
-    // no stretch of more than aaa_max X (PeptideIndexing splits proteins at such stretches). 3. looks up the spans over
-    // ambiguous residues up to a budget of lookups; beyond it, it searches the proteins with ambiguous residues instead.
-    // The lookups are counted here, without looking anything up, so that a fallback costs little more than this pass.
-    constexpr Size lookup_budget = Size(1) << 22;
-    std::array<uint8_t, 256> residue_class{}; // 0: unambiguous letter, 1: ambiguous letter, 2: anything else
-    residue_class.fill(2);
-    for (char c = 'A'; c <= 'Z'; ++c) residue_class[static_cast<unsigned char>(c)] = isAmbiguousResidue(c) ? 1 : 0;
-    std::vector<uint8_t> with_spans(db.size(), 0); // has spans for 3.
-    std::vector<uint8_t> ambiguous(db.size(), 0);  // has ambiguous residues
-    bool letters_only = true, short_stretches = true;
-    std::atomic<Size> lookups{0}; // exact while at most lookup_budget (then counting stops)
-#pragma omp parallel for schedule(dynamic, 256) reduction(&& : letters_only, short_stretches)
-    for (SignedSize p = 0; p < static_cast<SignedSize>(db.size()); ++p)
-    {
-      const std::string& protein = db[p].sequence;
-      uint8_t classes = 0; // OR of its residue classes
-      for (const char c : protein) classes |= residue_class[static_cast<unsigned char>(c)];
-      letters_only = letters_only && classes < 2;
-      if (classes != 1) continue;
-      ambiguous[p] = 1;
-      Size stretch = 0;
-      for (const char c : protein)
+      static constexpr Size KEY_RESIDUES = 12; // (5 bits each)
+      using SortedSequence = std::pair<uint64_t, UInt32>; // {key of the first residues (0: behind the end), sequence}
+      using Iterator = std::vector<SortedSequence>::const_iterator;
+      struct Start
       {
-        stretch = (c == 'X') ? stretch + 1 : 0;
-        short_stretches = short_stretches && stretch <= aaa_max;
-      }
-      Size protein_lookups = 0;
-      for (Size position = 0; position < protein.size(); ++position)
-      {
-        if (!isAmbiguousResidue(protein[position])) continue;
-        if (protein_lookups > lookup_budget || lookups.load(std::memory_order_relaxed) > lookup_budget) break;
-        const AmbiguousSpans spans(protein, position, max_length, aaa_max);
-        for (Size length = min_length; length <= max_length; ++length)
-        {
-          if (length_used[length]) protein_lookups += spans.lookups(length);
-        }
-      }
-      with_spans[p] = protein_lookups > 0;
-      lookups.fetch_add(std::min(protein_lookups, lookup_budget + 1), std::memory_order_relaxed);
-    }
-    if (!letters_only || !short_stretches)
-    {
-      mapping.fallback_reason = letters_only ? "the database has stretches of more than aaa_max X"
-                                             : "the database has symbols other than the letters A-Z";
-      return mapping;
-    }
-    // beyond the budget, 3. searches the proteins with ambiguous residues for the sequences instead (ACNode stores the
-    // depth in 7 bits: longer sequences go to PeptideIndexing as before)
-    const bool search_ambiguous_proteins = lookups.load() > lookup_budget;
-    if (search_ambiguous_proteins && max_length > 127)
-    {
-      mapping.fallback_reason = "a sequence of more than 127 residues with more lookups for ambiguous residues than the budget";
-      return mapping;
-    }
-
-    // 1. the spans of the digest: per candidate, then per sequence (from the index; else after the sequences, below)
-    std::vector<std::vector<Occurrence>> candidate_occurrences(candidates.size());
-    if (index_occurrences)
-    {
-#pragma omp parallel for schedule(dynamic, 64)
-      for (SignedSize i = 0; i < static_cast<SignedSize>(candidates.size()); ++i)
-      {
-        index.getProteinOccurrences(candidates[i], db, candidate_occurrences[i]);
-      }
-    }
-    // One entry per sequence (the candidates of a sequence differ in their modifications only: they have the same
-    // spans). The sequences go to ProteinMapping_::SHARDS hash tables by their hash, filled in parallel; the entries
-    // are numbered table by table, in the order of the candidates.
-    constexpr Size shards = ProteinMapping_::SHARDS;
-    std::vector<Size> shard_of(candidates.size());
-#pragma omp parallel for schedule(static)
-    for (SignedSize i = 0; i < static_cast<SignedSize>(candidates.size()); ++i)
-    {
-      shard_of[i] = std::hash<std::string_view>{}(residues_of(candidates[i])) % shards;
-    }
-    std::vector<std::vector<Size>> shard_candidates(shards);
-    for (Size i = 0; i < candidates.size(); ++i) shard_candidates[shard_of[i]].push_back(i);
-    mapping.entries.resize(shards);
-    std::vector<std::vector<Size>> shard_entries(shards); // per table: the candidate of each of its entries
-#pragma omp parallel for schedule(dynamic, 1)
-    for (SignedSize shard = 0; shard < static_cast<SignedSize>(shards); ++shard)
-    {
-      auto& table = mapping.entries[shard];
-      table.reserve(shard_candidates[shard].size());
-      for (const Size i : shard_candidates[shard])
-      {
-        const auto [entry, added] = table.try_emplace(residues_of(candidates[i]), shard_entries[shard].size());
-        if (added)
-        {
-          shard_entries[shard].push_back(i);
-        }
-        else
-        { // another modified form of the same residues: the same spans (merged and made unique below)
-          std::vector<Occurrence>& first = candidate_occurrences[shard_entries[shard][entry->second]];
-          first.insert(first.end(), candidate_occurrences[i].begin(), candidate_occurrences[i].end());
-        }
-      }
-    }
-    std::vector<Size> shard_start(shards + 1, 0);
-    for (Size shard = 0; shard < shards; ++shard) shard_start[shard + 1] = shard_start[shard] + shard_entries[shard].size();
-    mapping.sequences.resize(shard_start[shards]);
-    mapping.occurrences.resize(shard_start[shards]);
-#pragma omp parallel for schedule(dynamic, 1)
-    for (SignedSize shard = 0; shard < static_cast<SignedSize>(shards); ++shard)
-    {
-      for (auto& [sequence, entry] : mapping.entries[shard]) entry += shard_start[shard];
-      for (Size k = 0; k < shard_entries[shard].size(); ++k)
-      {
-        const Size i = shard_entries[shard][k];
-        mapping.sequences[shard_start[shard] + k] = residues_of(candidates[i]);
-        mapping.occurrences[shard_start[shard] + k] = std::move(candidate_occurrences[i]);
-      }
-    }
-
-    std::vector<std::tuple<Size, UInt32, UInt32>> extra; // spans of 1. (database pass), 2. and 3.: {sequence entry, protein, position}
-
-    // 1. without the occurrences of the index: every span of the database with the residues of a sequence that
-    //    PeptideIndexing accepts (isValidProduct() as in its search, which matches the residues literally here: the
-    //    spans over ambiguous residues are those of 3.). Positions are prefiltered by their first residues (a bit set over
-    //    the sequences' first prefix_length residues as a base-26 number), then looked up by the key of their first
-    //    key_length residues. The database holds the letters A-Z only (checked above).
-    if (!index_occurrences)
-    {
-      // isValidProduct() tokenizes with the regex per call (~20 us); a simple rule is evaluated directly
-      SegmentRule rule;
-      const bool simple_rule = parseSegmentRule(ProteaseDB::getInstance()->getEnzyme(enzyme_name)->getRegEx(), rule);
-      const Size key_length = std::min<Size>(min_length, 8);
-      std::vector<std::pair<uint64_t, Size>> keyed(mapping.sequences.size());
-#pragma omp parallel for schedule(static)
-      for (SignedSize entry = 0; entry < static_cast<SignedSize>(keyed.size()); ++entry)
-      {
-        keyed[entry] = {residueKey(mapping.sequences[entry], key_length), static_cast<Size>(entry)};
-      }
-#ifdef PROSE_GNU_PARALLEL
-      if (keyed.size() >= 65536 && omp_get_max_threads() > 1) { __gnu_parallel::sort(keyed.begin(), keyed.end()); } // (distinct pairs)
-      else
-#endif
-      { std::sort(keyed.begin(), keyed.end()); }
-      const Size prefix_length = std::min<Size>(key_length, 5);
-      Size prefix_count = 1;
-      for (Size i = 0; i < prefix_length; ++i) prefix_count *= 26;
-      const Size prefix_shift = prefix_count / 26; // 26^(prefix_length - 1)
-      const auto prefix_of = [prefix_length](const char* residues)
-      {
-        Size code = 0;
-        for (Size i = 0; i < prefix_length; ++i) code = code * 26 + static_cast<Size>(residues[i] - 'A');
-        return code;
+        const std::string& protein;
+        const std::string& text; // the protein as it is read
+        Size start;              // in text
+        bool backward;
       };
-      std::vector<uint64_t> prefix_bits((prefix_count + 63) / 64, 0);
-      for (const std::string_view sequence : mapping.sequences)
+
+      /// The number of keys that share their first @p depth residues
+      static uint64_t keyStep_(const Size depth) { return uint64_t(1) << (5 * (KEY_RESIDUES - depth)); }
+      static uint64_t keyOf_(const char residue, const Size position) { return static_cast<uint64_t>(residue - 'A' + 1) * keyStep_(position + 1); }
+
+      /// [@p first, @p last): the sequences that match the first @p depth residues from the start with @p ambiguous
+      /// ambiguous ones, all of them with @p key
+      void narrow_(const Start& at, Iterator first, Iterator last, uint64_t key, Size depth, const Size ambiguous,
+                   std::vector<std::pair<UInt32, UInt32>>& found) const
       {
-        const Size code = prefix_of(sequence.data());
-        prefix_bits[code >> 6] |= uint64_t(1) << (code & 63);
+        constexpr SignedSize FEW = 16; // (compared one by one)
+        for (; last - first > FEW && depth < KEY_RESIDUES && at.start + depth < at.text.size(); ++depth)
+        {
+          for (; first != last && first->first == key; ++first) check_(at, first->second, found); // they end here
+          const char residue = at.text[at.start + depth];
+          if (isAmbiguousResidue(residue))
+          {
+            if (ambiguous == aaa_max_) return;
+            for (const char matched : residuesMatchedBy(residue))
+            {
+              const uint64_t next = key + keyOf_(matched, depth);
+              const Iterator begin = std::lower_bound(first, last, SortedSequence{next, 0});
+              narrow_(at, begin, std::lower_bound(begin, last, SortedSequence{next + keyStep_(depth + 1), 0}), next, depth + 1, ambiguous + 1, found);
+            }
+            return;
+          }
+          key += keyOf_(residue, depth);
+          first = std::lower_bound(first, last, SortedSequence{key, 0});
+          last = std::lower_bound(first, last, SortedSequence{key + keyStep_(depth + 1), 0});
+        }
+        for (; first != last; ++first) check_(at, first->second, found);
       }
+
+      /// Compares the whole sequence
+      void check_(const Start& at, const UInt32 sequence, std::vector<std::pair<UInt32, UInt32>>& found) const
+      {
+        const std::string_view residues = sequences_[sequence];
+        if (at.start + residues.size() > at.text.size()) return;
+        const Size position = at.backward ? at.text.size() - at.start - residues.size() : at.start;
+        Size ambiguous = 0;
+        for (Size i = 0; i < residues.size(); ++i)
+        {
+          const char c = at.protein[position + i];
+          if (c == residues[i]) continue;
+          if (!isAmbiguousResidue(c) || residuesMatchedBy(c).find(residues[i]) == std::string::npos || ++ambiguous > aaa_max_) return;
+        }
+        if (ambiguous > 0) found.emplace_back(sequence, static_cast<UInt32>(position));
+      }
+
+      const std::vector<std::string_view>& sequences_;
+      Size min_length_, max_length_, aaa_max_;
+      std::array<std::vector<SortedSequence>, 2> sorted_; // read forward, backward
+    };
+
+    /// A span with the residues of a sequence: {sequence entry, protein, position}
+    using SequenceSpan = std::tuple<Size, UInt32, UInt32>;
+
+    /// Appends what @p search(i, enzyme, found) adds to `found` for every i < @p n to @p spans, in parallel, in any order.
+    /// Every thread has a copy of @p enzyme (as in PeptideIndexing).
+    template <typename Search>
+    void collectSpans(const Size n, const int chunk, const ProteaseDigestion& enzyme, std::vector<SequenceSpan>& spans, const Search& search)
+    {
+      // The threads merge what they found under a mutex of this search: an `omp critical` is shared by all files, and that of
+      // LLVM's libomp hands over in the order of arrival to threads that spin. With more threads than CPUs (several files at
+      // a time), the next one is mostly not running, and every one of thousands of entries costs time slices.
+      std::mutex merge;
+      FirstError error; // (an allocation failure)
 #pragma omp parallel
       {
-        const ProteaseDigestion thread_enzyme = enzyme; // as PeptideIndexing: one per thread
-        std::vector<std::tuple<Size, UInt32, UInt32>> found;
-#pragma omp for schedule(dynamic, 16) nowait
-        for (SignedSize p = 0; p < static_cast<SignedSize>(db.size()); ++p)
+        const ProteaseDigestion thread_enzyme = enzyme;
+        std::vector<SequenceSpan> found;
+#pragma omp for schedule(dynamic, chunk) nowait
+        for (SignedSize i = 0; i < static_cast<SignedSize>(n); ++i)
         {
-          const std::string& protein = db[p].sequence;
-          if (protein.size() < min_length) continue;
-          Size code = prefix_of(protein.data()) / 26; // the first prefix_length - 1 residues
-          for (Size position = 0; position + min_length <= protein.size(); ++position)
-          {
-            code = (code % prefix_shift) * 26 + static_cast<Size>(protein[position + prefix_length - 1] - 'A');
-            if (((prefix_bits[code >> 6] >> (code & 63)) & 1) == 0) continue;
-            const uint64_t key = residueKey(std::string_view(protein).substr(position), key_length);
-            for (auto k = std::lower_bound(keyed.begin(), keyed.end(), std::make_pair(key, Size(0)));
-                 k != keyed.end() && k->first == key; ++k)
-            {
-              const std::string_view sequence = mapping.sequences[k->second];
-              if (position + sequence.size() <= protein.size() && protein.compare(position, sequence.size(), sequence) == 0
-                  && (simple_rule ? isValidFullySpecific(rule, protein, position, sequence.size())
-                                  : thread_enzyme.isValidProduct(protein, static_cast<int>(position), static_cast<int>(sequence.size()), true, true, false)))
-              {
-                found.emplace_back(k->second, static_cast<UInt32>(p), static_cast<UInt32>(position));
-              }
-            }
-          }
+          try { search(static_cast<Size>(i), thread_enzyme, found); }
+          catch (...) { error.set(i); }
         }
-#pragma omp critical (ProSEAlgorithm_proteinMapping)
-        extra.insert(extra.end(), found.begin(), found.end());
+        const std::lock_guard<std::mutex> lock(merge);
+        try { spans.insert(spans.end(), found.begin(), found.end()); }
+        catch (...) { error.set(static_cast<SignedSize>(n)); }
       }
+      error.rethrow();
     }
 
-    // 2. positions 1 and 2 of proteins that start with M: found through their first residues
+    /// Per character: 0 an unambiguous letter, 1 an ambiguous letter (B, J, Z, X), 2 anything else
+    std::array<uint8_t, 256> residueClasses()
     {
-      // {key of the residues from the position on, protein, position}, sorted. Filled in parallel by chunks of
-      // proteins, grouped by the first residue (the highest byte of the key), then each group sorted on its own.
-      const Size key_length = std::min<Size>(min_length, 8);
-      using Start = std::tuple<uint64_t, UInt32, UInt32>;
+      std::array<uint8_t, 256> residue_class{};
+      residue_class.fill(2);
+      for (char c = 'A'; c <= 'Z'; ++c) residue_class[static_cast<unsigned char>(c)] = isAmbiguousResidue(c) ? 1 : 0;
+      return residue_class;
+    }
+
+    /// {key of the residues from the position on, protein, position}: a position 1 or 2 of a protein that starts with M
+    using MetStart = std::tuple<uint64_t, UInt32, UInt32>;
+
+    /// The positions 1 and 2 of the proteins of @p db that start with M and have at least @p min_residues (>= @p key_length)
+    /// residues from there, keyed by their first @p key_length (<= 8) residues, sorted. Filled in parallel by chunks of
+    /// proteins, grouped by the first residue (the highest byte of the key), then each group sorted on its own.
+    std::vector<MetStart> metStartTable(const std::vector<FASTAFile::FASTAEntry>& db, const Size key_length, const Size min_residues)
+    {
       const auto is_start = [&](const std::string& protein, Size position)
       {
-        return position + min_length <= protein.size() && protein[0] == 'M';
+        return position + min_residues <= protein.size() && protein[0] == 'M';
       };
       constexpr Size letters = 26;
       const Size num_chunks = std::max<Size>(1, std::min<Size>(256, db.size() / 1024));
@@ -482,7 +329,7 @@ namespace OpenMS
         }
       }
       for (Size i = 1; i < offset.size(); ++i) offset[i] += offset[i - 1];
-      std::vector<Start> starts(offset.back());
+      std::vector<MetStart> starts(offset.back());
 #pragma omp parallel for schedule(dynamic, 1)
       for (SignedSize chunk = 0; chunk < static_cast<SignedSize>(num_chunks); ++chunk)
       {
@@ -493,7 +340,7 @@ namespace OpenMS
           {
             if (!is_start(protein, position)) continue;
             starts[offset[(protein[position] - 'A') * num_chunks + chunk]++] =
-              Start(residueKey(std::string_view(protein).substr(position), key_length), static_cast<UInt32>(p), static_cast<UInt32>(position));
+              MetStart(residueKey(std::string_view(protein).substr(position), key_length), static_cast<UInt32>(p), static_cast<UInt32>(position));
           }
         }
       }
@@ -505,158 +352,628 @@ namespace OpenMS
         const Size end = offset[(letter + 1) * num_chunks - 1];
         std::sort(starts.begin() + begin, starts.begin() + end);
       }
-#pragma omp parallel
-      {
-        const ProteaseDigestion thread_enzyme = enzyme; // as PeptideIndexing: one per thread
-        std::vector<std::tuple<Size, UInt32, UInt32>> found;
-#pragma omp for schedule(dynamic, 256) nowait
-        for (SignedSize entry = 0; entry < static_cast<SignedSize>(mapping.sequences.size()); ++entry)
-        {
-          const std::string_view sequence = mapping.sequences[entry];
-          const uint64_t key = residueKey(sequence, key_length);
-          for (auto s = std::lower_bound(starts.begin(), starts.end(), std::make_tuple(key, UInt32(0), UInt32(0)));
-               s != starts.end() && std::get<0>(*s) == key; ++s)
-          {
-            const UInt32 protein = std::get<1>(*s), position = std::get<2>(*s);
-            const std::string& protein_sequence = db[protein].sequence;
-            if (position + sequence.size() <= protein_sequence.size() && protein_sequence.compare(position, sequence.size(), sequence) == 0
-                && thread_enzyme.isValidProduct(protein_sequence, static_cast<int>(position), static_cast<int>(sequence.size()), true, true, false))
-            {
-              found.emplace_back(static_cast<Size>(entry), protein, position);
-            }
-          }
-        }
-#pragma omp critical (ProSEAlgorithm_proteinMapping)
-        extra.insert(extra.end(), found.begin(), found.end());
-      }
+      return starts;
     }
 
-    // 3. spans over ambiguous residues (AmbiguousSpans; within the budget checked above): each looked up with every
-    //    combination of the residues its ambiguous ones stand for
-    if (!search_ambiguous_proteins)
+    /// A position of siteStartTable(), as MetStart (a plain struct: the table is not zeroed first)
+    struct SiteStart
     {
-      // work items: an ambiguous residue and a length with spans (a few residues with several ambiguous ones around
-      // them would otherwise be the critical path); at most one per two lookups, so bounded by the budget
-      struct Item { UInt32 protein, position, length; };
-      std::vector<Item> items;
-#pragma omp parallel
+      uint64_t key;
+      UInt32 protein;
+      UInt32 position;
+      bool operator<(const SiteStart& other) const
       {
-        std::vector<Item> thread_items;
-#pragma omp for schedule(dynamic, 16) nowait
-        for (SignedSize p = 0; p < static_cast<SignedSize>(db.size()); ++p)
+        return std::tie(key, protein, position) < std::tie(other.key, other.protein, other.position);
+      }
+    };
+
+    /// The table of siteStartTable()
+    struct SiteStartTable
+    {
+      std::unique_ptr<SiteStart[]> starts;
+      Size size = 0;
+      const SiteStart* begin() const { return starts.get(); }
+      const SiteStart* end() const { return starts.get() + size; }
+    };
+
+    /// The positions of the proteins of @p db (letters A-Z only) at which isValidFullySpecific() with
+    /// @p rule may hold for a span of at least @p key_length (1..8) residues (the protein start, positions 1 and 2 of a
+    /// protein that starts with M, a site of @p rule) with the key of the @p key_length residues from there, sorted.
+    /// Filled in parallel by chunks of proteins, grouped by the first three residues (the highest bytes of the key), then
+    /// each group sorted on its own (as metStartTable(), with the counts of a chunk next to each other, and a radix sort).
+    SiteStartTable siteStartTable(const std::vector<FASTAFile::FASTAEntry>& db, const Size key_length, const SegmentRule& rule)
+    {
+      const auto group_of = [&](const std::string& protein, Size position)
+      {
+        Size group = 0;
+        for (Size i = 0; i < 3; ++i) group = group * 26 + (i < key_length ? static_cast<Size>(protein[position + i] - 'A') : 0);
+        return group;
+      };
+      constexpr Size groups = 26 * 26 * 26;
+      const Size num_chunks = std::max<Size>(1, std::min<Size>(64, db.size() / 1024));
+      std::vector<Size> next(num_chunks * groups, 0); // [chunk][group]: count, then where the chunk fills the group
+#pragma omp parallel for schedule(dynamic, 1)
+      for (SignedSize chunk = 0; chunk < static_cast<SignedSize>(num_chunks); ++chunk)
+      {
+        Size* count = next.data() + chunk * groups;
+        for (Size p = db.size() * chunk / num_chunks; p < db.size() * (chunk + 1) / num_chunks; ++p)
         {
-          if (!with_spans[p]) continue;
           const std::string& protein = db[p].sequence;
-          for (Size position = 0; position < protein.size(); ++position)
+          for (Size position = 0; position + key_length <= protein.size(); ++position)
           {
-            if (!isAmbiguousResidue(protein[position])) continue;
-            const AmbiguousSpans spans(protein, position, max_length, aaa_max);
-            for (Size length = min_length; length <= max_length; ++length)
-            {
-              if (length_used[length] && spans.lookups(length) > 0)
-              {
-                thread_items.push_back({static_cast<UInt32>(p), static_cast<UInt32>(position), static_cast<UInt32>(length)});
-              }
-            }
+            if (isSpecificStart(rule, protein, position)) ++count[group_of(protein, position)];
           }
         }
-#pragma omp critical (ProSEAlgorithm_proteinMapping)
-        items.insert(items.end(), thread_items.begin(), thread_items.end());
       }
-#pragma omp parallel
+      std::vector<Size> group_start(groups + 1, 0);
+      for (Size group = 0, total = 0; group < groups; ++group)
       {
-        const ProteaseDigestion thread_enzyme = enzyme;
-        std::vector<std::tuple<Size, UInt32, UInt32>> found;
-        std::string window;
-        std::array<Size, AmbiguousSpans::MAX_AMBIGUOUS> choice{};
-#pragma omp for schedule(dynamic, 1) nowait
-        for (SignedSize i = 0; i < static_cast<SignedSize>(items.size()); ++i)
+        group_start[group] = total;
+        for (Size chunk = 0; chunk < num_chunks; ++chunk)
         {
-          const Item& item = items[i];
-          const std::string& protein_sequence = db[item.protein].sequence;
-          const AmbiguousSpans spans(protein_sequence, item.position, max_length, aaa_max);
-          for (Size k = 1; k <= spans.maxAmbiguous(); ++k)
+          const Size count = next[chunk * groups + group];
+          next[chunk * groups + group] = total;
+          total += count;
+        }
+        group_start[group + 1] = total;
+      }
+      SiteStartTable table;
+      table.size = group_start[groups];
+      table.starts.reset(new SiteStart[table.size]); // (not initialised: every element is filled below)
+      SiteStart* const starts = table.starts.get();
+#pragma omp parallel for schedule(dynamic, 1)
+      for (SignedSize chunk = 0; chunk < static_cast<SignedSize>(num_chunks); ++chunk)
+      {
+        Size* fill = next.data() + chunk * groups;
+        for (Size p = db.size() * chunk / num_chunks; p < db.size() * (chunk + 1) / num_chunks; ++p)
+        {
+          const std::string& protein = db[p].sequence;
+          for (Size position = 0; position + key_length <= protein.size(); ++position)
           {
-            const auto [first, last] = spans.starts(item.length, k);
-            for (SignedSize start = first; start <= last; ++start)
-            {
-              window.assign(protein_sequence, static_cast<Size>(start), item.length);
-              std::fill_n(choice.begin(), k, 0);
-              while (true)
-              {
-                for (Size w = 0; w < k; ++w)
-                {
-                  window[spans.ambiguous(w) - static_cast<Size>(start)] = residuesMatchedBy(protein_sequence[spans.ambiguous(w)])[choice[w]];
-                }
-                const Size entry = mapping.find(window);
-                if (entry < mapping.sequences.size()
-                    && thread_enzyme.isValidProduct(protein_sequence, static_cast<int>(start), static_cast<int>(item.length), true, true, false))
-                {
-                  found.emplace_back(entry, item.protein, static_cast<UInt32>(start));
-                }
-                Size w = 0; // the next combination
-                for (; w < k; ++w)
-                {
-                  if (++choice[w] < residuesMatchedBy(protein_sequence[spans.ambiguous(w)]).size()) break;
-                  choice[w] = 0;
-                }
-                if (w == k) break;
-              }
-            }
+            if (!isSpecificStart(rule, protein, position)) continue;
+            starts[fill[group_of(protein, position)]++] =
+              SiteStart{residueKey(std::string_view(protein).substr(position), key_length), static_cast<UInt32>(p), static_cast<UInt32>(position)};
           }
         }
-#pragma omp critical (ProSEAlgorithm_proteinMapping)
-        extra.insert(extra.end(), found.begin(), found.end());
       }
-    }
-    else
-    {
-      // Beyond the budget: the proteins with ambiguous residues searched for the sequences with PeptideIndexing's
-      // Aho-Corasick search (up to aaa_max ambiguous residues, no mismatch), the spans with an ambiguous residue kept
-      // (the others are those of 1. or of the index), and validated as the lookups above validate theirs.
-      ACTrie trie(static_cast<uint32_t>(aaa_max), 0);
-      for (const std::string_view sequence : mapping.sequences) trie.addNeedle(std::string(sequence));
-      trie.compressTrie();
+      // a group holds its positions in the order of the proteins and positions (the chunks fill it one after the other):
+      // sorted by the residues of the key after the first three with a stable radix sort, one residue per pass from the
+      // last, it is in the order of operator<
       FirstError error; // (an allocation failure)
 #pragma omp parallel
       {
-        const ProteaseDigestion thread_enzyme = enzyme;
-        std::vector<std::tuple<Size, UInt32, UInt32>> found;
-        ACTrieState state;
-#pragma omp for schedule(dynamic, 16) nowait
-        for (SignedSize p = 0; p < static_cast<SignedSize>(db.size()); ++p)
+        std::vector<SiteStart> buffer;
+#pragma omp for schedule(dynamic, 64)
+        for (SignedSize group = 0; group < static_cast<SignedSize>(groups); ++group)
         {
-          if (!ambiguous[p]) continue;
+          const Size n = group_start[group + 1] - group_start[group];
+          if (n < 2 || key_length <= 3) continue;
           try
           {
-            const std::string& protein_sequence = db[p].sequence;
-            state.setQuery(protein_sequence);
-            trie.getAllHits(state);
-            for (const auto& hit : state.hits)
-            {
-              const auto first = protein_sequence.begin() + hit.query_pos;
-              if (std::none_of(first, first + hit.needle_length, isAmbiguousResidue)) continue;
-              if (thread_enzyme.isValidProduct(protein_sequence, static_cast<int>(hit.query_pos), static_cast<int>(hit.needle_length), true, true, false))
-              {
-                found.emplace_back(static_cast<Size>(hit.needle_index), static_cast<UInt32>(p), static_cast<UInt32>(hit.query_pos));
-              }
-            }
+            if (buffer.size() < n) buffer.resize(n);
           }
           catch (...)
           {
-            error.set(p);
+            error.set(group);
+            continue;
           }
-        }
-#pragma omp critical (ProSEAlgorithm_proteinMapping)
-        {
-          try { extra.insert(extra.end(), found.begin(), found.end()); }
-          catch (...) { error.set(static_cast<SignedSize>(db.size())); }
+          SiteStart* from = starts + group_start[group];
+          SiteStart* to = buffer.data();
+          for (Size residue = key_length; residue-- > 3;)
+          {
+            const unsigned shift = static_cast<unsigned>(8 * (key_length - 1 - residue));
+            std::array<Size, 257> next_of{};
+            for (Size k = 0; k < n; ++k) ++next_of[((from[k].key >> shift) & 0xFF) + 1];
+            for (Size b = 1; b < next_of.size(); ++b) next_of[b] += next_of[b - 1];
+            for (Size k = 0; k < n; ++k) to[next_of[(from[k].key >> shift) & 0xFF]++] = from[k];
+            std::swap(from, to);
+          }
+          if (from != starts + group_start[group]) std::copy(from, from + n, starts + group_start[group]);
         }
       }
       error.rethrow();
+      return table;
+    }
+  }
+
+  /**
+    @brief SearchContext::protein_mapping_cache: what buildProteinMapping_() computes from the database alone. Each part
+    is computed by the first search that needs it, under a mutex of its own (a concurrent search that needs it waits for
+    it), and only read after that (the wait is at most one database pass, once per part and run). is_decoy of
+    applyProteinMapping_() is not cached.
+
+    The Met-start table depends on the key length, min(7, the shortest candidate of a file): one per key length, with the
+    positions that have at least key_length residues (not min_length) from there. The extra positions cannot match: the
+    lookup checks that the sequence (at least min_length residues) fits into the protein.
+  */
+  struct ProSEAlgorithm::SearchContext::ProteinMappingCache
+  {
+    /// The scan of the residues of the database
+    struct Scan
+    {
+      bool letters_only = true;           ///< every protein has the letters A-Z only
+      Size longest_x_stretch = 0;         ///< of the proteins with ambiguous residues and letters only
+      std::vector<UInt32> ambiguous_proteins; ///< the proteins with ambiguous residues and letters only
+    };
+
+    /// Whether it may be used for @p db: the first call binds it to the size of @p db, a later call with another size
+    /// gets false (the caller computes the parts itself): a guard against another database, not a proof (the
+    /// contents are not compared); a context's db does not change while it holds the cache.
+    bool usableFor(const std::vector<FASTAFile::FASTAEntry>& db)
+    {
+      Size bound = std::numeric_limits<Size>::max(); // not bound yet
+      return db_size_.compare_exchange_strong(bound, db.size()) || bound == db.size();
     }
 
-    // all spans of every sequence, ascending and once (2. and 3. may find spans of 1. again)
+    /// The scan of @p db
+    const Scan& scan(const std::vector<FASTAFile::FASTAEntry>& db)
+    {
+      std::lock_guard<std::mutex> lock(scan_mutex_);
+      if (scanned_) return scan_;
+      const std::array<uint8_t, 256> residue_class = residueClasses();
+      Scan result;
+      bool letters_only = true;
+      std::mutex merge;
+      FirstError error; // (an allocation failure)
+#pragma omp parallel
+      {
+        Size longest = 0;
+        std::vector<UInt32> ambiguous;
+#pragma omp for schedule(dynamic, 256) reduction(&& : letters_only)
+        for (SignedSize p = 0; p < static_cast<SignedSize>(db.size()); ++p)
+        {
+          const std::string& protein = db[p].sequence;
+          uint8_t classes = 0; // OR of its residue classes
+          for (const char c : protein) classes |= residue_class[static_cast<unsigned char>(c)];
+          letters_only = letters_only && classes < 2;
+          if (classes != 1) continue;
+          try { ambiguous.push_back(static_cast<UInt32>(p)); }
+          catch (...) { error.set(p); }
+          Size stretch = 0;
+          for (const char c : protein)
+          {
+            stretch = (c == 'X') ? stretch + 1 : 0;
+            longest = std::max(longest, stretch);
+          }
+        }
+        const std::lock_guard<std::mutex> lock(merge);
+        result.longest_x_stretch = std::max(result.longest_x_stretch, longest);
+        try { result.ambiguous_proteins.insert(result.ambiguous_proteins.end(), ambiguous.begin(), ambiguous.end()); }
+        catch (...) { error.set(static_cast<SignedSize>(db.size())); }
+      }
+      error.rethrow();
+      result.letters_only = letters_only;
+      scan_ = std::move(result);
+      scanned_ = true;
+      return scan_;
+    }
+
+    /// The Met-start table of @p db for @p key_length (<= 8)
+    const std::vector<MetStart>& metStarts(const std::vector<FASTAFile::FASTAEntry>& db, const Size key_length)
+    {
+      std::lock_guard<std::mutex> lock(starts_mutex_[key_length]);
+      if (!starts_built_[key_length])
+      {
+        starts_[key_length] = metStartTable(db, key_length, key_length);
+        starts_built_[key_length] = true;
+      }
+      return starts_[key_length];
+    }
+
+    /// The site-start table (siteStartTable()) of @p db for @p key_length (<= 8) and @p rule of the enzyme
+    /// @p enzyme_name; nullptr if the table of this key length was built for another enzyme or could not be allocated
+    /// (then the caller passes over the database)
+    const SiteStartTable* siteStarts(const std::vector<FASTAFile::FASTAEntry>& db, const Size key_length,
+                                     const std::string& enzyme_name, const SegmentRule& rule)
+    {
+      std::lock_guard<std::mutex> lock(sites_mutex_[key_length]);
+      if (!sites_built_[key_length])
+      {
+        sites_built_[key_length] = true;
+        try
+        {
+          sites_[key_length] = siteStartTable(db, key_length, rule);
+          sites_enzyme_[key_length] = enzyme_name;
+        }
+        catch (const std::bad_alloc&)
+        {
+          // (no table for this key length: every search passes over the database)
+          OPENMS_LOG_DEBUG << "[ProSE] No memory for the site-start table; the protein mapping passes over the database "
+                           << "per file." << std::endl;
+        }
+      }
+      return sites_enzyme_[key_length] == enzyme_name ? &sites_[key_length] : nullptr;
+    }
+
+    /// What it holds and how many searches used it; empty if none did
+    std::string summary()
+    {
+      if (searches == 0) return std::string();
+      Size bytes = 0;
+      {
+        std::lock_guard<std::mutex> lock(scan_mutex_);
+        bytes += scan_.ambiguous_proteins.capacity() * sizeof(UInt32);
+      }
+      std::string key_lengths;
+      for (Size k = 0; k < starts_.size(); ++k)
+      {
+        std::lock_guard<std::mutex> lock(starts_mutex_[k]);
+        if (!starts_built_[k]) continue;
+        bytes += starts_[k].capacity() * sizeof(MetStart);
+        key_lengths += (key_lengths.empty() ? "" : ", ") + std::to_string(k);
+      }
+      Size site_starts = 0;
+      for (Size k = 0; k < sites_.size(); ++k)
+      {
+        std::lock_guard<std::mutex> lock(sites_mutex_[k]);
+        site_starts += sites_[k].size;
+        bytes += sites_[k].size * sizeof(SiteStart);
+      }
+      const Size mb10 = (bytes * 10 + (Size(1) << 19)) >> 20; // MB, one decimal
+      const Size used = searches.load();
+      return "the database scan and the Met-start tables (key lengths " + (key_lengths.empty() ? std::string("none") : key_lengths) + ")"
+             + (site_starts > 0 ? " and the site-start table (" + std::to_string(site_starts) + " positions)" : std::string())
+             + " computed once and reused by " + std::to_string(used - 1) + " of " + std::to_string(used)
+             + (used == 1 ? " search; " : " searches; ") + std::to_string(mb10 / 10) + "." + std::to_string(mb10 % 10) + " MB held";
+    }
+
+    std::atomic<Size> searches{0}; ///< buildProteinMapping_() calls that used it
+
+  private:
+    std::atomic<Size> db_size_{std::numeric_limits<Size>::max()}; ///< of the database it is bound to (usableFor())
+    std::mutex scan_mutex_;
+    bool scanned_ = false;
+    Scan scan_;
+    std::array<std::mutex, 9> starts_mutex_; // per key length 0..8
+    std::array<bool, 9> starts_built_{};
+    std::array<std::vector<MetStart>, 9> starts_;
+    // the site-start tables per key length 0..8
+    std::array<std::mutex, 9> sites_mutex_;
+    std::array<bool, 9> sites_built_{};
+    std::array<std::string, 9> sites_enzyme_;
+    std::array<SiteStartTable, 9> sites_;
+  };
+
+  std::shared_ptr<ProSEAlgorithm::SearchContext::ProteinMappingCache> ProSEAlgorithm::newProteinMappingCache_()
+  {
+    return std::make_shared<SearchContext::ProteinMappingCache>();
+  }
+
+  std::string ProSEAlgorithm::proteinMappingCacheSummary_(SearchContext::ProteinMappingCache& cache)
+  {
+    return cache.summary();
+  }
+
+  ProSEAlgorithm::ProteinMapping_ ProSEAlgorithm::buildProteinMapping_(const FragmentIndex& index,
+                                                                      const std::vector<FASTAFile::FASTAEntry>& db,
+                                                                      std::vector<UInt32> candidates,
+                                                                      const Param& indexer_parameters,
+                                                                      SearchContext::ProteinMappingCache* cache)
+  {
+    ProteinMapping_ mapping;
+    const std::string enzyme_name = indexer_parameters.getValue("enzyme:name").toString();
+    const std::string specificity = indexer_parameters.getValue("enzyme:specificity").toString();
+    const Param index_parameters = index.getParameters();
+    // unspecific: isValidProduct() accepts every span (missed cleavages ignored), and the index holds every one of them
+    const bool unspecific = specificity == EnzymaticDigestion::NamesOfSpecificity[EnzymaticDigestion::SPEC_NONE]
+                            || enzyme_name == EnzymaticDigestion::UnspecificCleavage;
+    if ((!unspecific && specificity != EnzymaticDigestion::NamesOfSpecificity[EnzymaticDigestion::SPEC_FULL])
+        || enzyme_name == EnzymaticDigestion::NoCleavage
+        || index_parameters.getValue("enzyme").toString() != enzyme_name
+        || index_parameters.getValue("peptide:enzyme_specificity").toString() != specificity)
+    {
+      mapping.fallback_reason = "not a fully specific or unspecific digestion with the enzyme of the fragment index";
+      return mapping;
+    }
+    // The spans with the residues of a hit come from the index entries if they list them all; with a protein-terminal
+    // modification they do not (the entries of a span depend on its position in its protein), and the spans are found
+    // by a pass over the database instead (1. below).
+    const bool index_occurrences = index.hasProteinOccurrences(db);
+    // (without them, the pass over the database below looks for fully specific spans only)
+    if (!index_occurrences && (unspecific || !index.isBuiltFrom(db)))
+    {
+      mapping.fallback_reason = "the fragment index does not list every protein occurrence of its peptides "
+                                "(low_memory, or not built from this database)";
+      return mapping;
+    }
+
+    // The candidates, once each, with their residues and the spans of the digest
+    sortDistinct(candidates); // (equal numbers: in any order)
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+    if (candidates.empty()) return mapping; // nothing to map (applyProteinMapping_() decides)
+    const std::vector<FragmentIndex::Peptide>& peptides = index.getPeptides();
+    if (candidates.back() >= peptides.size())
+    {
+      mapping.fallback_reason = "a candidate the fragment index does not hold";
+      return mapping;
+    }
+    std::vector<std::string_view> residues(candidates.size());
+    std::vector<std::vector<Occurrence>> occurrences(candidates.size());
+#pragma omp parallel for schedule(dynamic, 64)
+    for (SignedSize i = 0; i < static_cast<SignedSize>(candidates.size()); ++i)
+    {
+      const FragmentIndex::Peptide& peptide = peptides[candidates[i]];
+      residues[i] = std::string_view(db[peptide.protein_idx].sequence).substr(peptide.sequence_.first, peptide.sequence_.second);
+      if (index_occurrences) index.getProteinOccurrences(candidates[i], db, occurrences[i]);
+    }
+    mapSequences_(mapping, residues, std::move(occurrences), index_occurrences, db, indexer_parameters, cache);
+    return mapping;
+  }
+
+  ProSEAlgorithm::ProteinMapping_ ProSEAlgorithm::buildProteinMapping_(std::vector<std::string> sequences,
+                                                                      const std::vector<FASTAFile::FASTAEntry>& db,
+                                                                      const Param& indexer_parameters,
+                                                                      SearchContext::ProteinMappingCache* cache)
+  {
+    ProteinMapping_ mapping;
+    mapping.residues = std::move(sequences);
+    const std::vector<std::string_view> residues(mapping.residues.begin(), mapping.residues.end());
+    mapSequences_(mapping, residues, std::vector<std::vector<Occurrence>>(residues.size()), false, db, indexer_parameters, cache);
+    return mapping;
+  }
+
+  void ProSEAlgorithm::appendSequences_(const std::vector<std::vector<AnnotatedHit_>>& hits, std::vector<std::string>& sequences)
+  {
+    std::vector<Size> first(hits.size() + 1, sequences.size());
+    for (Size i = 0; i < hits.size(); ++i) first[i + 1] = first[i] + hits[i].size();
+    sequences.resize(first.back());
+    FirstError error; // (an allocation failure)
+#pragma omp parallel for schedule(dynamic, 256)
+    for (SignedSize i = 0; i < static_cast<SignedSize>(hits.size()); ++i)
+    {
+      try
+      {
+        for (Size h = 0; h < hits[i].size(); ++h) sequences[first[i] + h] = hits[i][h].sequence.toUnmodifiedString();
+      }
+      catch (...)
+      {
+        error.set(i);
+      }
+    }
+    error.rethrow();
+  }
+
+  void ProSEAlgorithm::mapSequences_(ProteinMapping_& mapping, const std::vector<std::string_view>& residues,
+                                     std::vector<std::vector<Occurrence>> found_in_index, const bool index_occurrences,
+                                     const std::vector<FASTAFile::FASTAEntry>& db, const Param& indexer_parameters,
+                                     SearchContext::ProteinMappingCache* cache)
+  {
+    // PeptideIndexing settings the mapping reproduces (see ProteinMapping_)
+    if (static_cast<Int>(indexer_parameters.getValue("mismatches_max")) != 0
+        || indexer_parameters.getValue("IL_equivalent").toBool()
+        || !indexer_parameters.getValue("allow_nterm_protein_cleavage").toBool()
+        || indexer_parameters.getValue("write_protein_sequence").toBool()
+        || indexer_parameters.getValue("write_protein_description").toBool()
+        || indexer_parameters.getValue("keep_unreferenced_proteins").toBool()
+        || indexer_parameters.getValue("decoy_string").toString().empty())
+    {
+      mapping.fallback_reason = "PeptideIndexing settings other than no mismatches, no I/L equivalence, N-terminal methionine "
+                                "cleavage, no protein sequences or descriptions, no unreferenced proteins and a given decoy string";
+      return;
+    }
+    const Size aaa_max = static_cast<Size>(static_cast<Int>(indexer_parameters.getValue("aaa_max")));
+    const std::string enzyme_name = indexer_parameters.getValue("enzyme:name").toString();
+    ProteaseDigestion enzyme;
+    enzyme.setEnzyme(enzyme_name);
+    enzyme.setSpecificity(ProteaseDigestion::getSpecificityByName(indexer_parameters.getValue("enzyme:specificity").toString()));
+    // isValidProduct() accepts every span (missed cleavages ignored)
+    const bool unspecific = enzyme.getSpecificity() == EnzymaticDigestion::SPEC_NONE || enzyme_name == EnzymaticDigestion::UnspecificCleavage;
+
+    // The database: letters A-Z only (PeptideIndexing removes '*' and skips other symbols, which shifts positions)
+    const bool own_cache = cache == nullptr || !cache->usableFor(db); // (the cache of another database: computed here)
+    SearchContext::ProteinMappingCache own;
+    if (own_cache) cache = &own;
+    ++cache->searches;
+    const SearchContext::ProteinMappingCache::Scan& scan = cache->scan(db);
+    if (!scan.letters_only)
+    {
+      mapping.fallback_reason = "the database has symbols other than the letters A-Z";
+      return;
+    }
+
+    // Sequences left to PeptideIndexing, with all hits of their file (applyProteinMapping_()):
+    //  - with an ambiguous residue;
+    //  - of more than 127 residues: ACNode keeps the depth in 7 bits, so PeptideIndexing does not find them, or reports
+    //    them a multiple of 128 residues too far behind;
+    //  - of at most aaa_max residues, if the database has stretches of more than aaa_max X. PeptideIndexing splits the
+    //    proteins there into pieces that overlap by aaa_max + 1 X. A span with a residue other than X and at most aaa_max
+    //    ambiguous ones reaches at most aaa_max X into a stretch: it lies in exactly one piece, and is found there as in
+    //    the whole protein. Only a span of X alone, as such a short sequence may have, may lie in none or in two.
+    const Size longest_left = scan.longest_x_stretch > aaa_max ? aaa_max : 0;
+    const auto is_left = [longest_left](const std::string_view sequence)
+    {
+      return sequence.size() <= longest_left || sequence.size() > 127 || std::any_of(sequence.begin(), sequence.end(), isAmbiguousResidue);
+    };
+
+    // One entry per sequence (the hits of a sequence differ in their modifications only: they have the same spans).
+    // The sequences go to ProteinMapping_::SHARDS hash tables by their hash, filled in parallel; the entries are
+    // numbered table by table, in the order of @p residues.
+    constexpr Size shards = ProteinMapping_::SHARDS;
+    std::vector<Size> shard_of(residues.size());
+#pragma omp parallel for schedule(static)
+    for (SignedSize i = 0; i < static_cast<SignedSize>(residues.size()); ++i)
+    {
+      shard_of[i] = is_left(residues[i]) ? shards : std::hash<std::string_view>{}(residues[i]) % shards;
+    }
+    std::vector<std::vector<Size>> shard_candidates(shards + 1);
+    for (Size i = 0; i < residues.size(); ++i) shard_candidates[shard_of[i]].push_back(i);
+    mapping.entries.resize(shards);
+    std::vector<std::vector<Size>> shard_entries(shards); // per table: the index in @p residues of each of its entries
+    FirstError error; // (an allocation failure)
+#pragma omp parallel for schedule(dynamic, 1)
+    for (SignedSize shard = 0; shard < static_cast<SignedSize>(shards); ++shard)
+    {
+      try
+      {
+        auto& table = mapping.entries[shard];
+        table.reserve(shard_candidates[shard].size());
+        for (const Size i : shard_candidates[shard])
+        {
+          const auto [entry, added] = table.try_emplace(residues[i], shard_entries[shard].size());
+          if (added)
+          {
+            shard_entries[shard].push_back(i);
+          }
+          else
+          { // another modified form of the same residues: the same spans (merged and made unique below)
+            std::vector<Occurrence>& first = found_in_index[shard_entries[shard][entry->second]];
+            first.insert(first.end(), found_in_index[i].begin(), found_in_index[i].end());
+          }
+        }
+      }
+      catch (...)
+      {
+        error.set(shard);
+      }
+    }
+    error.rethrow();
+    std::vector<Size> shard_start(shards + 1, 0);
+    for (Size shard = 0; shard < shards; ++shard) shard_start[shard + 1] = shard_start[shard] + shard_entries[shard].size();
+    mapping.sequences.resize(shard_start[shards]);
+    mapping.occurrences.resize(shard_start[shards]);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (SignedSize shard = 0; shard < static_cast<SignedSize>(shards); ++shard)
+    {
+      for (auto& [sequence, entry] : mapping.entries[shard]) entry += shard_start[shard];
+      for (Size k = 0; k < shard_entries[shard].size(); ++k)
+      {
+        const Size i = shard_entries[shard][k];
+        mapping.sequences[shard_start[shard] + k] = residues[i];
+        mapping.occurrences[shard_start[shard] + k] = std::move(found_in_index[i]);
+      }
+    }
+    if (mapping.sequences.empty()) return; // nothing to map (applyProteinMapping_() decides)
+    const auto [shortest, longest] = std::minmax_element(mapping.sequences.begin(), mapping.sequences.end(),
+      [](const std::string_view a, const std::string_view b) { return a.size() < b.size(); });
+    const Size min_length = shortest->size(), max_length = longest->size();
+
+    std::vector<SequenceSpan> extra; // spans of 1. (database pass), 2. and 3.
+
+    // 1. without the occurrences of the index: every span of the database with the residues of a sequence that
+    //    PeptideIndexing accepts (isValidProduct() as in its search, which matches the residues literally here: the
+    //    spans over ambiguous residues are those of 3.). Positions at which a span may start are prefiltered by their
+    //    first residues (a bit set over the sequences' first prefix_length residues as a base-26 number), then looked up by
+    //    the key of their first key_length residues. The database holds the letters A-Z only (checked above).
+    //    With the cache of several searches and a simple rule: instead of the pass, each sequence is looked up by its key in
+    //    the table of the positions at which a span may start (siteStartTable(), built once): every span that the pass
+    //    accepts starts at one of them (isValidFullySpecific() requires it) and is checked alike there.
+    const Size key_length = std::min<Size>(min_length, 7); // (one table for all files with peptide:min_size 7, the default, or more)
+    // isValidProduct() tokenizes with the regex per call (~20 us); a simple rule is evaluated directly
+    SegmentRule rule;
+    const bool simple_rule = enzyme.getSpecificity() == EnzymaticDigestion::SPEC_FULL
+                             && parseSegmentRule(ProteaseDB::getInstance()->getEnzyme(enzyme_name)->getRegEx(), rule);
+    const SiteStartTable* const site_starts = !index_occurrences && !own_cache && simple_rule
+                                              ? cache->siteStarts(db, key_length, enzyme_name, rule) : nullptr;
+    if (site_starts != nullptr)
+    {
+      const SiteStartTable& starts = *site_starts;
+      collectSpans(mapping.sequences.size(), 256, enzyme, extra, [&](const Size entry, const ProteaseDigestion&, std::vector<SequenceSpan>& found)
+      {
+        const std::string_view sequence = mapping.sequences[entry];
+        const uint64_t key = residueKey(sequence, key_length);
+        for (const SiteStart* s = std::lower_bound(starts.begin(), starts.end(), SiteStart{key, 0, 0});
+             s != starts.end() && s->key == key; ++s)
+        {
+          const std::string& protein = db[s->protein].sequence;
+          if (s->position + sequence.size() <= protein.size() && protein.compare(s->position, sequence.size(), sequence) == 0
+              && isValidFullySpecific(rule, protein, s->position, sequence.size()))
+          {
+            found.emplace_back(entry, s->protein, s->position);
+          }
+        }
+      });
+    }
+    else if (!index_occurrences)
+    {
+      std::vector<std::pair<uint64_t, Size>> keyed(mapping.sequences.size());
+#pragma omp parallel for schedule(static)
+      for (SignedSize entry = 0; entry < static_cast<SignedSize>(keyed.size()); ++entry)
+      {
+        keyed[entry] = {residueKey(mapping.sequences[entry], key_length), static_cast<Size>(entry)};
+      }
+      sortDistinct(keyed);
+      const Size prefix_length = std::min<Size>(key_length, 6); // (39 MB of bits: selective also for 10^7 sequences)
+      Size prefix_count = 1;
+      for (Size i = 0; i < prefix_length; ++i) prefix_count *= 26;
+      const auto prefix_of = [prefix_length](const char* residues)
+      {
+        Size code = 0;
+        for (Size i = 0; i < prefix_length; ++i) code = code * 26 + static_cast<Size>(residues[i] - 'A');
+        return code;
+      };
+      std::vector<uint64_t> prefix_bits((prefix_count + 63) / 64, 0);
+      for (const std::string_view sequence : mapping.sequences)
+      {
+        const Size code = prefix_of(sequence.data());
+        prefix_bits[code >> 6] |= uint64_t(1) << (code & 63);
+      }
+      collectSpans(db.size(), 16, enzyme, extra, [&](const Size p, const ProteaseDigestion& thread_enzyme, std::vector<SequenceSpan>& found)
+      {
+        const std::string& protein = db[p].sequence;
+        for (Size position = 0; position + min_length <= protein.size(); ++position)
+        {
+          if (simple_rule && !isSpecificStart(rule, protein, position)) continue;
+          const Size code = prefix_of(protein.data() + position);
+          if (((prefix_bits[code >> 6] >> (code & 63)) & 1) == 0) continue;
+          const uint64_t key = residueKey(std::string_view(protein).substr(position), key_length);
+          for (auto k = std::lower_bound(keyed.begin(), keyed.end(), std::make_pair(key, Size(0)));
+               k != keyed.end() && k->first == key; ++k)
+          {
+            const std::string_view sequence = mapping.sequences[k->second];
+            if (position + sequence.size() <= protein.size() && protein.compare(position, sequence.size(), sequence) == 0
+                && (simple_rule ? isValidFullySpecific(rule, protein, position, sequence.size())
+                                : thread_enzyme.isValidProduct(protein, static_cast<int>(position), static_cast<int>(sequence.size()), true, true, false)))
+            {
+              found.emplace_back(k->second, static_cast<UInt32>(p), static_cast<UInt32>(position));
+            }
+          }
+        }
+      });
+    }
+
+    // 2. positions 1 and 2 of proteins that start with M: found through their first residues (unspecific, or without the
+    //    occurrences of the index: spans of 1.)
+    else if (!unspecific)
+    {
+      const std::vector<MetStart>& starts = cache->metStarts(db, key_length);
+      collectSpans(mapping.sequences.size(), 256, enzyme, extra, [&](const Size entry, const ProteaseDigestion& thread_enzyme, std::vector<SequenceSpan>& found)
+      {
+        const std::string_view sequence = mapping.sequences[entry];
+        const uint64_t key = residueKey(sequence, key_length);
+        for (auto s = std::lower_bound(starts.begin(), starts.end(), std::make_tuple(key, UInt32(0), UInt32(0)));
+             s != starts.end() && std::get<0>(*s) == key; ++s)
+        {
+          const UInt32 protein = std::get<1>(*s), position = std::get<2>(*s);
+          const std::string& protein_sequence = db[protein].sequence;
+          if (position + sequence.size() <= protein_sequence.size() && protein_sequence.compare(position, sequence.size(), sequence) == 0
+              && thread_enzyme.isValidProduct(protein_sequence, static_cast<int>(position), static_cast<int>(sequence.size()), true, true, false))
+          {
+            found.emplace_back(entry, protein, position);
+          }
+        }
+      });
+    }
+
+    // 3. spans over ambiguous residues
+    if (!scan.ambiguous_proteins.empty())
+    {
+      const AmbiguousSpans spans(mapping.sequences, min_length, max_length, aaa_max);
+      collectSpans(scan.ambiguous_proteins.size(), 16, enzyme, extra, [&](const Size i, const ProteaseDigestion& thread_enzyme, std::vector<SequenceSpan>& found)
+      {
+        const UInt32 p = scan.ambiguous_proteins[i];
+        std::vector<std::pair<UInt32, UInt32>> matches;
+        spans.find(db[p].sequence, matches);
+        for (const auto& [entry, position] : matches)
+        {
+          if (thread_enzyme.isValidProduct(db[p].sequence, static_cast<int>(position), static_cast<int>(mapping.sequences[entry].size()), true, true, false))
+          {
+            found.emplace_back(static_cast<Size>(entry), p, position);
+          }
+        }
+      });
+    }
+
+    // all spans of every sequence, ascending and once (2. may find spans of 1. again, 3. a span twice)
     // (grouped by entry through counts, then appended per entry in parallel: in the order of `extra` within an entry,
     // which the sort below makes irrelevant)
     if (!extra.empty())
@@ -669,8 +986,7 @@ namespace OpenMS
         std::vector<Size> next(first.begin(), first.end() - 1);
         for (const auto& [entry, protein, position] : extra) grouped[next[entry]++] = Occurrence(protein, position);
       }
-      std::vector<std::tuple<Size, UInt32, UInt32>>().swap(extra);
-      FirstError error; // (an allocation failure)
+      std::vector<SequenceSpan>().swap(extra);
 #pragma omp parallel for schedule(dynamic, 256)
       for (SignedSize k = 0; k < static_cast<SignedSize>(mapping.occurrences.size()); ++k)
       {
@@ -693,7 +1009,6 @@ namespace OpenMS
       std::sort(occurrences.begin(), occurrences.end());
       occurrences.erase(std::unique(occurrences.begin(), occurrences.end()), occurrences.end());
     }
-    return mapping;
   }
 
   bool ProSEAlgorithm::applyProteinMapping_(const ProteinMapping_& mapping,
@@ -750,18 +1065,12 @@ namespace OpenMS
     }
     if (!all_mapped)
     {
-      fallback_reason = "a hit whose sequence was not mapped from the fragment index";
+      fallback_reason = "a hit whose sequence was not mapped: with an ambiguous residue, longer than 127 residues, or no longer than aaa_max";
       return false;
     }
 
     const std::string decoy_string = indexer_parameters.getValue("decoy_string").toString();
     const bool decoy_prefix = indexer_parameters.getValue("decoy_string_position").toString() == "prefix";
-    std::vector<uint8_t> is_decoy(db.size());
-#pragma omp parallel for schedule(static)
-    for (SignedSize p = 0; p < static_cast<SignedSize>(db.size()); ++p)
-    {
-      is_decoy[p] = decoy_prefix ? StringUtils::hasPrefix(db[p].identifier, decoy_string) : StringUtils::hasSuffix(db[p].identifier, decoy_string);
-    }
     // the proteins of the hits
     std::vector<uint8_t> entry_used(mapping.occurrences.size(), 0);
     for (const Size entry : hit_entry) entry_used[entry] = 1;
@@ -772,12 +1081,19 @@ namespace OpenMS
       for (const Occurrence& occurrence : mapping.occurrences[entry]) protein_used[occurrence.first] = 1;
     }
     std::vector<UInt32> proteins; // in database order (PeptideIndexing's std::set of protein indices)
-    bool any_decoy = false;
     for (Size p = 0; p < db.size(); ++p)
     {
-      if (!protein_used[p]) continue;
-      proteins.push_back(static_cast<UInt32>(p));
-      any_decoy = any_decoy || is_decoy[p];
+      if (protein_used[p]) proteins.push_back(static_cast<UInt32>(p));
+    }
+    std::vector<uint8_t> is_decoy(db.size(), 0); // (of these proteins)
+    bool any_decoy = false;
+#pragma omp parallel for schedule(static) reduction(|| : any_decoy)
+    for (SignedSize k = 0; k < static_cast<SignedSize>(proteins.size()); ++k)
+    {
+      const std::string& accession = db[proteins[k]].identifier;
+      const bool decoy = decoy_prefix ? StringUtils::hasPrefix(accession, decoy_string) : StringUtils::hasSuffix(accession, decoy_string);
+      is_decoy[proteins[k]] = decoy;
+      any_decoy = any_decoy || decoy;
     }
     if (!any_decoy && indexer_parameters.getValue("missing_decoy_action").toString() != "silent")
     {
@@ -854,6 +1170,51 @@ namespace OpenMS
     search_parameters.setMetaValue("PeptideIndexer:missing_decoy_action", indexer_parameters.getValue("missing_decoy_action").toString());
     protein_ids[0].setSearchParameters(std::move(search_parameters));
     return true;
+  }
+
+  Param ProSEAlgorithm::indexerParameters_(const std::string& decoy_string, const bool decoy_is_prefix) const
+  {
+    Param param_pi = PeptideIndexing().getParameters();
+    // Use the effective decoy marker/position that was searched, avoiding PeptideIndexing's own auto-detection
+    // (decoy_prefix_ when target-only; missing_decoy_action=silent keeps it quiet when none match).
+    param_pi.setValue("decoy_string", decoy_string.empty() ? decoy_prefix_ : decoy_string);
+    param_pi.setValue("decoy_string_position", decoy_is_prefix ? "prefix" : "suffix");
+    param_pi.setValue("enzyme:name", enzyme_);
+    // The PeptideIndexer drops peptides whose termini do not match the configured specificity, so it must agree with the
+    // search-time setting: otherwise semi-specific / non-specific PSMs would be silently filtered out.
+    param_pi.setValue("enzyme:specificity",
+                      EnzymaticDigestion::NamesOfSpecificity[peptide_enzyme_specificity_]);
+    param_pi.setValue("missing_decoy_action", "silent");
+    return param_pi;
+  }
+
+  ProSEAlgorithm::ExitCodes ProSEAlgorithm::mapProteins_(const ProteinMapping_& mapping,
+                                                         std::vector<FASTAFile::FASTAEntry>& db,
+                                                         const Param& indexer_parameters,
+                                                         std::vector<ProteinIdentification>& protein_ids,
+                                                         PeptideIdentificationList& peptide_ids) const
+  {
+    if (protein_mapping_from_index_)
+    {
+      std::string fallback_reason;
+      if (applyProteinMapping_(mapping, db, indexer_parameters, protein_ids, peptide_ids, fallback_reason))
+      {
+        OPENMS_LOG_INFO << "[ProSE] Protein mapping from " << (mapping.residues.empty() ? "the fragment index: " : "one pass over the database: ")
+                        << mapping.sequences.size() << " sequences, " << protein_ids[0].getHits().size() << " proteins." << std::endl;
+        return ExitCodes::EXECUTION_OK;
+      }
+      OPENMS_LOG_INFO << "[ProSE] Protein mapping with PeptideIndexing (" << fallback_reason << ")." << std::endl;
+    }
+    PeptideIndexing indexer;
+    indexer.setParameters(indexer_parameters);
+    switch (indexer.run(db, protein_ids, peptide_ids))
+    {
+      case PeptideIndexing::ExitCodes::EXECUTION_OK:
+      case PeptideIndexing::ExitCodes::PEPTIDE_IDS_EMPTY: return ExitCodes::EXECUTION_OK;
+      case PeptideIndexing::ExitCodes::DATABASE_EMPTY: return ExitCodes::INPUT_FILE_EMPTY;
+      case PeptideIndexing::ExitCodes::UNEXPECTED_RESULT: return ExitCodes::UNEXPECTED_RESULT;
+      default: return ExitCodes::UNKNOWN_ERROR;
+    }
   }
 
   // =====================================================================

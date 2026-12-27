@@ -130,6 +130,16 @@ namespace OpenMS
                   std::vector<ProteinIdentification>& protein_ids,
                   PeptideIdentificationList& peptide_ids);
 
+    /// annotate() with the sessions of the two models @p ms2_inference and @p rt_inference instead of ones of
+    /// @p ms2_model and @p rt_model (which are not read): their threads and batch size apply. For a caller that loads
+    /// the models once for all its inputs; several threads may share the sessions, each with a PeptDeepRescoring of
+    /// its own (e.g. ProSE, whose files are annotated next to each other). The features are those of annotate().
+    void annotate(const PeakMap& spectra,
+                  std::vector<ProteinIdentification>& protein_ids,
+                  PeptideIdentificationList& peptide_ids,
+                  PeptDeepMS2Inference& ms2_inference,
+                  PeptDeepRTInference& rt_inference);
+
     /**
       @brief Selects the normalised collision energy of each run of @p peptide_ids as annotate() does, without
       predicting the spectra of all PSMs or adding features.
@@ -201,6 +211,14 @@ namespace OpenMS
     /// The start of annotate() and selectNCE(): resets the diagnostics; throws Exception::MissingInformation (@p what) if
     /// one of @p models is not set, Exception::FileNotFound if one does not exist; false if there are no PSMs
     bool startCall_(const PeptideIdentificationList& peptide_ids, const StringList& models, const std::string& what);
+
+    /// annotate() after startCall_(), with the sessions @p ms2_inference and @p rt_inference; those of @p ms2_model and
+    /// @p rt_model if nullptr (loaded only once there is a PSM to predict)
+    void annotate_(const PeakMap& spectra,
+                   std::vector<ProteinIdentification>& protein_ids,
+                   PeptideIdentificationList& peptide_ids,
+                   PeptDeepMS2Inference* ms2_inference,
+                   PeptDeepRTInference* rt_inference);
 
     /// selectNCE() with the session @p ms2_inference
     void selectNCE_(const PeakMap& spectra,

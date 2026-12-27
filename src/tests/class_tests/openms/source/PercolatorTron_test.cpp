@@ -13,7 +13,18 @@
 // static OpenMS_Percolator library directly, its symbols are hidden in libOpenMS.
 #include "ssl.h"
 #include "OpenMPTasks.h" // PERCOLATOR_OMP_TASKS, PERCOLATOR_TASK_PRAGMA
+#include "CrossValidation.h"
+#include "DataSet.h"
+#include "FeatureNames.h"
+#include "Globals.h"
+#include "Normalizer.h"
+#include "PosteriorEstimator.h"
+#include "PseudoRandom.h"
+#include "SanityCheck.h"
+#include "Scores.h"
+#include "SetHandler.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -21,6 +32,9 @@
 #include <memory>
 #include <string>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 using namespace OpenMS;
 using namespace std;
@@ -167,6 +181,94 @@ namespace
     }
     return isas;
   }
+
+  // The weights of a cross-validation (CrossValidation::getRawFoldWeights and getAvgWeights)
+  struct CvWeights
+  {
+    vector<vector<double>> folds;
+    vector<double> average;
+  };
+
+  // A cross-validation (3 folds, the training of the percolator executable's defaults) on synthetic PSMs whose SVMs
+  // train on the PSMs' feature rows in place or on copies of them: two PSMs per spectrum, one a decoy; the targets of
+  // two spectra in three carry a signal (in the first three features more), feature 1 has a scale of 100.
+  CvWeights trainCrossValidation(bool rows_in_place, int solver, bool classic, int n_spectra, int n_feat, uint64_t seed)
+  {
+    PosteriorEstimator::resetToDefaults();
+    PseudoRandom::setSeed(1);
+    SetHandler handler(0);
+    FeatureMemoryPool& pool = handler.getFeaturePool();
+    pool.createPool(n_feat); // (rows of n_feat values: no 1.0 after them)
+    DataSet::resetFeatureNames();
+    FeatureNames& names = DataSet::getFeatureNames();
+    for (int j = 0; j < n_feat; ++j) names.insertFeature("f" + to_string(j));
+    names.initFeatures();
+    auto targets = make_unique<DataSet>();
+    auto decoys = make_unique<DataSet>();
+    targets->setLabel(LabelType::TARGET);
+    decoys->setLabel(LabelType::DECOY);
+    vector<unique_ptr<PSMDescription>> psms; // (the data sets do not own their PSMs)
+    Rng r{seed};
+    unsigned int line = 0;
+    for (int s = 0; s < n_spectra; ++s)
+    {
+      for (int h = 0; h < 2; ++h)
+      {
+        const bool decoy = (s + h) % 2 == 1;
+        psms.push_back(make_unique<PSMDescription>());
+        PSMDescription* psm = psms.back().get();
+        psm->features = pool.allocate();
+        for (int j = 0; j < n_feat; ++j)
+        {
+          const double signal = (!decoy && s % 3 != 0) ? (j < 3 ? 1.0 + 0.3 * j : 0.35) : 0.0;
+          psm->features[j] = signal + r.normal() * (j == 1 ? 100.0 : 1.0);
+        }
+        psm->scan = static_cast<unsigned int>(s + 1);
+        psm->expMass = 500.0 + s;
+        psm->setLineNr(++line);
+        (decoy ? decoys : targets)->registerPsm(psm);
+      }
+    }
+    handler.push_back_dataset(std::move(targets));
+    handler.push_back_dataset(std::move(decoys));
+    Globals::getInstance()->setNoTerminate(true);
+    unique_ptr<Normalizer> norm(Normalizer::create(Normalizer::STDV));
+    handler.normalizeFeatures(*norm);
+    Scores all(false);
+    all.populateWithPSMs(handler);
+    CrossValidation cv(false, false, 0.01, 0.01, 0.01, 0.1, 0.0, 10, false, 1, true, 1, 1.0, 3);
+    cv.setClassicTraining(classic);
+    cv.setSolver(solver);
+    cv.setSvmRowsInPlace(rows_in_place);
+    SanityCheck check;
+    check.checkAndSetDefaultDir();
+    cv.preIterationSetup(all, check, norm.get());
+    cv.train(norm.get());
+    cv.postIterationProcessing(all, check);
+    CvWeights weights;
+    cv.getRawFoldWeights(weights.folds, norm.get());
+    cv.getAvgWeights(weights.average, norm.get());
+    return weights;
+  }
+
+  bool sameWeights(const CvWeights& a, const CvWeights& b)
+  {
+    bool same = !a.folds.empty() && a.folds.size() == b.folds.size() && sameBits(a.average, b.average);
+    for (size_t f = 0; same && f < a.folds.size(); ++f) same = sameBits(a.folds[f], b.folds[f]);
+    return same;
+  }
+
+  // sets the OpenMP threads of the calling thread, restores them at the end of the scope
+  struct ThreadsGuard
+  {
+#ifdef _OPENMP
+    const int before = omp_get_max_threads();
+    explicit ThreadsGuard(int threads) { omp_set_num_threads(threads); }
+    ~ThreadsGuard() { omp_set_num_threads(before); }
+#else
+    explicit ThreadsGuard(int) {}
+#endif
+  };
 }
 
 START_TEST(PercolatorTron, "$Id$")
@@ -524,6 +626,55 @@ START_SECTION([EXTRA] tron: kernels after a larger and before a smaller problem 
     TEST_TRUE(sameBits(b1.w, ref_big.w) && sameBits(b1.out, ref_big.out))
     TEST_TRUE(sameBits(s2.w, ref_small.w) && sameBits(s2.out, ref_small.out))
   }
+}
+END_SECTION
+
+START_SECTION([EXTRA] CrossValidation::setSvmRowsInPlace: the weights of copies bit for bit)
+{
+  // (OpenMS' Percolator, with TRON) the SVM inputs point to the PSMs' feature rows of the pool,
+  // which do not end with the 1.0 of a copy, instead of holding copies; every solver reads the n - 1 features of a row
+  // and supplies the 1.0 itself. The folds' weights and their average must be those of copies bit for bit: TRON with
+  // each kernel of this build, Newton and LDA; classic and new training; 3, 9 and 31 features (TRON's 4-wide gathers of
+  // the rows from 4 values on); one thread (the loop of CrossValidation::train) and three (the fold chains, with OpenMP
+  // tasks); and with three threads 80,001 spectra (training sets of more than 100,000 PSMs: appendTrainingRows in
+  // parallel chunks).
+  KernelGuard guard;
+  vector<string> isas = availableKernels();
+  isas.insert(isas.begin(), "ref");
+  int cases = 0, identical = 0, learned = 0;
+  for (const int threads : {1, 3})
+  for (const int solver : {int(kSolverTron), int(kSolverNewton), int(kSolverLda)})
+  for (const bool classic : {true, false})
+  for (const int n_feat : {3, 9, 31})
+  for (const string& isa : solver == kSolverTron ? isas : vector<string>{"default"})
+  {
+    if (solver == kSolverTron) tronSelectKernels(isa.c_str());
+    ThreadsGuard threads_guard(threads);
+    const CvWeights copies = trainCrossValidation(false, solver, classic, 3000, n_feat, 11u + unsigned(n_feat));
+    const CvWeights in_place = trainCrossValidation(true, solver, classic, 3000, n_feat, 11u + unsigned(n_feat));
+    ++cases;
+    const bool same = sameWeights(copies, in_place);
+    identical += same;
+    learned += std::any_of(copies.average.begin(), copies.average.end(), [](double w) { return w != 0.0; });
+    if (!same)
+    {
+      STATUS("differs: threads " << threads << " solver " << solver << " classic " << classic << " features " << n_feat
+             << " kernels " << isa)
+    }
+  }
+  tronSelectKernels(nullptr);
+  STATUS(identical << " of " << cases << " cases identical")
+  TEST_EQUAL(cases, int(2 * 2 * 3 * (isas.size() + 2)))
+  TEST_EQUAL(identical, cases)
+  TEST_EQUAL(learned, cases) // (models, not zeros)
+  {
+    ThreadsGuard threads_guard(3);
+    const CvWeights copies = trainCrossValidation(false, kSolverTron, false, 80001, 9, 5u);
+    const CvWeights in_place = trainCrossValidation(true, kSolverTron, false, 80001, 9, 5u);
+    TEST_TRUE(sameWeights(copies, in_place))
+  }
+  Globals::clean();
+  DataSet::resetFeatureNames();
 }
 END_SECTION
 

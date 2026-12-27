@@ -90,7 +90,26 @@ namespace OpenMS
 #endif
     rescoring.setParameters(p);
     rescoring.setLogType(getLogType());
-    rescoring.annotate(spectra, protein_ids, peptide_ids);
+    if (peptdeep_sessions_ && !peptide_ids.empty()) // (an input without PSMs loads no model, as before)
+    {
+      // A multi-file search: the models are loaded once, by the file that gets here first, and predict for every file
+      // on the OpenMP threads its post-processing has at that time (threads 0), next to those of the other files.
+      // A model that cannot be loaded is reported to this file, and the next one tries again.
+      PeptDeepSessions_& sessions = *peptdeep_sessions_;
+      {
+        const std::lock_guard<std::mutex> lock(sessions.loading);
+        if (!sessions.rt)
+        {
+          sessions.ms2 = std::make_unique<PeptDeepMS2Inference>(p.getValue("ms2_model").toString(), 0, static_cast<size_t>(peptdeep_batch_size_));
+          sessions.rt = std::make_unique<PeptDeepRTInference>(p.getValue("rt_model").toString(), 0, static_cast<size_t>(peptdeep_batch_size_));
+        }
+      }
+      rescoring.annotate(spectra, protein_ids, peptide_ids, *sessions.ms2, *sessions.rt);
+    }
+    else
+    {
+      rescoring.annotate(spectra, protein_ids, peptide_ids);
+    }
     endProgress();
     // 'peptdeep:enable' is an explicit request: an input that ends up without a single
     // predicted PSM must not silently continue with search-engine features only. An input
@@ -561,8 +580,7 @@ namespace OpenMS
         const MSSpectrum& evidence_spec = !annotation_local_evidence ? spec
           : (*evidence_spectra)[static_cast<Size>(scan_index) < n_evidence ? static_cast<Size>(scan_index)
                                                                            : (*evidence_parent)[scan_index - n_evidence]];
-        const std::vector<double> local_densities = annotation_local_evidence
-          ? localPeakDensities_(evidence_spec) : std::vector<double>{};
+        const std::vector<double> local_densities; // (none: localFragmentEvidence_() takes those of the matched peaks)
 
         // create full peptide hit structure from annotated hits (their sequences are moved: the hits are freed after
         // this function)
@@ -1210,12 +1228,8 @@ namespace OpenMS
     }
     std::vector<Row>().swap(candidate);
     std::array<std::vector<Size>, 2> training;
-    // (two threads, if this thread has them; declared without OpenMP, too: -fopenmp-simd parses the clause)
-    [[maybe_unused]] int sort_threads = 1;
-#ifdef _OPENMP
-    sort_threads = std::min(2, omp_get_max_threads());
-#endif
-#pragma omp parallel for schedule(static, 1) num_threads(sort_threads)
+    // (not a team of two: libgomp would end the other threads of this thread's team, for the next loop to start again)
+#pragma omp parallel for schedule(static, 1)
     for (int fold = 0; fold < 2; ++fold)
     {
       std::vector<Row>& fold_rows = rows[fold];
@@ -1256,18 +1270,21 @@ namespace OpenMS
         const std::vector<Size>& psms = training[fold];
         FragmentIonLikelihoodModel& model = models[fold];
         std::vector<std::vector<FragmentIonLikelihoodModel::Ion>> signal(psms.size()), noise(psms.size());
-#pragma omp parallel for schedule(dynamic, 16)
-        for (SignedSize t = 0; t < static_cast<SignedSize>(psms.size()); ++t)
+#pragma omp parallel
         {
-          const Size scan = static_cast<Size>(scans[psms[t]]);
-          const PeptideHit& hit = best_hit(peptide_ids[psms[t]]);
-          const int charge = hit.getCharge();
-          const TheoreticalSpectrumGenerator& tsg = generators.forSpectrum(spectra[scan]);
-          IonScratch scratch;
-          match_ions(model, tsg, scan, hit.getSequence(), charge, scratch, signal[t]);
-          const AASequence reversed = reversedNoiseSequence_(hit.getSequence());
-          if (reversed == hit.getSequence()) continue; // no noise hypothesis (a palindrome)
-          match_ions(model, tsg, scan, reversed, charge, scratch, noise[t]);
+          IonScratch scratch; // per thread, reused from PSM to PSM
+#pragma omp for schedule(dynamic, 16)
+          for (SignedSize t = 0; t < static_cast<SignedSize>(psms.size()); ++t)
+          {
+            const Size scan = static_cast<Size>(scans[psms[t]]);
+            const PeptideHit& hit = best_hit(peptide_ids[psms[t]]);
+            const int charge = hit.getCharge();
+            const TheoreticalSpectrumGenerator& tsg = generators.forSpectrum(spectra[scan]);
+            match_ions(model, tsg, scan, hit.getSequence(), charge, scratch, signal[t]);
+            const AASequence reversed = reversedNoiseSequence_(hit.getSequence());
+            if (reversed == hit.getSequence()) continue; // no noise hypothesis (a palindrome)
+            match_ions(model, tsg, scan, reversed, charge, scratch, noise[t]);
+          }
         }
         for (Size t = 0; t < psms.size(); ++t)
         {
@@ -1295,32 +1312,35 @@ namespace OpenMS
     const UInt mv_explained = write_explained ? registry.registerName(Constants::UserParam::ION_PRIOR_EXPLAINED) : 0;
     const UInt mv_topk = write_topk ? registry.registerName(Constants::UserParam::ION_PRIOR_TOPK_OBSERVED) : 0;
     Size annotated = 0;
-#pragma omp parallel for schedule(dynamic, 16) reduction(+ : annotated)
-    for (SignedSize i = 0; i < static_cast<SignedSize>(n_ids); ++i)
+#pragma omp parallel reduction(+ : annotated)
     {
-      PeptideIdentification& pi = peptide_ids[i];
-      const SignedSize scan = scans[i];
-      const bool scorable = trained && scan >= 0;
-      const FragmentIonLikelihoodModel& model = models[scorable ? 1 - static_cast<Size>(scan) % 2 : 0];
-      IonScratch scratch;
+      IonScratch scratch; // per thread, reused from PSM to PSM
       std::vector<FragmentIonLikelihoodModel::Ion> ions;
-      for (PeptideHit& hit : pi.getHits())
+#pragma omp for schedule(dynamic, 16)
+      for (SignedSize i = 0; i < static_cast<SignedSize>(n_ids); ++i)
       {
-        FragmentIonLikelihoodModel::Features features;
-        if (scorable)
+        PeptideIdentification& pi = peptide_ids[i];
+        const SignedSize scan = scans[i];
+        const bool scorable = trained && scan >= 0;
+        const FragmentIonLikelihoodModel& model = models[scorable ? 1 - static_cast<Size>(scan) % 2 : 0];
+        for (PeptideHit& hit : pi.getHits())
         {
-          const int charge = hit.getCharge();
-          match_ions(model, generators.forSpectrum(spectra[scan]), static_cast<Size>(scan), hit.getSequence(), charge, scratch, ions);
-          features = model.score(ions);
+          FragmentIonLikelihoodModel::Features features;
+          if (scorable)
+          {
+            const int charge = hit.getCharge();
+            match_ions(model, generators.forSpectrum(spectra[scan]), static_cast<Size>(scan), hit.getSequence(), charge, scratch, ions);
+            features = model.score(ions);
+          }
+          // A few ulps of libm variation in log/exp can break an otherwise exact
+          // tie between localization isomers in Percolator. Quantize the two
+          // continuous features at the model boundary, before training and scoring.
+          const auto stable_feature = [](double x) { return std::round(x * 1.0e8) / 1.0e8; };
+          if (write_llr) hit.setMetaValue(mv_llr, stable_feature(features.log_likelihood_ratio));
+          if (write_explained) hit.setMetaValue(mv_explained, stable_feature(features.explained_presence));
+          if (write_topk) hit.setMetaValue(mv_topk, features.top_predicted_observed);
+          ++annotated;
         }
-        // A few ulps of libm variation in log/exp can break an otherwise exact
-        // tie between localization isomers in Percolator. Quantize the two
-        // continuous features at the model boundary, before training and scoring.
-        const auto stable_feature = [](double x) { return std::round(x * 1.0e8) / 1.0e8; };
-        if (write_llr) hit.setMetaValue(mv_llr, stable_feature(features.log_likelihood_ratio));
-        if (write_explained) hit.setMetaValue(mv_explained, stable_feature(features.explained_presence));
-        if (write_topk) hit.setMetaValue(mv_topk, features.top_predicted_observed);
-        ++annotated;
       }
     }
     sw_annotate.stop();

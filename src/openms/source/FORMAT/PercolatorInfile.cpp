@@ -918,11 +918,17 @@ namespace OpenMS
     // (stamping): the scan and file identifiers in parallel, the numbering of each file from its first spectrum, the
     // running numbers in the order of the spectra and the other numbers in parallel. A spectrum whose identifiers
     // cannot be made gets -1 and takes no part in the numbering (stamping stops at it with that error).
-    std::vector<Int> pinScanNumbers(const PeptideIdentificationList& peptide_ids)
+    // file_ids_out, errors_out (if not null): the file identifier of every spectrum (empty if its identifiers cannot be
+    // made) and the error of the first identifier that cannot be made (the scan's, then the file's), as
+    // buildFeatureMatrix() needs them.
+    std::vector<Int> pinScanNumbers(const PeptideIdentificationList& peptide_ids,
+                                    std::vector<std::string>* file_ids_out = nullptr,
+                                    std::vector<std::exception_ptr>* errors_out = nullptr)
     {
       const size_t n = peptide_ids.size();
       std::vector<std::string> scan_ids(n), file_ids(n);
       std::vector<char> ok(n, 0);
+      if (errors_out != nullptr) errors_out->assign(n, nullptr);
       const UInt pin_file_origin_index = MetaInfoInterface::metaRegistry().getIndex("file_origin"); // (see getFileIdentifier())
       const UInt pin_id_merge_index_index = MetaInfoInterface::metaRegistry().getIndex("id_merge_index");
 #pragma omp parallel for schedule(dynamic, 256)
@@ -937,6 +943,7 @@ namespace OpenMS
         }
         catch (...)
         {
+          if (errors_out != nullptr) (*errors_out)[i] = std::current_exception();
         }
       }
       std::vector<Int> numbers(n, -1);
@@ -961,6 +968,7 @@ namespace OpenMS
         const PinScanNumbers::FileNumbering* of = numbering_of[static_cast<size_t>(si)];
         if (of != nullptr && !of->running()) numbers[static_cast<size_t>(si)] = of->numberOf(scan_ids[static_cast<size_t>(si)]);
       }
+      if (file_ids_out != nullptr) *file_ids_out = std::move(file_ids);
       return numbers;
     }
   }
@@ -1225,7 +1233,8 @@ namespace OpenMS
     int min_charge,
     int max_charge,
     RescoreInput& input,
-    std::vector<std::pair<size_t, size_t>>& rows)
+    std::vector<std::pair<size_t, size_t>>& rows,
+    StringList* pin_names)
   {
     const PinEnzyme_ rule(enz);
     const StringList feature_list = features; // (features may be input.feature_names)
@@ -1290,24 +1299,19 @@ namespace OpenMS
 
     // First pass: the values of each spectrum, as stamping computes them before its hits (an error there stops the
     // spectrum before its first hit), and the hits that are stamped and rows, the number of rows of each spectrum.
-    const std::vector<Int> scan_numbers = pinScanNumbers(peptide_ids);
-    const UInt pin_file_origin_index = MetaInfoInterface::metaRegistry().getIndex("file_origin"); // (see getFileIdentifier())
-    const UInt pin_id_merge_index_index = MetaInfoInterface::metaRegistry().getIndex("id_merge_index");
+    // The scan and file identifiers are made once, for the scan numbers, which also give their errors.
+    std::vector<std::exception_ptr> id_errors;
+    const std::vector<Int> scan_numbers = pinScanNumbers(peptide_ids, &file_identifier, &id_errors);
 #pragma omp parallel for schedule(dynamic, 64)
     for (SignedSize si = 0; si < static_cast<SignedSize>(n_spectra); ++si)
     {
       const size_t i = static_cast<size_t>(si);
       const std::vector<PeptideHit>& hits = peptide_ids[i].getHits();
       size_t n_rows = 0;
-      try
-      {
-        static_cast<void>(getScanIdentifier(peptide_ids[i], i + 1)); // (its error, as stamping: ScanNr is in scan_numbers)
-        file_identifier[i] = getFileIdentifier(peptide_ids[i], pin_file_origin_index, pin_id_merge_index_index);
-      }
-      catch (...)
+      if (id_errors[i])
       {
         stamp_error_hit[i] = 0;
-        stamp_errors[i] = std::current_exception();
+        stamp_errors[i] = id_errors[i];
         continue;
       }
       for (size_t j = 0; j < hits.size(); ++j)
@@ -1552,7 +1556,11 @@ namespace OpenMS
                                PIN_RETENTIONTIME, PIN_MASS, PIN_SCORE, PIN_PEPLEN};
         for (int c = PIN_CHARGE; c < static_cast<int>(names.size()); ++c) order.push_back(c);
         order.insert(order.end(), {PIN_ENZ_N, PIN_ENZ_C, PIN_ENZ_INT, PIN_DM, PIN_ABSDM, PIN_PEPTIDE, PIN_PROTEINS});
-        for (int c : order) MetaInfoInterface::metaRegistry().registerName(names[c]);
+        for (int c : order)
+        {
+          if (pin_names != nullptr) { pin_names->push_back(names[c]); } // (registered by the caller)
+          else { MetaInfoInterface::metaRegistry().registerName(names[c]); }
+        }
         break;
       }
     }
@@ -1589,7 +1597,7 @@ namespace OpenMS
     return skipped;
   }
 
-  void PercolatorInfile::refreshPinMetaValues(PeptideIdentificationList& peptide_ids,
+  Size PercolatorInfile::refreshPinMetaValues(PeptideIdentificationList& peptide_ids,
     const std::string& enz,
     int min_charge,
     int max_charge)
@@ -1604,7 +1612,7 @@ namespace OpenMS
     {
       if (c != PIN_CALC_MASS) index[c] = registry.getIndex(column_names[c]);
     }
-    if (std::all_of(index.begin(), index.end(), [](UInt i) { return i == UInt(-1); })) return;
+    if (std::all_of(index.begin(), index.end(), [](UInt i) { return i == UInt(-1); })) return 0;
     auto carries_pin_column = [&](const PeptideHit& hit)
     {
       return std::any_of(index.begin(), index.end(), [&](UInt i) { return i != UInt(-1) && hit.metaValueExists(i); });
@@ -1618,7 +1626,7 @@ namespace OpenMS
       const std::vector<PeptideHit>& hits = peptide_ids[si].getHits();
       refresh[si] = std::any_of(hits.begin(), hits.end(), carries_pin_column);
     }
-    if (std::none_of(refresh.begin(), refresh.end(), [](char r) { return r != 0; })) return;
+    if (std::none_of(refresh.begin(), refresh.end(), [](char r) { return r != 0; })) return 0;
 
     const UInt td_index = registry.getIndex("target_decoy");
     const UInt lookup_index[] = {registry.getIndex("CalcMass"), registry.getIndex("IsotopeError"),
@@ -1630,7 +1638,8 @@ namespace OpenMS
     // An error stops its spectrum (as stamping); the first by spectrum is raised. (In rescorePSMs, buildFeatureMatrix()
     // computed the same numbers for every hit before, so only the string columns or an allocation can fail here.)
     std::vector<std::exception_ptr> errors(peptide_ids.size());
-#pragma omp parallel for schedule(dynamic, 64)
+    Size written = 0;
+#pragma omp parallel for schedule(dynamic, 64) reduction(+ : written)
     for (SignedSize si = 0; si < static_cast<SignedSize>(peptide_ids.size()); ++si)
     {
       if (!refresh[si]) continue;
@@ -1657,7 +1666,9 @@ namespace OpenMS
             auto get = [&](int lookup) -> const DataValue& { return hit.getMetaValue(lookup_index[lookup]); };
             auto put = [&](int column, const auto& value)
             {
-              if (index[column] != UInt(-1) && hit.metaValueExists(index[column])) hit.setMetaValue(index[column], value);
+              if (index[column] == UInt(-1) || !hit.metaValueExists(index[column])) return;
+              hit.setMetaValue(index[column], value);
+              ++written;
             };
             pinHitColumns_<true>(hit, target_decoy == PeptideHit::TargetDecoyType::DECOY, std::get<0>(*spectrum),
                                  std::get<1>(*spectrum), pid.getMZ(), pid.getRT(), rule, min_charge, max_charge,
@@ -1674,6 +1685,7 @@ namespace OpenMS
     {
       if (error) std::rethrow_exception(error);
     }
+    return written;
   }
 
   TextFile PercolatorInfile::preparePin_(

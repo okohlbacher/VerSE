@@ -18,8 +18,11 @@
 #include <OpenMS/KERNEL/MSExperiment.h>
 #include <OpenMS/CHEMISTRY/TheoreticalSpectrumGenerator.h>
 
+#include "../../../../openms/source/ANALYSIS/ID/GPU/CandidateScorer.h"
+
 #include <cmath>
 #include <limits>
+#include <random>
 
 using namespace OpenMS;
 using namespace std;
@@ -243,6 +246,134 @@ START_SECTION((static double computeWithDetail(double fragment_mass_tolerance, b
   series.pop_back();
   TEST_EXCEPTION(Exception::InvalidSize, HyperScore::computeWithDetail(10.0, true, exp_spectrum, plain, series, d))
   TEST_EXCEPTION(Exception::InvalidSize, HyperScore::computeMassAccuracy(10.0, true, exp_spectrum, plain, series, 5.0, d))
+}
+END_SECTION
+
+START_SECTION(([EXTRA] GPU/CandidateScorer.h: the matches of computeMassAccuracy(), scores within the bound, and pools that are certain only if their z-scores are))
+{
+  // The code of the device, here on the host
+  using namespace OpenMS::Internal::GPU;
+  std::mt19937 rng(7);
+  const auto random = [&rng](double lo, double hi) { return std::uniform_real_distribution<double>(lo, hi)(rng); };
+  const std::string letters = "ACDEFGHIKLMNPQRSTVWY";
+  TheoreticalSpectrumGenerator generator;
+  Param p = generator.getParameters();
+  p.setValue("y_intensity", 0.7);
+  generator.setParameters(p);
+  ScoreModel model {};
+  model.mass_error_sd = 7.0;
+  model.min_matched_ions = 4;
+  model.keep = 2;
+  Size compared = 0, matched = 0, wrong = 0, uncertain = 0, by_chance = 0, pools = 0, uncertain_pools = 0, wrong_pools = 0;
+  std::vector<double> exact, scores;
+  std::vector<uint32_t> ions;
+  for (int round = 0; round < 20000; ++round)
+  {
+    std::string text;
+    const Size length = 2 + rng() % 29;
+    for (Size i = 0; i < length; ++i) text += letters[rng() % (round % 7 == 0 ? 2 : letters.size())];
+    PeakSpectrum theory;
+    std::vector<uint8_t> series;
+    generator.getIonSeriesSpectrum(theory, series, AASequence::fromString(text), 1, 1 + rng() % 3);
+    const bool ppm = round % 2 == 0;
+    const double tolerance = ppm ? 20.0 : 0.02;
+    PeakSpectrum observed;
+    for (const Peak1D& ion : theory)
+    {
+      const double delta = ppm ? ion.getMZ() * tolerance * 1e-6 : tolerance;
+      const int kind = rng() % (round % 5 == 0 ? 7 : 6);
+      if (kind == 1) observed.emplace_back(ion.getMZ(), random(1, 1000));
+      if (kind == 2) observed.emplace_back(ion.getMZ() + random(-1.2, 1.2) * delta, random(1, 1000));
+      if (kind == 3) for (int k = 0; k < 3; ++k) observed.emplace_back(ion.getMZ() + delta / 3, random(1, 1000));        // equal
+      if (kind == 4) observed.emplace_back(ion.getMZ() + (rng() % 2 ? delta : -delta), random(1, 1000));                 // at the edge
+      if (kind == 6) for (int k = -1; k <= 1; k += 2) observed.emplace_back(ion.getMZ() + k * delta / 2, random(1, 1000)); // equally near
+    }
+    for (int k = 0; k < 40; ++k) observed.emplace_back(random(100, 2000), random(1, 1000));
+    observed.sortByPosition();
+    std::vector<double> mz;
+    std::vector<float> intensity;
+    for (const Peak1D& peak : observed)
+    {
+      mz.push_back(peak.getMZ());
+      intensity.push_back(peak.getIntensity());
+    }
+    model.ppm = ppm;
+    model.tolerance = ppm ? float(tolerance) / 1e6f : float(tolerance);
+    IonScorer scorer(model, mz.data(), intensity.data(), uint32_t(mz.size()));
+    for (Size i = 0; i < theory.size(); ++i) scorer.add(theory[i].getMZ(), {0.0, theory[i].getIntensity(), series[i] == 0});
+    if (!scorer.certain)
+    {
+      ++(round % 5 == 0 ? uncertain : by_chance);
+      continue;
+    }
+    HyperScore::PSMDetail detail;
+    const double expected = HyperScore::computeMassAccuracy(tolerance, ppm, observed, theory, series, 7.0, detail);
+    ++compared;
+    matched += scorer.matched;
+    const double error = IonScorer::error(expected, scorer.matched);
+    wrong += scorer.matched != Size(detail.matched_prefix_ions + detail.matched_suffix_ions) || std::fabs(scorer.score() - expected) > error;
+
+    // Pools of up to 50 candidates, whose scores the device has with errors of up to the bound: what a pool says holds for the exact ones
+    exact.push_back(expected);
+    scores.push_back(scorer.matched == 0 ? expected : expected + random(-1, 1) * error);
+    ions.push_back(scorer.matched);
+    if (exact.size() < 1 + Size(round / 50 % 50)) continue;
+    const SpectrumScores pool = summarizeScores(model, scores.data(), ions.data(), uint32_t(scores.size()), true);
+    ++pools;
+    if (pool.certain == 0) ++uncertain_pools;
+    std::vector<double> reportable;
+    double sum = 0.0, sumsq = 0.0;
+    for (Size k = 0; k < exact.size(); ++k)
+    {
+      sum += exact[k];
+      sumsq += exact[k] * exact[k];
+      if (ions[k] >= model.min_matched_ions) reportable.push_back(exact[k]);
+    }
+    std::sort(reportable.rbegin(), reportable.rend());
+    const double last = reportable.empty() ? 0.0 : reportable[std::min<Size>(reportable.size(), model.keep) - 1];
+    const auto z = [&](double score, double sum, double sumsq) // CandidatePoolStats_::zScore()
+    {
+      const double n = double(exact.size()), mean = sum / n, var = std::max(0.0, sumsq / n - mean * mean);
+      return exact.size() < 2 || var <= 0.0 ? 0.0f : float((score - mean) / std::sqrt(var));
+    };
+    for (Size k = 0; k < exact.size(); ++k)
+    {
+      const bool best = (pool.best >> k & 1) != 0;
+      wrong_pools += ions[k] >= model.min_matched_ions && exact[k] >= last && !best;
+      wrong_pools += best && ions[k] < model.min_matched_ions;
+      wrong_pools += best && pool.certain != 0 && z(exact[k], sum, sumsq) != z(exact[k], pool.sum, pool.sumsq);
+    }
+    wrong_pools += pool.count != exact.size();
+    exact.clear();
+    scores.clear();
+    ions.clear();
+  }
+  TEST_EQUAL(wrong, 0)
+  TEST_EQUAL(wrong_pools, 0)
+  TEST_EQUAL(compared > 15000, true)
+  TEST_EQUAL(uncertain > 1000, true)
+  TEST_EQUAL(by_chance < 100, true)
+  TEST_EQUAL(matched > 100000, true)
+  TEST_EQUAL(pools > 500, true)
+  TEST_EQUAL(uncertain_pools < pools / 20, true)
+  // equal scores: the z-score hangs on the last digits
+  const double equal[] = {3.1, 3.1, 3.1};
+  const uint32_t four[] = {4, 4, 4}, three[] = {3, 3, 3};
+  TEST_EQUAL(summarizeScores(model, equal, four, 3, true).certain, 0)
+  TEST_EQUAL(summarizeScores(model, equal, four, 3, true).best, 7)
+  TEST_EQUAL(summarizeScores(model, equal, three, 3, true).certain, 1) // (nothing is reported)
+  TEST_EQUAL(summarizeScores(model, equal, three, 3, true).best, 0)
+  // Many matched ions: the errors exceed the least margin of the mask. The second and the third candidate of the CPU swap their places on the
+  // device, with errors within the bound: both are for the CPU.
+  const double error = IonScorer::error(5000.0, 1000);
+  const double cpu[] = {5000.0, 4999.0 + 0.5 * error, 4999.0, 0.0, 0.0, 0.0};
+  const double on_device[] = {cpu[0], cpu[1] - error, cpu[2] + error, 0.0, 0.0, 0.0};
+  const uint32_t many[] = {1000, 1000, 1000, 4, 4, 4};
+  TEST_EQUAL(on_device[2] - on_device[1] > 1e-9, true)
+  TEST_EQUAL(summarizeScores(model, on_device, many, 6, true).best, 7)
+  // not a number (a peak of infinite intensity, normalised): left to the CPU
+  const double undefined[] = {3.0, std::numeric_limits<double>::quiet_NaN(), 2.0};
+  TEST_EQUAL(summarizeScores(model, undefined, four, 3, true).certain, 0)
 }
 END_SECTION
 

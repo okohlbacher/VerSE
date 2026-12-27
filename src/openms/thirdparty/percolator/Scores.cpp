@@ -1306,6 +1306,8 @@ int appendTrainingRows(const std::vector<ScoreHolder>& scores, AlgIn& data,
   // requested ahead, and the rows are then copied, requested ahead likewise.
   const int kBlock = 256;
   const int numValues = data.n - 1;
+  // OpenMS: rows in place are not read here (AlgIn keeps their pointers): no prefetch of them
+  const bool copyRows = !data.rowsInPlace();
   auto copyChunk = [&](int c) {
     const long begin = numScores / numChunks * c;
     const long end =
@@ -1324,7 +1326,7 @@ int appendTrainingRows(const std::vector<ScoreHolder>& scores, AlgIn& data,
         if (select(sh)) rows[filled++] = sh.pPSM->features;
       }
       for (int k = 0; k < filled; ++k) {
-        if (k + 8 < filled) prefetchRow(rows[k + 8], numValues);
+        if (copyRows && k + 8 < filled) prefetchRow(rows[k + 8], numValues);
         data.set(next++, rows[k], label);
       }
     }

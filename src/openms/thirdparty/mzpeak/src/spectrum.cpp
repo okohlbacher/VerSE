@@ -28,7 +28,7 @@ Spectrum::Spectrum()
 Spectrum::Spectrum(
     uint64_t index,
     std::shared_ptr<Data::Signals> data,
-    std::vector<Data::ArrayIndex::Dimension> dims,
+    std::shared_ptr<const std::vector<Data::ArrayIndex::Dimension>> dims,
     std::shared_ptr<const Util::IndexMap<SpectrumMetadata>> md_map,
     ImsCalibration ims,
     std::shared_ptr<const SpectrumMetadata> md_own)
@@ -64,92 +64,97 @@ void Spectrum::decode_() const
     peaks_->mobility.clear();
     peaks_->mobility_type.reset();
 
-    // The signal-file read for this spectrum happens here (not at
-    // construction) so a metadata-only pass never touches the peak data.
-    std::shared_ptr<Util::Slice> slice =
-        signals_->select(dims_, signals_->index().eq(index_));
+    // Plain point columns are copied straight from the decoded row groups
+    // (OpenMS local change); every other file, and a spectrum whose rows hold
+    // a null, is read and decoded column by column as before.
+    if (!signals_->points(index_, peaks_->mz, peaks_->intensity)) {
+      // The signal-file read for this spectrum happens here (not at
+      // construction) so a metadata-only pass never touches the peak data.
+      std::shared_ptr<Util::Slice> slice =
+          signals_->select(*dims_, signals_->index().eq(index_));
 
-    // The delta model comes from the already-cached metadata map.  It used to be
-    // re-queried per spectrum through Metadata::Spectrum, which needs a
-    // `spectrum` struct GROUP in the Parquet schema — the flat layout has none,
-    // so that query silently produced a garbage slice and a corrupt array.
-    decoder_type decoder(signals_, std::move(slice),
-                         Util::DeltaEstimator<double>(metadata().mz_delta_model));
+      // The delta model comes from the already-cached metadata map.  It used to be
+      // re-queried per spectrum through Metadata::Spectrum, which needs a
+      // `spectrum` struct GROUP in the Parquet schema — the flat layout has none,
+      // so that query silently produced a garbage slice and a corrupt array.
+      decoder_type decoder(signals_, std::move(slice),
+                           Util::DeltaEstimator<double>(metadata().mz_delta_model));
 
-    // Refuse a role stored in two physical types rather than concatenating it.
-    // The array index groups on data type, so a file holding intensity as both
-    // float32 and float64 presents two Intensity dimensions.  The cardinality
-    // checks below would catch some of those, but only after the fact and with
-    // a message about counts rather than about the cause -- and a doubled
-    // mobility array passes them entirely.
-    auto only_one = [this](Schema::PSI::ArrayType role, const char* what) {
-      const std::size_t count = std::ranges::count_if(
-          dims_, [role](const auto& d) { return d.array_type == role; });
-      if (count > 1) {
-        throw ParquetError("spectrum " + std::to_string(index_) + ": the " + what +
-                           " array is stored in more than one physical type; "
-                           "this reader cannot merge them");
-      }
-    };
-    only_one(Schema::PSI::ArrayType::Mz, "m/z");
-    only_one(Schema::PSI::ArrayType::Intensity, "intensity");
-
-    // The ims-compact layout stores no m/z array: a non-standard `tof` column
-    // stands in for it and m/z is reconstructed from the index calibration.
-    std::vector<double> tof;
-
-    // The first mobility dimension decoded, if any.  `ion_mobility_array()` is
-    // ONE array, and appending every mobility dimension into it produced a
-    // concatenation of unrelated arrays -- raw and mean mobility, say -- twice
-    // as long as the peaks it was meant to be parallel to.
-    const Data::ArrayIndex::Dimension* mobility_dim = nullptr;
-
-    for (const auto& dim : dims_) {
-      if (dim.array_type == Schema::PSI::ArrayType::Mz) {
-        decoder.decimal(dim, peaks_->mz);
-      } else if (dim.array_type == Schema::PSI::ArrayType::Intensity) {
-        // Bruker TDF stores intensities as INT32 and decimal() throws on
-        // integer types.  Dispatch on the declared type rather than widening
-        // decimal(), which would instantiate the delta estimator for 8-bit
-        // types and fail to compile.
-        const Util::Type type = dim.type_or_throw();
-        if (type == Util::Type::Int32 || type == Util::Type::Int64) {
-          decoder.integer(dim, peaks_->intensity);
-        } else {
-          decoder.decimal(dim, peaks_->intensity);
+      // Refuse a role stored in two physical types rather than concatenating it.
+      // The array index groups on data type, so a file holding intensity as both
+      // float32 and float64 presents two Intensity dimensions.  The cardinality
+      // checks below would catch some of those, but only after the fact and with
+      // a message about counts rather than about the cause -- and a doubled
+      // mobility array passes them entirely.
+      auto only_one = [this](Schema::PSI::ArrayType role, const char* what) {
+        const std::size_t count = std::ranges::count_if(
+            *dims_, [role](const auto& d) { return d.array_type == role; });
+        if (count > 1) {
+          throw ParquetError("spectrum " + std::to_string(index_) + ": the " + what +
+                             " array is stored in more than one physical type; "
+                             "this reader cannot merge them");
         }
-      } else if (dim.name.find("tof") != std::string::npos) {
-        decoder.integer(dim, tof);
-      } else if (Schema::PSI::is_ion_mobility(dim.array_type) ||
-                 dim.name.find("mobility") != std::string::npos) {
-        // The name check is a deliberate fallback, not redundancy: converters
-        // emit mobility terms this library may not model yet, and such a column
-        // arrives typed NonStandard.  Matching only the modelled terms would
-        // silently yield an empty mobility array rather than an error.
-        if (mobility_dim == nullptr) {
-          decoder.decimal(dim, peaks_->mobility);
-          mobility_dim = &dim;
-          peaks_->mobility_type = dim.array_type;
-        } else if (dim.array_type == mobility_dim->array_type) {
-          // The SAME mobility array in a second physical type: its rows are
-          // split between the two, so keeping one would drop the other's.
-          throw ParquetError("spectrum " + std::to_string(index_) +
-                             ": the ion mobility array is stored in more than one "
-                             "physical type; this reader cannot merge them");
-        }
-        // A different mobility array (raw beside mean, for instance) is a
-        // distinct quantity, not a fragment of this one; the first is exposed.
-      }
-    }
+      };
+      only_one(Schema::PSI::ArrayType::Mz, "m/z");
+      only_one(Schema::PSI::ArrayType::Intensity, "intensity");
 
-    // Reconstruct m/z from TOF only when the file really carried no m/z array
-    // AND the archive declared a calibration.  Without the calibration the
-    // coefficients are meaningless, so leaving the array empty is honest;
-    // converting anyway would produce confident nonsense.
-    if (peaks_->mz.empty() && !tof.empty() && ims_.valid) {
-      peaks_->mz.reserve(tof.size());
-      for (double t : tof)
-        peaks_->mz.push_back(ims_.mz(t));
+      // The ims-compact layout stores no m/z array: a non-standard `tof` column
+      // stands in for it and m/z is reconstructed from the index calibration.
+      std::vector<double> tof;
+
+      // The first mobility dimension decoded, if any.  `ion_mobility_array()` is
+      // ONE array, and appending every mobility dimension into it produced a
+      // concatenation of unrelated arrays -- raw and mean mobility, say -- twice
+      // as long as the peaks it was meant to be parallel to.
+      const Data::ArrayIndex::Dimension* mobility_dim = nullptr;
+
+      for (const auto& dim : *dims_) {
+        if (dim.array_type == Schema::PSI::ArrayType::Mz) {
+          decoder.decimal(dim, peaks_->mz);
+        } else if (dim.array_type == Schema::PSI::ArrayType::Intensity) {
+          // Bruker TDF stores intensities as INT32 and decimal() throws on
+          // integer types.  Dispatch on the declared type rather than widening
+          // decimal(), which would instantiate the delta estimator for 8-bit
+          // types and fail to compile.
+          const Util::Type type = dim.type_or_throw();
+          if (type == Util::Type::Int32 || type == Util::Type::Int64) {
+            decoder.integer(dim, peaks_->intensity);
+          } else {
+            decoder.decimal(dim, peaks_->intensity);
+          }
+        } else if (dim.name.find("tof") != std::string::npos) {
+          decoder.integer(dim, tof);
+        } else if (Schema::PSI::is_ion_mobility(dim.array_type) ||
+                   dim.name.find("mobility") != std::string::npos) {
+          // The name check is a deliberate fallback, not redundancy: converters
+          // emit mobility terms this library may not model yet, and such a column
+          // arrives typed NonStandard.  Matching only the modelled terms would
+          // silently yield an empty mobility array rather than an error.
+          if (mobility_dim == nullptr) {
+            decoder.decimal(dim, peaks_->mobility);
+            mobility_dim = &dim;
+            peaks_->mobility_type = dim.array_type;
+          } else if (dim.array_type == mobility_dim->array_type) {
+            // The SAME mobility array in a second physical type: its rows are
+            // split between the two, so keeping one would drop the other's.
+            throw ParquetError("spectrum " + std::to_string(index_) +
+                               ": the ion mobility array is stored in more than one "
+                               "physical type; this reader cannot merge them");
+          }
+          // A different mobility array (raw beside mean, for instance) is a
+          // distinct quantity, not a fragment of this one; the first is exposed.
+        }
+      }
+
+      // Reconstruct m/z from TOF only when the file really carried no m/z array
+      // AND the archive declared a calibration.  Without the calibration the
+      // coefficients are meaningless, so leaving the array empty is honest;
+      // converting anyway would produce confident nonsense.
+      if (peaks_->mz.empty() && !tof.empty() && ims_.valid) {
+        peaks_->mz.reserve(tof.size());
+        for (double t : tof)
+          peaks_->mz.push_back(ims_.mz(t));
+      }
     }
 
     // Nothing downstream can distinguish a short array from a genuinely small

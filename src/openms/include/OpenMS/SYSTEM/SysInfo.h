@@ -82,6 +82,17 @@ namespace OpenMS
     */
     static UInt64 memoryStatWorkingSet(const std::string& text, bool v1, UInt64 usage = std::numeric_limits<UInt64>::max());
 
+      /**
+        @brief The number of threads that this process may still start: the smallest of the known limits
+
+        On Linux: the limit of the processes of the user (ulimit -u, if below 100,000; Linux counts their threads, and does not limit root) minus the
+        threads of those that /proc shows, and the pids.max of the cgroup of the process and of every cgroup above it (containers) minus
+        the tasks in it. An OpenMP runtime that cannot start a thread ends the process, so this has to be asked before.
+
+        @return The largest Size if no limit is known, as on other systems
+      */
+      static Size getAvailableThreads();
+
       /// `@brief` Get the current process ID
       ///
       /// `@return` The process ID of the current process

@@ -75,6 +75,7 @@ class DataSet {
     
   static FeatureNames& getFeatureNames() { return featureNames_; }
   static void resetFeatureNames() { 
+    if (keepFeatureNames_) return;  // OpenMS: keepFeatureNames
     featureNames_ = FeatureNames();
     FeatureNames::resetNumFeatures();
   }
@@ -107,6 +108,11 @@ class DataSet {
   
   void registerPsm(PSMDescription* myPsm);
 
+  // OpenMS: while true, resetFeatureNames() keeps the feature names (the
+  // cores of several runs at once with the same feature names share them); set
+  // where no other thread reads it
+  static void keepFeatureNames(bool keep) { keepFeatureNames_ = keep; }
+
   // lets the warnings that are printed once per run be printed again
   static void resetWarnings() {
     decoyWarningTripped_ = false;
@@ -123,6 +129,7 @@ class DataSet {
                                     unsigned int lineNr);
 
   static FeatureNames featureNames_;
+  static bool keepFeatureNames_;  // OpenMS: keepFeatureNames
   static bool decoyWarningTripped_;
   static bool flankWarningTripped_;
 

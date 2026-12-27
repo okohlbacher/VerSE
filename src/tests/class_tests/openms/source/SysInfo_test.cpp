@@ -13,10 +13,18 @@
 
 #include <OpenMS/SYSTEM/SysInfo.h>
 #include <OpenMS/FORMAT/MzMLFile.h>
+#include <algorithm>
+#include <future>
 #include <iostream>
+#include <limits>
 #include <thread>
+#include <vector>
 #ifdef _OPENMP
   #include <omp.h>
+#endif
+#ifdef __linux__
+  #include <sys/resource.h>
+  #include <unistd.h>
 #endif
 
 ///////////////////////////
@@ -64,6 +72,39 @@ START_SECTION(static bool getProcessMemoryConsumption(size_t& mem_virtual))
   // (and indeed, it does not work on all OS's; e.g. on Linux, the page tables will remain in RAM, unless mem pressure is high)
   //TEST_EQUAL(after > final, true)
 
+}
+END_SECTION
+
+START_SECTION(static Size getAvailableThreads())
+{
+  const Size available = SysInfo::getAvailableThreads();
+  TEST_EQUAL(available > 0, true)
+#ifdef __linux__
+  rlimit before;
+  if (getuid() != 0 && getrlimit(RLIMIT_NPROC, &before) == 0) // (root is not limited)
+  {
+    rlimit lower = before;
+    lower.rlim_cur = 1; // this thread alone
+    TEST_EQUAL(setrlimit(RLIMIT_NPROC, &lower), 0)
+    TEST_EQUAL(SysInfo::getAvailableThreads(), 0)
+    // the threads of this process count once
+    lower.rlim_cur = std::min<rlim_t>(before.rlim_max, 99999);
+    TEST_EQUAL(setrlimit(RLIMIT_NPROC, &lower), 0)
+    const Size without = SysInfo::getAvailableThreads();
+    std::promise<void> end;
+    const std::shared_future<void> ended = end.get_future().share();
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 200; ++i) { threads.emplace_back([ended]() { ended.wait(); }); }
+    const Size with = SysInfo::getAvailableThreads();
+    end.set_value();
+    for (std::thread& thread : threads) { thread.join(); }
+    TEST_TRUE(with + 100 < without && without < with + 400) // (about: other processes of the user start and end threads)
+    TEST_EQUAL(setrlimit(RLIMIT_NPROC, &before), 0)
+    TEST_EQUAL(SysInfo::getAvailableThreads() > 0, true)
+  }
+#else
+  TEST_EQUAL(available, std::numeric_limits<Size>::max())
+#endif
 }
 END_SECTION
 

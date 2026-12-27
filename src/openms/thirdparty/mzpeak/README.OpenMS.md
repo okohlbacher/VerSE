@@ -148,6 +148,20 @@ the OpenMS interface.
   (`uint64_t`, `uint8_t`, ...) without including it; they relied on other standard headers to pull it in, which
   libstdc++ of GCC 16 no longer does (`src/metadata/scans.cpp`, `src/metadata/spectrum.cpp` failed to compile).
   Also proposed for the fork; drop this entry when an update brings it.
+- `Decoders::Scalar::decode` (`include/mzpeak/util/decoders.h`): a chunk without nulls whose values go into a
+  `std::vector` of the array's own value type is appended as one block (`raw_values()`), not value by value. Same
+  values (the loop never calls the null decoder for such a chunk). Not in the fork yet: to be proposed there; drop
+  this entry when an update brings it.
+- Point layout without a `Slice` per spectrum (`include/mzpeak/data/signals.h`, `src/data/signals.cpp`,
+  `include/mzpeak/spectrum.h`, `src/spectrum.cpp`, `src/spectra.cpp`): `Signals::peak_dimensions()` selects the
+  dimensions of a spectrum's peaks (m/z, intensity, ion mobility) once per `Signals`, and a `Spectrum` shares them;
+  `Signals::points(index, mz, intensity)` appends the m/z and intensity of a spectrum from the decoded row groups
+  (`KeyRuns` of the index column, the value buffers of the batches) when the table has the point layout with m/z as
+  float64 and intensity as float32 and nothing else to decode, its index column is the first sorting column of every
+  row group and ascends over the row groups by their statistics, and the rows of the spectrum have no nulls.
+  Otherwise it returns false and appends nothing, and `Spectrum::decode_()` reads the spectrum with `select()` as
+  before (chunked layout, ion mobility, other value types, nulls, unsorted files). Same peaks. Not in the fork yet:
+  to be proposed there; drop this entry when an update brings it.
 - `sources.cmake`, `CMakeLists.txt`, this file.
 
 ## Updating

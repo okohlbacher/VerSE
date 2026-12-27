@@ -11,11 +11,13 @@
 
 #pragma once
 
+#include "OmpRootThread.h"
 #include <OpenMS/ANALYSIS/ID/PROSE/ProSEAlgorithm.h>
 
 #include <OpenMS/ANALYSIS/ID/FragmentIndex.h>
 #include <OpenMS/CHEMISTRY/TheoreticalSpectrumGenerator.h>
 #include <OpenMS/CONCEPT/Constants.h>
+#include <OpenMS/SYSTEM/TempFiles.h>
 #include <OpenMS/SYSTEM/SysInfo.h>
 #include <OpenMS/DATASTRUCTURES/Param.h>
 #include <OpenMS/FORMAT/FASTAFile.h>
@@ -23,6 +25,10 @@
 #include <OpenMS/KERNEL/MSExperiment.h>
 #include <OpenMS/KERNEL/MSSpectrum.h>
 #include <OpenMS/KERNEL/StandardTypes.h>
+#ifdef WITH_ONNX
+#include <OpenMS/ML/PEPTDEEP/PeptDeepMS2Inference.h>
+#include <OpenMS/ML/PEPTDEEP/PeptDeepRTInference.h>
+#endif
 
 #include <algorithm>
 #if defined(_OPENMP) && defined(__GLIBCXX__) // libstdc++'s parallel mode (not libc++)
@@ -34,12 +40,14 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <string>
 #include <utility>
@@ -57,8 +65,128 @@
 
 namespace OpenMS
 {
+  /// See ProSEAlgorithm::peptdeep_sessions_ (empty in a build without ONNX Runtime, where PeptDeep cannot predict)
+  struct ProSEAlgorithm::PeptDeepSessions_
+  {
+#ifdef WITH_ONNX
+    std::mutex loading; ///< held to load the models: the files call annotatePeptDeepFeatures_() at the same time
+    std::unique_ptr<PeptDeepMS2Inference> ms2;
+    std::unique_ptr<PeptDeepRTInference> rt; ///< (loaded last: set once both are)
+#endif
+  };
+
+  /// A spectrum file of a search in parts of the database, from its preparation to its search against the last part
+  struct ProSEAlgorithm::FileInParts_
+  {
+    PeakMap spectra, query_spectra, evidence_spectra;
+    FragmentIonLikelihoodModel::PeakLists ion_evidence;
+    std::string ion_evidence_file; ///< that holds ion_evidence meanwhile (empty: ion_evidence does)
+    PeakCharges_ peak_charges;
+    std::vector<std::vector<FragmentIndex::RankedPeptide>> calibration_candidates; ///< of the parts searched so far
+    CalibrationResult_ calibration; ///< (the spectra are corrected already)
+    bool electron_ions = false; ///< some spectra are scored with c and z+1 ions (ions:by_activation)
+    std::vector<std::vector<AnnotatedHit_>> hits;
+    std::vector<CandidatePoolStats_> pool_stats;
+    const std::vector<FASTAFile::FASTAEntry>* last_part = nullptr; ///< still to search: the proteins of the index of the context (nullptr: none)
+    Size offset = 0; ///< of last_part in the database
+    Size without_lists = 0; ///< the searched spectra, until the first part is searched
+  };
+
+  /**
+    @brief The search of spectrum files against a database in parts (database:chunk_size), one index at a time
+
+    The index of a part (or of a mass bin: database:partition_strategy) is built once and searched with all files before the next one is
+    built. This is done here for all parts but the last one, whose index is left in the context: search(spectra, ctx, ...) goes on from
+    there with each file (in_parts_), so that the last part, the post-processing and the rescoring are those of a search without parts.
+  */
+  class ProSEAlgorithm::DatabaseParts_
+  {
+  public:
+    /// @p ctx: with the database and its decoy marker; @p stats: gets the numbers of the indices; @p files: their names; @p threads: of
+    /// the search (this thread may have fewer now: BackgroundSpectra)
+    DatabaseParts_(const ProSEAlgorithm& algo, SearchContext& ctx, SharedSearchStats& stats, std::vector<std::string> files, int threads, std::string reason = "database:chunk_size");
+
+    /// Prepares the files from @p first on and searches them, but for the last part (the files before: done with the index). Returns the
+    /// end of these files: the first one that @p another(i), asked before each further file i is read, did not take (or that of all files).
+    /// @p read(i): the spectra of file i, asked for in the order of the files. @p at_a_time > 1: up to that many files at a time, on helper
+    /// threads, the first ones next to the build of the first index; 1: one file after the other on this thread
+    Size search(Size first, const std::function<PeakMap(Size)>& read, const std::function<bool(Size)>& another, Size at_a_time);
+
+    /// Whether the memory holds an index now (it is built next to the first files)
+    bool indexed() const { return indexed_; }
+
+    /// The memory of the candidate lists that the prepared files do not have yet, because no part was searched with them (at most: full lists)
+    size_t listsToCome() const;
+
+    /// File @p i after search(), handed over
+    std::shared_ptr<FileInParts_> take(const Size i) { return std::move(files_[i]); }
+
+  private:
+    void prepare_(const ProSEAlgorithm& algo, Size i, PeakMap&& spectra);
+    /// Whether file @p i belongs to these files, with its @p spectra; if not (the memory, or it cannot be read), they end with the one before
+    bool takes_(Size i, PeakMap& spectra);
+    /// Builds the index of ctx_ with @p build, timed; the first one, but for a @p sample for the calibration, gives the plan line
+    void index_(const std::function<void(FragmentIndex&)>& build, bool sample = false);
+    /// The same of part @p part, unless the files before have left it there
+    void indexPart_(Size part);
+    /// Adds the index of ctx_ to stats_
+    void count_();
+    /// Calls @p index, which builds the index, and @p work(search, i) for each file i, which searches the file against it with that instance
+    void pass_(const std::function<void()>& index, const std::function<void(const ProSEAlgorithm&, Size)>& work);
+    /// Calls @p work for the @p files, several at a time; in the first pass, once they are read and prepared
+    void eachFile_(const std::vector<Size>& files, const std::function<void(const ProSEAlgorithm&, Size)>& work);
+    /// Calibration pass of file @p i with the index of ctx_, that of the proteins @p db: a sample, or @p part of the database
+    void calibrate_(const ProSEAlgorithm& algo, Size i, const std::vector<FASTAFile::FASTAEntry>& db, const CalibrationPart_* part = nullptr);
+    /// Searches file @p i against the index of ctx_, that of part (or bin) @p part: proteins @p db, from @p offset on in the database
+    void score_(const ProSEAlgorithm& algo, Size i, Size part, const std::vector<FASTAFile::FASTAEntry>& db, Size offset,
+                const ScanRoute_* route = nullptr);
+    /// database:partition_strategy other than protein: all mass bins, one after the other
+    void searchBins_();
+
+    const ProSEAlgorithm& algo_;
+    SearchContext& ctx_;
+    SharedSearchStats& stats_;
+    const std::vector<std::string> names_;
+    const std::string partition_;
+    const Size parts_; ///< (of the proteins)
+    const int threads_;
+    bool beside_ = false; ///< several files at a time
+    Size at_a_time_ = 1;
+    std::function<PeakMap(Size)> read_;
+    std::function<bool(Size)> another_;
+    std::string reason_; ///< of the parts, for the plan line; empty once it is logged
+    std::vector<std::shared_ptr<FileInParts_>> files_; ///< those of the group, from first_ up to end_
+    Size first_ = 0, end_ = 0;
+    std::atomic<bool> indexed_{false}; ///< indexed()
+    std::atomic<Size> without_lists_{0}; ///< listsToCome(): the spectra of these files
+    std::shared_future<void> index_ready_; ///< the end of the build of the index
+    std::vector<FASTAFile::FASTAEntry> part_db_; ///< the proteins of the index of ctx_
+    std::optional<std::pair<Size, bool>> part_indexed_; ///< the part whose index ctx_ holds, and whether with c and z+1 ions (none: another index)
+    std::unique_ptr<TempDir> temporary_; ///< (mass bins)
+  };
+
+  namespace Internal
+  {
+    /// The registry guard of the multi-file search (defined in MetaInfoRegistry.cpp): while on, the meta value
+    /// names that the calling thread registers in MetaInfo's registry are counted; returns the previous setting
+    bool countMetaNamesOfThread(bool on);
+    /// The index the next name of MetaInfo's registry gets, and the count of the names registered while counted, read
+    /// together
+    std::pair<UInt, UInt> metaNameCounts();
+  }
+
   namespace Internal::ProSEAlgorithmHelpers
   {
+    /// The OpenMP threads of the calling helper thread. Not on a runtime that keeps one number of threads for the process
+    /// (SysInfo::ompThreadCountIsGlobal(), MSVC's vcomp): there it would change the teams of all threads, and every team
+    /// keeps the number of the process.
+    inline void setThreadsOfHelper([[maybe_unused]] int threads)
+    {
+#ifdef _OPENMP
+      if (!SysInfo::ompThreadCountIsGlobal()) { omp_set_num_threads(threads); }
+#endif
+    }
+
     /// The FragmentIndex parameters that ProSEAlgorithm does not share with it: it sets them itself when it passes its
     /// parameters on (fragmentIndexParameters_()). 'decoys' is ProSE's own enum (auto/generate/ignore), the FragmentIndex
     /// gets 'false'; 'ions:electron_ions' follows from the spectra of the index; 'fragment:min_matched_ions' is ProSE's
@@ -83,6 +211,30 @@ inline int parallelLevel()
   #endif
 }
 #endif
+
+    // The large parallel loops (preprocessing, scoring) that the searches of this process run at the moment: with several
+    // files in flight, each with all threads oversubscribed the CPUs, and the loops waited at their ends for threads that
+    // did not run. Counted while an object lives.
+    struct ActiveLoop
+    {
+      static inline std::atomic<int> count{0};
+      ActiveLoop() { ++count; }
+      ActiveLoop(const ActiveLoop&) = delete;
+      ActiveLoop& operator=(const ActiveLoop&) = delete;
+      ~ActiveLoop() { --count; }
+
+      /// The team of a loop (that counts itself) in a search with @p threads threads: its share, at least a third
+      static int team(const int threads) { return std::max({1, threads / std::max(1, count.load()), (threads + 2) / 3}); }
+
+      /// The threads of a loop (that counts itself) if all of them share @p threads: one more in turn, so that the
+      /// remainder of the division works as well (8 loops of 64 threads with 21 each had 7 threads each: 56)
+      static int share(const int threads)
+      {
+        static std::atomic<unsigned> turn {0};
+        const int loops = std::max(1, count.load());
+        return (threads + static_cast<int>(turn++ % loops)) / loops;
+      }
+    };
 
     // Destroys the elements of a large container with the OpenMP threads, then the container itself. Destroying the
     // spectra, hits and identifications of a search one after the other is a serial step of 10 - 100 ms each at the
@@ -189,6 +341,12 @@ inline int parallelLevel()
     {
       return observed_mz + static_cast<double>(isotope_offset) * Constants::C13C12_MASSDIFF_U / charge;
     }
+    // For the log
+    inline std::string gibibytes(const size_t bytes)
+    {
+      const size_t tenths = (bytes / 1024 * 10 + (size_t(1) << 19)) >> 20;
+      return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + " GiB";
+    }
     // Calls f when the scope ends, also when an exception leaves it (f must not throw then).
     template <typename F>
     class OnScopeExit
@@ -202,6 +360,25 @@ inline int parallelLevel()
     private:
       F f_;
     };
+
+    // A thread that runs a closed search on the GPU (FragmentIndex::querySpectraOnGPU()): the short loops of its batches have
+    // OpenMP threads of their own there (ProSEResources::feederThreads()), and the team of the calling thread keeps its size:
+    // libgomp ends the threads that a smaller team leaves out and starts them again, which made the calibration of a file
+    // nearly three times as long. What query throws is in error after join().
+    template <typename F>
+    OmpRootThread feederThread(F query, std::exception_ptr& error)
+    {
+      int threads = 1;
+#ifdef _OPENMP
+      threads = omp_get_max_threads();
+#endif
+      return OmpRootThread([query, threads, &error]()
+      {
+        setThreadsOfHelper(threads); // (as the calling thread; feederThreads() of them run)
+        try { query(); }
+        catch (...) { error = std::current_exception(); } // (it must not leave the thread)
+      }, ProSEResources::feederThreads(threads));
+    }
 
     // Background reads of spectra that lend OpenMP threads of this thread (BackgroundSpectra, below):
     // takeBackThreadsOfEndedRead() gives this thread its threads back if the read has ended (called between the phases
@@ -470,7 +647,8 @@ inline int parallelLevel()
       {
         if (deferred_read == this) { deferred_read = nullptr; }
         restoreThreads_();
-      } // then ~future waits for the helper
+        join_();
+      }
 
       /// Starts to read @p filename, with @p reader_threads (default: readerThreads(true)) of the threads of this thread,
       /// after the read before (if any) has ended and this thread has its threads back. @p awaited: the index build waits
@@ -484,18 +662,21 @@ inline int parallelLevel()
         const int chunk_threads = chunkThreads(awaited);
         const bool borrow = readBorrowsThreads();
         const int threads = !borrow ? chunk_threads : reader_threads > 0 ? reader_threads : readerThreads(true);
-        spectra_ = std::future<PeakMap>(); // waits for the helper of a read before
+        join_(); // the helper of a read before
+        spectra_ = std::future<PeakMap>();
         help_ = std::make_shared<ChunkHelp>();
         help_->setLent(borrow);
-        spectra_ = std::async(std::launch::async, [&filename, threads, chunk_threads, survey_scans, help = help_]()
+        auto task = std::make_shared<std::packaged_task<PeakMap()>>([&filename, threads, chunk_threads, survey_scans, help = help_]()
         {
           const OnScopeExit done([&help]() { help->close(); }); // get() waits no longer for chunks to parse
-#ifdef _OPENMP
           // the regions of the read take their threads from their clauses; a global number stays the process's
-          if (!SysInfo::ompThreadCountIsGlobal()) { omp_set_num_threads(threads); }
-#endif
+          setThreadsOfHelper(threads);
+          Internal::countMetaNamesOfThread(true); // (as in ReadAhead)
+          const OnScopeExit uncounted([]() { Internal::countMetaNamesOfThread(false); });
           return loadMS2Spectra(filename, threads, help.get(), chunk_threads, survey_scans);
         });
+        spectra_ = task->get_future();
+        thread_ = OmpRootThread([task]() { (*task)(); }, threads);
 #ifdef _OPENMP
         if (!borrow) { return; }
         own_threads_ = omp_get_max_threads();
@@ -515,7 +696,8 @@ inline int parallelLevel()
         if (parallelLevel() != 0 || !readBorrowsThreads()) { start(filename, false, readerThreads(true, false), survey_scans); return; } // see start()
 #endif
         restoreThreads_();
-        spectra_ = std::future<PeakMap>(); // waits for the helper of a read before
+        join_(); // the helper of a read before
+        spectra_ = std::future<PeakMap>();
         help_ = nullptr;
         deferred_ = &filename;
         deferred_survey_scans_ = survey_scans;
@@ -552,6 +734,8 @@ inline int parallelLevel()
       }
 
     private:
+      void join_() { if (thread_.joinable()) { thread_.join(); } }
+
       void restoreThreads_() noexcept
       {
 #ifdef _OPENMP
@@ -563,9 +747,127 @@ inline int parallelLevel()
 
       std::shared_ptr<ChunkHelp> help_;
       std::future<PeakMap> spectra_;
+      OmpRootThread thread_; // the helper
       int own_threads_ = 0; // of this thread, while the helper reads; 0: not reduced
       const std::string* deferred_ = nullptr; // the file of a deferred read
       bool deferred_survey_scans_ = false;    // ... read with its MS1 spectra
+    };
+
+    // Reads the files of a multi-file search after the first one, in their order, on threads that live as long as this
+    // object: each starts the next read as soon as it is done with one, whatever the thread that starts the searches does or
+    // waits for, while fewer than a given number of files (window) are being read or wait to be taken.
+    class ReadAhead
+    {
+    public:
+      /// @p files of @p locations, @p reads at a time with @p threads OpenMP threads each
+      ReadAhead(std::vector<Size> files, const std::vector<std::string>& locations, const int reads, const Size window,
+                const int threads, const bool survey_scans) :
+        files_(std::move(files)), spectra_(files_.size()), help_(files_.size()), window_(window)
+      {
+        const int chunk_threads = chunkThreads(false);
+        readers_.reserve(reads);
+        for (int r = 0; r < reads; ++r)
+        try
+        {
+          readers_.emplace_back([this, &locations, threads, chunk_threads, survey_scans]()
+          {
+            setThreadsOfHelper(threads);
+            Internal::countMetaNamesOfThread(true); // (names of a file that is read do not disturb the order of those that ProSE writes)
+            const OnScopeExit uncounted([]() { Internal::countMetaNamesOfThread(false); }); // (libomp: the thread takes other jobs later)
+            while (true)
+            {
+              Size k;
+              {
+                std::unique_lock<std::mutex> lock(mutex_);
+                changed_.wait(lock, [this]() { return stop_ || next_ == files_.size() || next_ < taken_ + std::max(window_, awaited_); });
+                if (stop_ || next_ == files_.size()) { return; }
+                k = next_++;
+              }
+              const OnScopeExit done([this, k]() { help_[k].close(); }); // take() waits no longer for chunks to parse
+              try
+              {
+                PeakMap spectra = loadMS2Spectra(locations[files_[k]], threads, &help_[k], chunk_threads, survey_scans);
+                const size_t bytes = ProSEResources::spectraMemory(spectra);
+                {
+                  const std::lock_guard<std::mutex> lock(mutex_);
+                  bytes_ += bytes;
+                }
+                spectra_[k].set_value(std::move(spectra));
+              }
+              catch (...) { spectra_[k].set_exception(std::current_exception()); }
+            }
+          }, threads);
+        }
+        catch (...) { if (readers_.empty()) { throw; } } // (no more threads or memory: the others read all files)
+      }
+
+      ReadAhead(const ReadAhead&) = delete;
+      ReadAhead& operator=(const ReadAhead&) = delete;
+
+      ~ReadAhead()
+      {
+        {
+          const std::lock_guard<std::mutex> lock(mutex_);
+          stop_ = true;
+        }
+        changed_.notify_all();
+        for (OmpRootThread& reader : readers_) { reader.join(); }
+      }
+
+      /// From now on, at most @p window files are being read or wait to be taken (0: a file is read once take() waits for it)
+      void setWindow(const Size window)
+      {
+        {
+          const std::lock_guard<std::mutex> lock(mutex_);
+          window_ = window;
+        }
+        changed_.notify_all();
+      }
+
+      /// The memory of the spectra read so far, also of those taken
+      size_t bytes()
+      {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return bytes_;
+      }
+
+      /// Whether @p file is the next one to take
+      bool next(const Size file) const { return taken_ < files_.size() && files_[taken_] == file; }
+
+      /// The spectra of the next file (waits for them and helps to parse the chunks of an mzML file; rethrows what the read
+      /// threw). By one thread only.
+      PeakMap take()
+      {
+        {
+          const std::lock_guard<std::mutex> lock(mutex_);
+          awaited_ = 1;
+        }
+        changed_.notify_all();
+        help_[taken_].help();
+        std::future<PeakMap> read = spectra_[taken_].get_future();
+        read.wait();
+        {
+          const std::lock_guard<std::mutex> lock(mutex_);
+          ++taken_;
+          awaited_ = 0;
+        }
+        changed_.notify_all();
+        return read.get();
+      }
+
+    private:
+      const std::vector<Size> files_;
+      std::vector<std::promise<PeakMap>> spectra_; // of each file
+      std::vector<ChunkHelp> help_;
+      std::mutex mutex_;
+      std::condition_variable changed_;
+      Size next_ = 0;  // the first file not being read yet
+      Size taken_ = 0; // the first file not taken yet (written by take() only)
+      Size window_;    // setWindow()
+      Size awaited_ = 0; // 1: take() waits
+      size_t bytes_ = 0; // bytes()
+      bool stop_ = false;
+      std::vector<OmpRootThread> readers_; // (last: they use the others)
     };
 
     // The consumer of the multi-file search's results (ProSEAlgorithm::setFileResultConsumer()), one result at a time, on a
@@ -577,6 +879,32 @@ inline int parallelLevel()
     // runtime that keeps one number of threads for the process (SysInfo::ompThreadCountIsGlobal()) the helper
     // does not set its number with omp_set_num_threads() (that would set this thread's) but with
     // SysInfo::setOmpThreadsOfThisThread(), which the idXML writer and the QPX export size their teams by.
+    // On a GPU the multi-file search asks for more threads and a queue (start()): there the search of a file waited for
+    // the idXML of the file five before (the writer formats about 250 MB/s per thread) while the CPUs were mostly idle.
+    // There the helpers' threads come on top of this thread's (not lent), and a second helper (start(): writers 2) takes
+    // queued results as well, so that two files are consumed at a time (each by one helper, from start to end; the
+    // consumer must allow that). A read then never borrows threads and the helpers lend none.
+    // The threads of a consumer's helper chosen by BackgroundConsumer::start(), of: the OpenMP threads of the calling
+    // thread (@p threads), whether it runs at the top level (@p top_level), readBorrowsThreads() (@p read_borrows),
+    // helpersOversubscribe() (@p oversubscribe), the threads asked for (@p wanted_threads; 0: the default) and whether
+    // results queue for the helper (@p queued). 0: no helper (the consumer runs on the calling thread); @p lend: the
+    // threads are taken from the calling thread's team, else they come on top of it.
+    inline int consumerHelperThreads(const int threads, const bool top_level, const bool read_borrows, const bool oversubscribe,
+                                     const int wanted_threads, const bool queued, bool& lend)
+    {
+      lend = true;
+      if (!top_level || threads <= 1) { return 0; }
+      if (!read_borrows && !(wanted_threads > 0 && queued))
+      {
+        return wanted_threads > 0 ? std::min(wanted_threads, threads - 1) : std::min(2, std::max(1, threads / 4));
+      }
+      // With as many threads as CPUs the reader borrows threads of this thread (see helpersOversubscribe()), and the
+      // two loans cannot be juggled at once: the consumer then gets one thread of its own (the idXML writer is serial),
+      // one more than the CPUs, so that the write still overlaps the search of the next file instead of running here.
+      if (wanted_threads == 0 && !oversubscribe) { return 0; }
+      lend = false;
+      return wanted_threads > 0 ? wanted_threads : 1;
+    }
     class BackgroundConsumer;
     extern thread_local BackgroundConsumer* lending_consumer;
 
@@ -589,8 +917,35 @@ inline int parallelLevel()
       ~BackgroundConsumer() { finish(); }
 
       /// Calls @p consumer(@p index, @p result) on a helper thread or here (see above), after the consumer before.
-      void start(const ProSEAlgorithm::FileResultConsumer& consumer, const Size index, const ProSEAlgorithm::SearchResult& result)
+      /// @p wanted_threads > 0: the helper gets that many threads (lent as above, else on top of this thread's), also
+      /// where the consumer would otherwise run here. @p queued > 0: while a helper runs, up to that many results wait for
+      /// it (consumed in order) instead of this thread waiting for the consumer before; with @p wanted_threads > 0 the
+      /// helpers' threads then come on top of this thread's. @p writers 2 (where the helpers' threads are not lent): a
+      /// second helper takes queued results too, so the results are taken in order but may end out of order.
+      void start(const ProSEAlgorithm::FileResultConsumer& consumer, const Size index, const ProSEAlgorithm::SearchResult& result,
+                 [[maybe_unused]] const int wanted_threads = 0, const Size queued = 0, const int writers = 1)
       {
+        if (queued > 0 && (helpers_[0].joinable() || helpers_[1].joinable()))
+        {
+          std::unique_lock<std::mutex> lock(queue_mutex_);
+          queue_space_.wait(lock, [&]() { return queue_.size() < queued || done_.load(std::memory_order_relaxed); });
+          if (!done_.load(std::memory_order_relaxed))
+          {
+            queue_.push_back({&consumer, index, &result});
+            // (a helper runs: done_ is false; it takes this result unless the other one does)
+            const int idle = writers > 1 && !lend_ ? (!running_[0] ? 0 : !running_[1] ? 1 : -1) : -1;
+            if (idle >= 0) { running_[idle] = true; }
+            lock.unlock();
+            if (idle >= 0 && !spawn_(idle, nullptr))
+            {
+              // no thread: the running helper takes the result (it ends only once the queue is empty)
+              const std::lock_guard<std::mutex> relock(queue_mutex_);
+              running_[idle] = false;
+              helperEnded_();
+            }
+            return;
+          }
+        }
         finish();
         int helper_threads = 0;
 #ifdef _OPENMP
@@ -604,28 +959,22 @@ inline int parallelLevel()
         // before, so searches shorter than that write wait for it: that run followed by two small ones (0.4 GB) took
         // 17.4 instead of 15.4 s (4 / 8 helper threads: 15.9 / 15.6 s, and less of the memory saved).
         bool lend = true; // the helper's threads are taken from this thread's team
-        if (parallelLevel() == 0 && threads > 1 && !readBorrowsThreads()) { helper_threads = std::min(2, std::max(1, threads / 4)); }
-        // With as many threads as CPUs the reader borrows threads of this thread (see helpersOversubscribe()), and the
-        // two loans cannot be juggled at once: the consumer then gets one thread of its own (the idXML writer is serial),
-        // one more than the CPUs, so that the write still overlaps the search of the next file instead of running here.
-        else if (parallelLevel() == 0 && threads > 1 && helpersOversubscribe()) { helper_threads = 1; lend = false; }
+        helper_threads = consumerHelperThreads(threads, parallelLevel() == 0, readBorrowsThreads(), helpersOversubscribe(),
+                                               wanted_threads, queued > 0, lend);
 #endif
         if (helper_threads > 0)
         {
-          try
-          {
-            done_ = false;
-            helper_ = std::thread([this, &consumer, index, &result, helper_threads]()
-            {
+          helper_threads_ = helper_threads;
 #ifdef _OPENMP
-              SysInfo::setOmpThreadsOfThisThread(helper_threads); // (see above; also where the runtime keeps a number per thread)
-              if (!SysInfo::ompThreadCountIsGlobal()) { omp_set_num_threads(helper_threads); }
+          lend_ = lend; // (a second helper only where the threads are not lent: a loan per helper is not juggled)
 #endif
-              try { consumer(index, result); } catch (...) {} // (the consumer handles its errors)
-              done_.store(true, std::memory_order_release);
-            });
+          done_ = false;
+          running_[0] = true;
+          const Queued first{&consumer, index, &result};
+          if (spawn_(0, &first))
+          {
 #ifdef _OPENMP
-            if (lend)
+            if (lend && !SysInfo::ompThreadCountIsGlobal()) // (there it would take them from the searches in flight)
             {
               own_threads_ = threads;
               omp_set_num_threads(threads - helper_threads);
@@ -635,7 +984,7 @@ inline int parallelLevel()
 #endif
             return;
           }
-          catch (...) {} // no thread: here
+          running_[0] = false; // no thread: here
         }
         try { consumer(index, result); } catch (...) {}
       }
@@ -643,13 +992,16 @@ inline int parallelLevel()
       /// Gives this thread its threads back if the consumer has ended (at the top level only)
       void takeBackThreadsIfDone()
       {
-        if (helper_.joinable() && done_.load(std::memory_order_acquire)) { finish(); }
+        if ((helpers_[0].joinable() || helpers_[1].joinable()) && done_.load(std::memory_order_acquire)) { finish(); }
       }
 
       /// Waits for the consumer and gives this thread its threads back
       void finish() noexcept
       {
-        if (helper_.joinable()) { helper_.join(); }
+        for (OmpRootThread& helper : helpers_)
+        {
+          if (helper.joinable()) { helper.join(); }
+        }
 #ifdef _OPENMP
         if (own_threads_ > 0) { omp_set_num_threads(own_threads_); consumer_lent_threads = 0; }
 #endif
@@ -658,9 +1010,123 @@ inline int parallelLevel()
       }
 
     private:
-      std::thread helper_;
-      std::atomic<bool> done_{false};
+      struct Queued
+      {
+        const ProSEAlgorithm::FileResultConsumer* consumer;
+        Size index;
+        const ProSEAlgorithm::SearchResult* result;
+      };
+
+      // Starts helper @p h (running_[h] set) on @p first, else on the queue; false if no thread could be started
+      bool spawn_(const int h, const Queued* first)
+      {
+        if (helpers_[h].joinable()) { helpers_[h].join(); } // (it has ended: running_[h] was false)
+        try
+        {
+          helpers_[h] = OmpRootThread([this, h, item = first != nullptr ? *first : Queued{nullptr, 0, nullptr}, helper_threads = helper_threads_]()
+          {
+            SysInfo::setOmpThreadsOfThisThread(helper_threads); // (see above; also where the runtime keeps a number per thread)
+            setThreadsOfHelper(helper_threads);
+            Queued next = item;
+            while (true)
+            {
+              if (next.consumer != nullptr)
+              {
+                try { (*next.consumer)(next.index, *next.result); } catch (...) {} // (the consumer handles its errors)
+              }
+              std::unique_lock<std::mutex> lock(queue_mutex_);
+              if (queue_.empty())
+              {
+                running_[h] = false;
+                helperEnded_();
+                break;
+              }
+              next = queue_.front();
+              queue_.pop_front();
+              queue_space_.notify_all();
+            }
+          }, helper_threads_);
+          return true;
+        }
+        catch (...) { return false; }
+      }
+
+      // With queue_mutex_ held, after running_[h] became false: done_ once no helper runs (the queue is empty then)
+      void helperEnded_()
+      {
+        if (running_[0] || running_[1]) { return; }
+        done_.store(true, std::memory_order_release);
+        queue_space_.notify_all();
+      }
+
+      OmpRootThread helpers_[2];
+      bool running_[2] = {false, false}; // helper h runs (with queue_mutex_ held; set by start() before it starts)
+      int helper_threads_ = 0; // the threads of each helper
+      bool lend_ = true; // the helpers' threads are lent by this thread (no second helper)
+      std::atomic<bool> done_{false}; // no helper runs (set with queue_mutex_ held, once queue_ is empty)
+      std::mutex queue_mutex_;
+      std::condition_variable queue_space_;
+      std::deque<Queued> queue_; // the results that wait for a helper (start(): queued)
       int own_threads_ = 0; // of this thread, while the helper runs; 0: not lowered
+    };
+
+    /// The file order of everything that may register a meta value name while the files of a search are post-processed
+    /// next to each other (see the multi-file search): a counter per point, the number of files, from the first one on,
+    /// that have passed it. File i passes a point after the files before it (await(), then pass()).
+    struct Order
+    {
+      std::mutex m;
+      std::condition_variable cv;
+      Size taken = 0;   ///< files below: the result is taken (finish_file(), which registers the names of the run's meta values)
+      Size entered = 0; ///< files below: Percolator's core entered (its PIN column names registered), or it never will
+      Size applied = 0; ///< files below: the rescoring in file order left (the write-back too; or the search ended)
+      Size ended = 0;   ///< files below: the post-processing ended
+      /// One post-processing at a time (await(ended, i)): without a rescoring per file, and once the registry guard fired
+      std::atomic<bool> one_at_a_time{false};
+      bool rescored_before = false; ///< a file before was rescored (used in the rescorings in file order only)
+
+      void await(const Size& counter, const Size i)
+      {
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [&counter, i]() { return counter >= i; });
+      }
+      void pass(Size& counter, const Size i)
+      {
+        {
+          const std::lock_guard<std::mutex> lock(m);
+          counter = std::max(counter, i + 1);
+        }
+        cv.notify_all();
+      }
+
+      /// The turns of file i, held by its thread. Its end leaves every turn that the file has not left, each after the
+      /// file before: the rescoring in file order, then the post-processing.
+      struct Turn
+      {
+        enum class Rescoring { BEFORE, IN, LEFT }; ///< its rescoring in file order (IN: also after the core, or kept to the end)
+        Turn(Order& order, const Size file) : o(order), i(file) {}
+        Turn(const Turn&) = delete;
+        Turn& operator=(const Turn&) = delete;
+        /// A file that did not leave its rescoring in file order (it kept it to the end of its post-processing, or its search
+        /// ended or failed before or in it) leaves it after the file before: else the next file's rescoring could run next
+        /// to that of the file before (Percolator's process-wide state; the order of the names registered).
+        void leaveRescoring()
+        {
+          if (rescoring != Rescoring::LEFT) { o.await(o.applied, i); }
+          rescoring = Rescoring::LEFT;
+          o.pass(o.entered, i);
+          o.pass(o.applied, i);
+        }
+        ~Turn()
+        {
+          leaveRescoring();
+          o.await(o.ended, i);
+          o.pass(o.ended, i);
+        }
+        Order& o;
+        const Size i;
+        Rescoring rescoring = Rescoring::BEFORE;
+      };
     };
   } // namespace Internal::ProSEAlgorithmHelpers
 

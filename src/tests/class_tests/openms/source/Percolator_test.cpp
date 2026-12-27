@@ -26,9 +26,11 @@
 #include <OpenMS/METADATA/PeptideHit.h>
 #include <OpenMS/METADATA/PeptideIdentification.h>
 #include <OpenMS/METADATA/PeptideIdentificationList.h>
+#include <OpenMS/SYSTEM/SysInfo.h>
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -39,6 +41,9 @@
 #include <random>
 #include <set>
 #include <sstream>
+#include <iostream>
+#include <streambuf>
+#include <thread>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -145,6 +150,36 @@ static void readWeightsFile_(const std::string& filename, std::vector<std::strin
     while (std::getline(ls, field, '\t')) fields.push_back(field);
     rows.push_back(fields);
   }
+}
+
+// A stream buffer that records what it gets and counts the calls that write (a write of the stream it replaces), not
+// the overflow() calls of its own xsputn() (std::streambuf::xsputn calls overflow() wherever the string grows,
+// at 15, 512, 1024, 2048, ... bytes in libstdc++: one write of a few KB counted as several calls)
+namespace
+{
+  class CountingStringBuf : public std::stringbuf
+  {
+  public:
+    Size calls = 0;
+
+  protected:
+    std::streamsize xsputn(const char* s, std::streamsize n) override
+    {
+      ++calls;
+      in_xsputn_ = true;
+      const std::streamsize written = std::stringbuf::xsputn(s, n);
+      in_xsputn_ = false;
+      return written;
+    }
+    int_type overflow(int_type c) override
+    {
+      if (!in_xsputn_ && !traits_type::eq_int_type(c, traits_type::eof())) ++calls;
+      return std::stringbuf::overflow(c);
+    }
+
+  private:
+    bool in_xsputn_ = false;
+  };
 }
 
 START_TEST(Percolator, "$Id$")
@@ -392,6 +427,88 @@ START_SECTION([EXTRA] fold chains: the early stops of the new training give the 
     TEST_TRUE(outs[0].scores == outs[1].scores)
     TEST_TRUE(outs[0].q_values == outs[1].q_values)
     TEST_TRUE(outs[0].peps == outs[1].peps)
+  }
+}
+END_SECTION
+
+START_SECTION([EXTRA] rescorePSMs: the rows of the hits of several spectrum files)
+{
+  // Two spectrum files with the same scan numbers, an identification without hits, two hits per spectrum, some of them
+  // not rescored (no evidence), and a third file whose two spectra have no spectrum reference (one a spectrum_id, the
+  // other neither: getScanIdentifier()'s index), with and without best_hit_only.
+  const std::string aas = "ACDEFGHILMNPQSTVWY";
+  auto makeIds = [&]()
+  {
+    PeptideIdentificationList ids;
+    PeptideIdentification no_hits;
+    no_hits.setScoreType("hyperscore");
+    no_hits.setMetaValue("spectrum_reference", "scan=1000");
+    no_hits.setMetaValue("file_origin", "run_a.mzML");
+    ids.push_back(no_hits);
+    for (int i = 0; i < 602; ++i)
+    {
+      std::vector<PeptideHit> hits;
+      for (int h = 0; h < 2; ++h)
+      {
+        const bool decoy = (i + h) % 2 == 1;
+        std::string seq;
+        for (int k = 0; k < 8 + (i + h) % 5; ++k) seq += aas[(i * 7 + h * 5 + k * 13) % aas.size()];
+        seq += 'K';
+        PeptideHit hit;
+        hit.setSequence(AASequence::fromString(seq));
+        hit.setCharge(2);
+        hit.setScore((decoy ? 0.0 : 2.0) + 2.0 * std::fmod(i * 0.6180339887498949, 1.0) - 1.0 - 0.5 * h);
+        hit.setMetaValue("target_decoy", decoy ? "decoy" : "target");
+        if (h == 0 || i % 7 != 0)
+        {
+          hit.setPeptideEvidences({PeptideEvidence(decoy ? "DECOY_P" + std::to_string(i) : "P" + std::to_string(i), 0, 0, 'K', 'A')});
+        }
+        hits.push_back(hit);
+      }
+      PeptideIdentification pid;
+      pid.setScoreType("hyperscore");
+      pid.setHigherScoreBetter(true);
+      pid.setMZ(hits[0].getSequence().getMZ(2));
+      pid.setRT(10.0 * i);
+      if (i < 600)
+      {
+        pid.setMetaValue("spectrum_reference", "scan=" + std::to_string(i / 2 + 1)); // (each scan number in both files)
+        pid.setMetaValue("file_origin", i % 2 == 0 ? "run_a.mzML" : "run_b.mzML");
+      }
+      else
+      {
+        if (i == 600) pid.setMetaValue("spectrum_id", 5000);
+        pid.setMetaValue("file_origin", "run_c.mzML");
+      }
+      pid.setHits(hits);
+      ids.push_back(pid);
+    }
+    return ids;
+  };
+  StringList feature_set = PercolatorInfile::getStandardFeatureSet(2, 2);
+  feature_set.push_back("score");
+  feature_set.push_back("Peptide");
+  feature_set.push_back("Proteins");
+  const PeptideIdentificationList ids = makeIds();
+
+  RescoreInput input;
+  Percolator::PSMRowLocations rows;
+  Percolator::buildPSMRescoreInput(ids, feature_set, "trypsin", 2, 2, input, rows);
+  TEST_EQUAL(input.rowCount(), 2 * 602 - 86) // (the second hits of the 86 spectra with i % 7 == 0 have no evidence)
+  TEST_EQUAL(std::set<int>(input.spec_file_numbers.begin(), input.spec_file_numbers.end()).size(), 3)
+
+  for (const bool best_hit_only : {false, true})
+  {
+    Percolator p;
+    Param par = p.getDefaults();
+    par.setValue("peptide_level", "true");
+    p.setParameters(par);
+    PeptideIdentificationList rescored = ids;
+    TEST_EQUAL(p.rescorePSMs(rescored, feature_set, "trypsin", 2, 2, "q-value", best_hit_only), input.rowCount())
+    TEST_EQUAL(rescored.size(), ids.size())
+    // a hit without evidence is not rescored: the executable's values for PSMs missing from its output (with
+    // best_hit_only, only the best hit keeps them)
+    if (!best_hit_only) { TEST_REAL_SIMILAR(double(rescored[1].getHits()[1].getMetaValue("MS:1001492")), -100.0) }
   }
 }
 END_SECTION
@@ -3660,14 +3777,14 @@ START_SECTION(([EXTRA] rescorePSMs with peptide_level: percolator_peptide_q_valu
 }
 END_SECTION
 
-START_SECTION((PercolatorModel trainPSMs(PeptideIdentificationList& peptide_ids, const StringList& feature_set, const std::string& enzyme, int min_charge, int max_charge)))
+START_SECTION((PercolatorModel trainPSMs(PeptideIdentificationList& peptide_ids, const StringList& feature_set, const std::string& enzyme, int min_charge, int max_charge, RescoreInput* rows)))
 {
   // see scorePSMs()
   NOT_TESTABLE
 }
 END_SECTION
 
-START_SECTION((Size scorePSMs(PeptideIdentificationList& peptide_ids, const PercolatorModel& model, PeptideIdentificationList& reference_ids, const StringList& feature_set, const std::string& enzyme, int min_charge, int max_charge, const std::string& score_type)))
+START_SECTION((Size scorePSMs(PeptideIdentificationList& peptide_ids, const PercolatorModel& model, PeptideIdentificationList& reference_ids, const StringList& feature_set, const std::string& enzyme, int min_charge, int max_charge, const std::string& score_type, const RescoreInput* reference_rows)))
 {
   // 300 target and 300 decoy PSMs; a model trained on them scores a few of them again: the scores and PEPs that the
   // whole set gives them, the PSMs of the reference unchanged, no PIN meta values left
@@ -3701,8 +3818,10 @@ START_SECTION((Size scorePSMs(PeptideIdentificationList& peptide_ids, const Perc
 
   Percolator perc;
   PeptideIdentificationList training = ids;
-  const PercolatorModel model = perc.trainPSMs(training, feature_set, "trypsin", 2, 2);
+  RescoreInput rows; // the rows of the training PSMs, for scorePSMs() below
+  const PercolatorModel model = perc.trainPSMs(training, feature_set, "trypsin", 2, 2, &rows);
   TEST_TRUE(training == ids) // not changed
+  TEST_EQUAL(rows.rowCount(), 600)
   PeptideIdentificationList all = ids, some;
   for (Size i = 0; i < ids.size(); i += 50) { some.push_back(ids[i]); }
   TEST_EQUAL(perc.scorePSMs(all, model, training, feature_set, "trypsin", 2, 2, "q-value"), 600)
@@ -3718,6 +3837,195 @@ START_SECTION((Size scorePSMs(PeptideIdentificationList& peptide_ids, const Perc
     TEST_REAL_SIMILAR(hit.getScore(), double(hit.getMetaValue("MS:1001493")))
     TEST_FALSE(hit.metaValueExists("ScanNr") || hit.metaValueExists("enzN") || hit.metaValueExists("peplen"))
   }
+
+  // with the rows that trainPSMs() gave for the reference: the same values, and the PSMs of the reference are not read
+  // for their rows again (half of them in their place change nothing)
+  PeptideIdentificationList with_rows, other_reference;
+  for (Size i = 0; i < ids.size(); i += 50) { with_rows.push_back(ids[i]); }
+  for (Size i = 0; i < 300; ++i) { other_reference.push_back(ids[i]); }
+  TEST_EQUAL(perc.scorePSMs(with_rows, model, other_reference, feature_set, "trypsin", 2, 2, "pep", &rows), some.size())
+  TEST_TRUE(with_rows == some)
+  // rows without rows are not used: the reference is read
+  const RescoreInput no_rows;
+  with_rows.clear();
+  for (Size i = 0; i < ids.size(); i += 50) { with_rows.push_back(ids[i]); }
+  TEST_EQUAL(perc.scorePSMs(with_rows, model, training, feature_set, "trypsin", 2, 2, "pep", &no_rows), some.size())
+  TEST_TRUE(with_rows == some)
+
+  // A training PSM that carries a PIN column as a meta value gets its PIN value there, after its row was built: no
+  // rows are handed over then (and the rows of an earlier call do not stay)
+  PeptideIdentificationList carrying = ids;
+  carrying[0].getHits()[0].setMetaValue("peplen", 99);
+  perc.trainPSMs(carrying, feature_set, "trypsin", 2, 2, &rows);
+  TEST_EQUAL(rows.rowCount(), 0)
+  TEST_TRUE(static_cast<int>(carrying[0].getHits()[0].getMetaValue("peplen")) != 99)
+}
+END_SECTION
+
+
+START_SECTION(([EXTRA] PercolatorLogBuffer: the writes of a thread kept to it and written at its end, in order))
+{
+  // std::cout and std::cerr write to CountingStringBufs; the results are compared after both are restored (the test
+  // macros write to std::cout)
+  CountingStringBuf out, err;
+  std::streambuf* const old_out = std::cout.rdbuf(&out);
+  std::streambuf* const old_err = std::cerr.rdbuf(&err);
+  const bool begin_uninstalled = PercolatorLogBuffer::begin();
+  const bool installed = PercolatorLogBuffer::install();
+  const bool installed_again = PercolatorLogBuffer::install();
+  const bool began = PercolatorLogBuffer::begin();
+  std::cerr << "a " << std::setprecision(3) << 3.14159 << std::endl; // (kept: the format of std::cerr applies)
+  std::cerr << std::setprecision(6);
+  const std::string err_kept = err.str();
+  const Size calls_kept = err.calls;
+  bool began_by_other = false;
+  std::thread([&began_by_other]() // another thread keeps its own, written at its end
+  {
+    began_by_other = PercolatorLogBuffer::begin();
+    std::cerr << "x\n";
+    PercolatorLogBuffer::end();
+  }).join();
+  std::thread([]() { std::cerr << "b\n"; }).join(); // a thread that keeps nothing: as it comes
+  std::cout << "o\n"; // (kept as well)
+  std::cerr << "c" << '\n';
+  const std::string err_before_end = err.str(), out_before_end = out.str();
+  const Size calls_before_end = err.calls;
+  PercolatorLogBuffer::end();
+  const Size calls_of_end = err.calls - calls_before_end;
+  const std::string out_after_end = out.str();
+  std::cerr << "e\n"; // after the end: as it comes
+  const std::string err_after_end = err.str();
+  PercolatorLogBuffer::uninstall();
+  const bool restored = std::cout.rdbuf() == &out && std::cerr.rdbuf() == &err;
+  std::cout.rdbuf(old_out);
+  std::cerr.rdbuf(old_err);
+
+  TEST_EQUAL(begin_uninstalled, false)
+  TEST_EQUAL(installed, true)
+  TEST_EQUAL(installed_again, false)
+  TEST_EQUAL(began, true)
+  TEST_EQUAL(began_by_other, true)
+  TEST_STRING_EQUAL(err_kept, "")
+  TEST_EQUAL(calls_kept, 0)
+  TEST_STRING_EQUAL(err_before_end, "x\nb\n")
+  TEST_STRING_EQUAL(out_before_end, "")
+  TEST_EQUAL(calls_of_end, 2) // (the runs before and after the write to std::cout)
+  TEST_STRING_EQUAL(out_after_end, "o\n")
+  TEST_STRING_EQUAL(err_after_end, "x\nb\na 3.14\nc\ne\n")
+  TEST_EQUAL(restored, true)
+}
+END_SECTION
+
+START_SECTION(([EXTRA] serial section: rescore() on section.threads threads, its log in one write, results as without))
+{
+  // 300 target and 300 decoy PSMs, as in the rescorePSMs section above
+  const std::string aas = "ACDEFGHILMNPQSTVWY";
+  auto makeIds = [&]()
+  {
+    PeptideIdentificationList ids;
+    for (int i = 0; i < 600; ++i)
+    {
+      const bool decoy = i % 2 == 1;
+      std::string seq;
+      for (int k = 0; k < 8 + i % 5; ++k) seq += aas[(i * 7 + k * 13) % aas.size()];
+      seq += 'K';
+      PeptideHit hit;
+      hit.setSequence(AASequence::fromString(seq));
+      hit.setCharge(2);
+      hit.setScore((decoy ? 0.0 : 2.0) + 2.0 * std::fmod(i * 0.6180339887498949, 1.0) - 1.0);
+      hit.setMetaValue("target_decoy", decoy ? "decoy" : "target");
+      PeptideEvidence ev(decoy ? "DECOY_P" + std::to_string(i) : "P" + std::to_string(i), 0, 0, 'K', 'A');
+      hit.setPeptideEvidences({ev});
+      PeptideIdentification pid;
+      pid.setScoreType("hyperscore");
+      pid.setHigherScoreBetter(true);
+      pid.setMZ(hit.getSequence().getMZ(2));
+      pid.setRT(10.0 * i);
+      pid.setMetaValue("spectrum_reference", "scan=" + std::to_string(i + 1));
+      pid.setHits({hit});
+      ids.push_back(pid);
+    }
+    return ids;
+  };
+  StringList feature_set = PercolatorInfile::getStandardFeatureSet(2, 2);
+  feature_set.push_back("score");
+  feature_set.push_back("Peptide");
+  feature_set.push_back("Proteins");
+
+  struct Run
+  {
+    std::vector<double> values; // q-value, SVM score, PEP of each hit
+    std::string log;            // what went to std::cerr
+    Size section_writes = 0;    // writes to std::cerr from the return of enter to the leave
+    int omp_in_enter = 0, omp_in_leave = 0, omp_after = 0;
+    int threads_raised = 0;     // the threads of rescore() that section.raised got (0: not called)
+  };
+  // num_threads 2 (both runs train the fold chains), section.threads 0 or 4; std::cerr and std::cout to CountingStringBufs
+  auto run = [&](int section_threads, bool log_buffer)
+  {
+    Run r;
+    CountingStringBuf out, err;
+    std::streambuf* const old_out = std::cout.rdbuf(&out);
+    std::streambuf* const old_err = std::cerr.rdbuf(&err);
+    if (log_buffer) PercolatorLogBuffer::install();
+    {
+      PeptideIdentificationList ids = makeIds();
+      Percolator perc;
+      Param par = perc.getDefaults();
+      par.setValue("num_threads", 2);
+      perc.setParameters(par);
+      Size calls_at_enter = 0;
+      PercolatorSerialSection section;
+#ifdef _OPENMP
+      section.enter = [&]() { calls_at_enter = err.calls; r.omp_in_enter = omp_get_max_threads(); };
+      section.leave = [&]() { r.section_writes = err.calls - calls_at_enter; r.omp_in_leave = omp_get_max_threads(); };
+#else
+      section.enter = [&]() { calls_at_enter = err.calls; };
+      section.leave = [&]() { r.section_writes = err.calls - calls_at_enter; };
+#endif
+      section.threads = section_threads;
+      section.raised = [&](int threads) { r.threads_raised = threads; };
+      perc.setSerialSection(section);
+      perc.rescorePSMs(ids, feature_set, "trypsin", 2, 2, "q-value");
+      for (const PeptideIdentification& pid : ids)
+      {
+        const PeptideHit& hit = pid.getHits()[0];
+        r.values.push_back(double(hit.getMetaValue("MS:1001491")));
+        r.values.push_back(double(hit.getMetaValue("MS:1001492")));
+        r.values.push_back(double(hit.getMetaValue("MS:1001493")));
+      }
+    }
+#ifdef _OPENMP
+    r.omp_after = omp_get_max_threads();
+#endif
+    if (log_buffer) PercolatorLogBuffer::uninstall();
+    r.log = err.str();
+    std::cout.rdbuf(old_out);
+    std::cerr.rdbuf(old_err);
+    return r;
+  };
+  const Run plain = run(0, false);
+  const Run raised = run(4, true);
+  TEST_EQUAL(plain.values.size(), 1800)
+  TEST_EQUAL(raised.values == plain.values, true)
+  TEST_EQUAL(raised.log == plain.log, true)
+  TEST_EQUAL(plain.log.find("Found ") != std::string::npos, true) // (Percolator's log of the section)
+  // with the buffer, the calling thread's writes of the section are kept and written after the leave (only the writes
+  // of other threads, e.g. an OpenMP worker of the core, go out in the section)
+  STATUS("section writes: " << raised.section_writes << " with the buffer, " << plain.section_writes << " without")
+  TEST_EQUAL(plain.section_writes > 1, true)
+  TEST_EQUAL(raised.section_writes < plain.section_writes, true)
+  // rescore() ran on the raised threads (where the OpenMP runtime keeps a number per thread), the plain run not raised
+#ifdef _OPENMP
+  TEST_EQUAL(raised.threads_raised, SysInfo::ompThreadCountIsGlobal() ? 0 : 4)
+#else
+  TEST_EQUAL(raised.threads_raised, 0)
+#endif
+  TEST_EQUAL(plain.threads_raised, 0)
+  // the threads restored before the leave
+  TEST_EQUAL(raised.omp_in_leave, raised.omp_in_enter)
+  TEST_EQUAL(raised.omp_after, raised.omp_in_enter)
+  TEST_EQUAL(plain.omp_in_leave, plain.omp_in_enter)
 }
 END_SECTION
 

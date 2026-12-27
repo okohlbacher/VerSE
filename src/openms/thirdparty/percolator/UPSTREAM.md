@@ -193,6 +193,15 @@ All patches are `git diff` style (a/b/ prefixes, applied with -p1) on the whitel
   PSMs, 30 features, 3 interleaved repetitions on 4 cores): with OpenMS' defaults 16-17% less time
   than the loop at 4 threads on 1,000,000 PSMs and 37% on 100,000; in other configurations 7-29% at 4
   threads and 11-17% at 2; from 1 to 4 threads 2.5-2.9x instead of 2.1-2.7x.
+- `patches/08-svm-rows-in-place.patch` — with `setSvmRowsInPlace`, `appendTrainingRows`
+  requests no feature rows ahead: it stores their pointers and does not read them (prefetches change no value).
+  A comment at `setSvmRowsInPlace`: the solvers here read the n - 1 features of a row, so OpenMS' wrapper trains
+  on the pool's rows of n - 1 values in place (with TRON; the class tests of `CrossValidation::setSvmRowsInPlace`
+  pin the weights).
+- `patches/09-thread-state.patch` — `PseudoRandom::threadState`: the calling
+  thread draws from a generator of its own (thread_local) instead of the process's while it is set;
+  `DataSet::keepFeatureNames`: `resetFeatureNames()` does nothing while it is set. OpenMS' wrapper sets both only
+  for the cores of several serial sections at once (`Percolator.cpp`, `CoreShare_`); unset, the code is upstream's.
 
 Deliberate difference from the executable outside the patches (OpenMS wrapper, `Percolator.cpp`): with
 `train_fdr` 0 the wrapper uses `test_fdr` also in the passes after a capped training (the `-N` second pass,

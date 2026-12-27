@@ -12,8 +12,10 @@
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
+#include <utility>
 
 #include <OpenMS/METADATA/MetaInfoRegistry.h>
+#include <OpenMS/METADATA/MetaInfo.h>
 
 using namespace std;
 
@@ -130,6 +132,35 @@ namespace OpenMS
       catch (...)
       {
       }
+    }
+
+    // ProSE's registry guard (Internal::metaNameCounts()), for MetaInfo's registry: the index its next name gets, and the
+    // names registered there by threads while they counted them; guarded by registryMutex(). Not members, so that the
+    // header stays as it is. The global registry is never assigned, so its first index is the constructor's. The flag is
+    // per thread: names that OpenMP workers register for a counting thread are not counted (the guard may fire needlessly,
+    // never too seldom).
+    UInt global_next_index = 1024;
+    UInt counted_names = 0;
+    thread_local bool count_names = false;
+  }
+
+  namespace Internal
+  {
+    // (declared for ProSE in ProSEImpl.h)
+    bool countMetaNamesOfThread(bool on);
+    std::pair<UInt, UInt> metaNameCounts();
+
+    bool countMetaNamesOfThread(bool on)
+    {
+      const bool was = count_names;
+      count_names = on;
+      return was;
+    }
+
+    std::pair<UInt, UInt> metaNameCounts()
+    {
+      std::shared_lock<std::shared_mutex> lock(registryMutex());
+      return {global_next_index, counted_names};
     }
   }
 
@@ -285,6 +316,11 @@ namespace OpenMS
     }
     names_version.value.fetch_add(1, std::memory_order_acq_rel); // (the caches' unregistered names are void)
     remember(this, name, next_index_);
+    if (this == &MetaInfo::registry())
+    {
+      global_next_index = next_index_ + 1;
+      if (count_names) { ++counted_names; }
+    }
     return next_index_++;
   }
 

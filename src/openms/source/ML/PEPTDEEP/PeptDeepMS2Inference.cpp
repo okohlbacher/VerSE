@@ -32,7 +32,7 @@ namespace {
 namespace OpenMS {
 
 PeptDeepMS2Inference::PeptDeepMS2Inference(const std::string& model_path, int threads, size_t batch_size)
-    : model_(model_path, threads), batch_size_(batch_size), threads_(std::max(1, threads))
+    : model_(model_path, threads), batch_size_(batch_size)
 {
   if (batch_size_ == 0)
   {
@@ -193,7 +193,7 @@ std::vector<MSSpectrum> PeptDeepMS2Inference::predictSpectra(
     // decode the peptides side by side, with as many threads as the model runs (the constructor's threads)
     std::vector<MSSpectrum> spectra(peptides.size());
     std::exception_ptr failure; // exceptions must not leave the parallel region
-#pragma omp parallel for schedule(dynamic, 64) num_threads(threads_)
+#pragma omp parallel for schedule(dynamic, 64) num_threads(model_.threads())
     for (SignedSize i = 0; i < static_cast<SignedSize>(peptides.size()); ++i)
     {
         try

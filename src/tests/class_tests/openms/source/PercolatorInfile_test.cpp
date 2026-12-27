@@ -865,12 +865,12 @@ START_SECTION((static Size buildFeatureMatrix(const PeptideIdentificationList& p
 }
 END_SECTION
 
-START_SECTION((static void refreshPinMetaValues(PeptideIdentificationList& peptide_ids, const std::string& enz, int min_charge, int max_charge)))
+START_SECTION((static Size refreshPinMetaValues(PeptideIdentificationList& peptide_ids, const std::string& enz, int min_charge, int max_charge)))
 {
   // as stamping: an input meta value under a PIN column name gets its PIN value; no other meta value is added
   const PeptideIdentificationList pids = makeMatrixInput();
   PeptideIdentificationList refreshed = pids;
-  PercolatorInfile::refreshPinMetaValues(refreshed, "trypsin", 2, 3);
+  const Size written = PercolatorInfile::refreshPinMetaValues(refreshed, "trypsin", 2, 3);
   PeptideIdentificationList stamped = pids;
   PercolatorInfile::PinFeatureMetaValueMap added;
   PercolatorInfile::stampPinFeaturesOnHits(stamped, "trypsin", 2, 3, added);
@@ -881,6 +881,29 @@ START_SECTION((static void refreshPinMetaValues(PeptideIdentificationList& pepti
   TEST_EQUAL(refreshed == stamped, true)
   TEST_EQUAL(refreshed == pids, false)
   TEST_EQUAL(static_cast<double>(refreshed[3].getHits()[0].getMetaValue("score")), refreshed[3].getHits()[0].getScore())
+
+  // the number of values set: here, those that changed (a hit that is not stamped keeps its own; CalcMass is read);
+  // 0, and nothing changed, if no hit carries a PIN column
+  Size changed = 0;
+  PeptideIdentificationList plain = pids;
+  for (Size i = 0; i < pids.size(); ++i)
+  {
+    for (Size j = 0; j < pids[i].getHits().size(); ++j)
+    {
+      for (const std::string& column : PercolatorInfile::getPinColumnNames(2, 3))
+      {
+        const PeptideHit& hit = pids[i].getHits()[j];
+        if (column == "CalcMass" || !hit.metaValueExists(column)) continue;
+        changed += hit.getMetaValue(column) != refreshed[i].getHits()[j].getMetaValue(column);
+        plain[i].getHits()[j].removeMetaValue(column);
+      }
+    }
+  }
+  TEST_EQUAL(changed > 0, true)
+  TEST_EQUAL(written, changed)
+  const PeptideIdentificationList before = plain;
+  TEST_EQUAL(PercolatorInfile::refreshPinMetaValues(plain, "trypsin", 2, 3), 0)
+  TEST_EQUAL(plain == before, true)
 }
 END_SECTION
 

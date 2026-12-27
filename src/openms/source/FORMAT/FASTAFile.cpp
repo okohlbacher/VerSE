@@ -29,6 +29,7 @@ namespace OpenMS
     {
       const int c = sb->sbumpc();
       if (c == '\n' && line_ != 0) ++line_;
+      if (c != std::streambuf::traits_type::eof()) ++pos_;
       return c;
     };
 
@@ -40,7 +41,7 @@ namespace OpenMS
     }
 
     entry_line_ = line_;
-    entry_offset_ = infile_.tellg();
+    entry_offset_ = std::streampos(pos_);
     c = next();
     if (c != '>')
     {
@@ -177,9 +178,11 @@ namespace OpenMS
     {
       char bom[3] = {0, 0, 0};
       const std::streamsize n = sb->sgetn(bom, 3);
+      pos_ = 3;
       if (!(n == 3 && bom[0] == '\xEF' && bom[1] == '\xBB' && bom[2] == '\xBF'))
       {
         sb->pubseekpos(0, std::ios::in);
+        pos_ = 0;
       }
     }
     // Skip leading whitespace and PEFF headers
@@ -189,12 +192,13 @@ namespace OpenMS
       if (c == '#')
       { // through the stream buffer, as the rest: a last line without line break must not set eofbit (readNext()
         // would then report no error for a file without entries)
-        while ((c = sb->sbumpc()) != std::streambuf::traits_type::eof() && c != '\n') {}
-        if (c == '\n') ++line_;
+        while ((c = sb->sbumpc()) != std::streambuf::traits_type::eof() && c != '\n') { ++pos_; }
+        if (c == '\n') { ++line_; ++pos_; }
       }
       else if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
       {
         if (sb->sbumpc() == '\n') ++line_;
+        ++pos_;
       }
       else
       {
@@ -252,7 +256,8 @@ namespace OpenMS
   std::streampos FASTAFile::progressPosition_()
   {
     // after the last entry, eofbit is set and tellg() gives -1
-    return infile_.eof() ? fileSize_ : infile_.tellg();
+    if (infile_.eof()) return fileSize_;
+    return std::streampos(pos_);
   }
 
   bool FASTAFile::readNextWithProgress(FASTAEntry& protein)
@@ -271,7 +276,8 @@ namespace OpenMS
 
   std::streampos FASTAFile::position()
   {
-    return infile_.tellg();
+    // (as tellg(): -1 at the end of the file)
+    return infile_.fail() || infile_.eof() ? std::streampos(-1) : std::streampos(pos_);
   }
 
   bool FASTAFile::setPosition(const std::streampos &pos)
@@ -280,6 +286,7 @@ namespace OpenMS
     {
       infile_.clear(); // when end of file is reached, otherwise it gets -1
       infile_.seekg(pos);
+      pos_ = static_cast<std::streamoff>(pos);
       line_ = 0; // unknown: errors name the byte offset instead
       return true;
     }

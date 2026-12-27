@@ -23,6 +23,58 @@
 namespace OpenMS
 {
   /**
+    @brief The part of Percolator::rescorePSMs() that uses the process-wide state of the vendored Percolator, as a section
+    that the caller serialises across Percolator objects (Percolator::setSerialSection(); ProSE rescores several runs at
+    once, in file order).
+  */
+  struct PercolatorSerialSection
+  {
+    /// Called before rescore(): the feature matrix is built before it
+    std::function<void()> enter;
+    /// Called after rescore() and the release of the state it used (also if it throws): the write-back runs after it
+    std::function<void()> leave;
+    /// The meta value names of the PIN columns, which the feature matrix registers (PercolatorInfile::buildFeatureMatrix()),
+    /// appended here instead, in that order (also if it throws after them): the caller registers them in the section
+    StringList* pin_names = nullptr;
+    /// The OpenMP threads of rescore() in the section (> 0): num_threads and the calling thread's OpenMP threads from the
+    /// return of enter to the release of the state, then restored (the results do not depend on them, see the
+    /// reproducibility of Percolator); only where the OpenMP runtime keeps a number of threads per thread
+    /// (SysInfo::ompThreadCountIsGlobal()). 0 (the default): num_threads.
+    int threads = 0;
+    /// Called after enter, where rescore() runs on raised threads (threads > 0, see there), with the threads of its teams
+    /// (num_threads raised, at most this thread's OpenMP threads); not called where they are not raised
+    std::function<void(int)> raised;
+  };
+
+  /**
+    @brief The log lines of a serial section of Percolator (PercolatorSerialSection) in one write.
+
+    install() puts a forwarding stream buffer on std::cout and on std::cerr. Between begin() and end() of a thread, what
+    that thread writes to std::cout and std::cerr (the vendored Percolator logs to std::cerr, as does OPENMS_LOG_WARN)
+    is kept to that thread, and end() writes it, in order, one call per run of writes to one stream; the writes of other
+    threads pass. rescorePSMs() keeps the lines of its serial section (from the return of enter to after the leave), so
+    the lines of sections that run at once do not interleave. Without install() (the default) nothing is kept.
+
+    C stdio and direct writes to file descriptors 1 and 2 bypass it and are not ordered with the kept writes
+    (in the core: the three std::fprintf(stderr) of the vendored ssl.cpp, TRON only: an unknown OPENMS_TRON_ISA, a failed
+    kernel self-check, lambda <= 0; TRON's own output to stdout is silenced); a failed write of the kept bytes (a short
+    write, e.g. EPIPE) does not set std::cerr's badbit.
+  */
+  class OPENMS_DLLAPI PercolatorLogBuffer
+  {
+  public:
+    /// Installs the buffer; false if it is installed already. Replacing the stream buffers of std::cout and std::cerr is
+    /// not thread-safe: call it where no other thread writes to them, e.g. at the start of a tool.
+    static bool install();
+    /// Writes what is kept and restores the stream buffers of std::cout and std::cerr (where install() may be called)
+    static void uninstall();
+    /// The calling thread's writes to std::cout and std::cerr are kept until its end(); false (nothing kept): not installed
+    static bool begin() noexcept;
+    /// Writes what the calling thread kept and ends its begin() (nothing if it did not begin)
+    static void end() noexcept;
+  };
+
+  /**
     @brief In-process Percolator: semi-supervised target/decoy rescoring with q-values + PEPs.
 
     Wraps a vendored subset of Percolator (training and posterior estimation).
@@ -67,7 +119,9 @@ namespace OpenMS
     SanityCheck::initDefaultDir*, etc.) that are reset at the start of
     each rescore() / train() / score() call. Concurrent calls across
     *different instances* therefore also race on these globals; serialize
-    at the call site if parallelism is required.
+    at the call site if parallelism is required. The exception are
+    rescorePSMs() calls with a serial section (setSerialSection()), which
+    share that state and may run at once.
 
     @section reproducibility Reproducibility
     Results are reproducible given the same seed, parameters and input
@@ -223,6 +277,9 @@ namespace OpenMS
       CalcMass is not a training feature (the executable reads it as metadata; it goes into calc_masses), unless
       @p calc_mass_feature (parameter 'calc_mass_feature', the in-process training before OpenMS #10717).
 
+      With @p pin_names, the names of the PIN columns are appended there instead of registered (see
+      PercolatorInfile::buildFeatureMatrix()).
+
       @throws Exception::MissingInformation if @p feature_set has no numeric feature or no hit could be turned into
               a feature row
       @throws Exception::InvalidValue for a feature without a finite numeric value or an unknown target/decoy value
@@ -234,7 +291,8 @@ namespace OpenMS
                                      int max_charge,
                                      RescoreInput& input,
                                      PSMRowLocations& rows,
-                                     bool calc_mass_feature = false);
+                                     bool calc_mass_feature = false,
+                                     StringList* pin_names = nullptr);
 
     /// Scores the feature rows that rescorePSMs() built, in place of rescore(): one score, q-value and PEP per row
     using PSMScorer = std::function<RescoreOutput(const RescoreInput&, const PSMRowLocations&)>;
@@ -262,11 +320,30 @@ namespace OpenMS
                                bool best_hit_only = false);
 
     /**
+      @brief Calls @p section around the part of rescorePSMs() that uses process-wide state (see the thread safety above)
+
+      With section.enter set, rescorePSMs() without a scorer and with algorithm 'percolator' builds the feature matrix,
+      calls section.enter, runs rescore(input), releases that state (as the destructor did, which then leaves it alone)
+      and calls section.leave (also if rescore() throws), then writes the results back; the names of the PIN columns go
+      to section.pin_names instead of the registry. rescore() runs on section.threads threads (if > 0), and what the
+      calling thread writes from the enter is written after the leave (if PercolatorLogBuffer is installed). The
+      rescore() calls of several sections may run at once: the first sets the vendored code's settings and feature
+      names, which the others share (with other feature names, a section waits until none runs), and each draws from
+      its own random number generator. An empty section (the default): as before.
+    */
+    void setSerialSection(PercolatorSerialSection section);
+
+    /**
       @brief Train a model on search engine PSMs (the .pin features of rescorePSMs()), for scorePSMs() on other PSMs.
 
       Builds the rows as rescorePSMs() does (buildPSMRescoreInput(); a hit's meta values under the name of a PIN column
       get their PIN values, as in rescorePSMs()) and calls train() on all of them (subsetting, e.g. to a training cap,
       is the caller's). The PSMs are not changed otherwise.
+
+      @param[out] rows If not nullptr: the feature rows the model was trained on, for scorePSMs() with these PSMs as
+                       its reference, which then does not build them again (500,000 PSMs: 0.1 s). Left without rows if
+                       a PSM carried a PIN column as a meta value: this call set it to its PIN value, so the rows of
+                       the PSMs may be others now.
 
       @throws Exception::MissingInformation as rescorePSMs()
       @throws Exception::InvalidValue if training fails
@@ -275,7 +352,8 @@ namespace OpenMS
                               const StringList& feature_set,
                               const std::string& enzyme,
                               int min_charge,
-                              int max_charge);
+                              int max_charge,
+                              RescoreInput* rows = nullptr);
 
     /**
       @brief Rescore PSMs with a model trained on other PSMs (trainPSMs()), on the scale of those (@p reference_ids,
@@ -286,6 +364,10 @@ namespace OpenMS
       the hits as rescorePSMs() writes them (meta values percolator_score/q_value/pep and MS:1001492/1/3, main score
       by @p score_type). Every hit with all features is scored: no target-decoy competition among @p peptide_ids.
       @p reference_ids is not changed.
+
+      @param[in] reference_rows The feature rows of @p reference_ids, as trainPSMs() of this object gave them for these
+                                PSMs with the same @p feature_set, @p enzyme and charges, the PSMs unchanged since.
+                                nullptr or without rows: they are built here.
 
       @return The number of rescored hits
       @throws Exception::MissingInformation as rescorePSMs(), for either list
@@ -298,7 +380,8 @@ namespace OpenMS
                    const std::string& enzyme,
                    int min_charge,
                    int max_charge,
-                   const std::string& score_type = "q-value");
+                   const std::string& score_type = "q-value",
+                   const RescoreInput* reference_rows = nullptr);
 
     /**
       @brief SVM weights trained in the last rescore()/train() call.

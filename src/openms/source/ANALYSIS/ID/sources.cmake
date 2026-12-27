@@ -51,5 +51,8 @@ endforeach(i)
 ### pass source file list to the upper instance
 set(OpenMS_sources ${OpenMS_sources} ${sources})
 
+### private (non-installed) headers of this directory that every build uses
+list(APPEND OpenMS_private_headers ${directory}/GPU/CandidateScorer.h)
+
 ### source group definition
 source_group("Source Files\\ANALYSIS\\ID" FILES ${sources})

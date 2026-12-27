@@ -6,10 +6,12 @@ set(sources_list
 ProSEAlgorithm.cpp
 ProSEHits.cpp
 ProSELoading.cpp
+ProSEParts.cpp
 ProSEPooling.cpp
 ProSEProteins.cpp
 ProSEReport.cpp
 ProSERescoring.cpp
+ProSEResources.cpp
 ProSEScoring.cpp
 ProSESpectra.cpp
 )
@@ -24,7 +26,7 @@ endforeach(i)
 set(OpenMS_sources ${OpenMS_sources} ${sources})
 
 ### private (non-installed) headers of this directory
-list(APPEND OpenMS_private_headers ${directory}/ProSEImpl.h)
+list(APPEND OpenMS_private_headers ${directory}/OmpRootThread.h ${directory}/ProSEImpl.h)
 
 ### source group definition
 source_group("Source Files\\ANALYSIS\\ID\\PROSE" FILES ${sources})

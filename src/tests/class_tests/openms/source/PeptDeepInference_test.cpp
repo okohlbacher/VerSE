@@ -3,6 +3,7 @@
 
 #include <OpenMS/CONCEPT/ClassTest.h>
 #include <OpenMS/test_config.h>
+#include <OpenMS/ML/ONNX/ONNXPredictorBase.h>
 #include <OpenMS/ML/PEPTDEEP/PeptDeepCCSInference.h>
 #include <OpenMS/ML/PEPTDEEP/PeptDeepRTInference.h>
 #include <OpenMS/ML/PEPTDEEP/PeptDeepMS2Inference.h>
@@ -15,6 +16,7 @@
 #include <OpenMS/KERNEL/MSSpectrum.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <fstream>
 #include <map>
@@ -22,7 +24,12 @@
 #include <stdexcept>
 #include <sstream>
 #include <string_view>
+#include <thread>
 #include <tuple>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 using namespace OpenMS;
 using namespace std;
@@ -456,6 +463,77 @@ START_SECTION(PeptDeepCCSInference ONNX parity with AlphaPeptDeep Python predict
         STATUS("Maximum absolute CCS prediction error: " << max_abs_error);
         TEST_EQUAL(max_abs_error < 1e-3f, true);
     }
+END_SECTION
+
+START_SECTION([EXTRA] ONNXPredictorBase: threads() and forEachBatch() of several calling threads)
+{
+    // The constructor's threads, at least 1; with 0, those of the calling thread at each call: threads that share a
+    // predictor (the files of a ProSE search) then each run their batches on their own OpenMP threads.
+    const ONNXPredictorBase fixed(rt_model, 3), least(rt_model, -2), callers(rt_model, 0);
+    TEST_EQUAL(fixed.threads(), 3)
+    TEST_EQUAL(least.threads(), 1)
+#ifdef _OPENMP
+    const int threads_before = omp_get_max_threads();
+    omp_set_num_threads(2);
+    TEST_EQUAL(callers.threads(), 2)
+    TEST_EQUAL(fixed.threads(), 3)
+    int in_thread = 0;
+    std::thread other([&]() { omp_set_num_threads(5); in_thread = callers.threads(); });
+    other.join();
+    TEST_EQUAL(in_thread, 5)
+    TEST_EQUAL(callers.threads(), 2)
+#else
+    TEST_EQUAL(callers.threads(), 1)
+#endif
+
+    // The batches: the consecutive slices of each group; each runs once, also when two threads call at the same time and
+    // batches fail. The first exception is rethrown once all batches have run.
+    const vector<vector<size_t>> groups = {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, {10, 11, 12, 13, 14}, {}, {15}};
+    const auto run_all = [&](const ONNXPredictorBase& model, bool fail, vector<int>& seen, int& batches, int& largest, bool& thrown)
+    {
+        vector<atomic<int>> count(16);
+        atomic<int> runs{0}, most{0};
+        try
+        {
+            model.forEachBatch(groups, 4, [&](const size_t* indices, size_t n)
+            {
+                ++runs;
+                int m = most;
+                while (m < static_cast<int>(n) && !most.compare_exchange_weak(m, static_cast<int>(n))) {}
+                for (size_t j = 0; j < n; ++j) { ++count[indices[j]]; }
+                if (fail && (indices[0] == 4 || indices[0] == 10)) { throw Exception::InvalidValue(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, "batch", "failed"); }
+            });
+        }
+        catch (const Exception::InvalidValue&) { thrown = true; }
+        seen.assign(count.begin(), count.end());
+        batches = runs;
+        largest = most;
+    };
+    const vector<int> once(16, 1);
+    for (const ONNXPredictorBase* model : {&fixed, &least, &callers})
+    {
+        for (const bool fail : {false, true})
+        {
+            vector<int> seen_a, seen_b;
+            int batches_a = 0, batches_b = 0, largest_a = 0, largest_b = 0;
+            bool thrown_a = false, thrown_b = false;
+            std::thread second([&]() { run_all(*model, fail, seen_b, batches_b, largest_b, thrown_b); });
+            run_all(*model, fail, seen_a, batches_a, largest_a, thrown_a);
+            second.join();
+            TEST_EQUAL(seen_a == once, true)
+            TEST_EQUAL(seen_b == once, true)
+            TEST_EQUAL(batches_a, 6) // 4 + 4 + 2, 4 + 1, 1
+            TEST_EQUAL(batches_b, 6)
+            TEST_EQUAL(largest_a, 4)
+            TEST_EQUAL(largest_b, 4)
+            TEST_EQUAL(thrown_a, fail)
+            TEST_EQUAL(thrown_b, fail)
+        }
+    }
+#ifdef _OPENMP
+    omp_set_num_threads(threads_before);
+#endif
+}
 END_SECTION
 
 START_SECTION(PeptDeepMS2Inference)

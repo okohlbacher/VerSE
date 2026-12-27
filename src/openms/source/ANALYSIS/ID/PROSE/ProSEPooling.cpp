@@ -383,17 +383,28 @@ namespace OpenMS
     const auto hits_rescored = [rescored_hits](const PeptideIdentification& id) { return std::min(id.getHits().size(), rescored_hits); };
     const auto cut_to_rescored = [&](PeptideIdentificationList& ids) { if (rescore_top_hits_ > 0) keepTopHits_(ids, rescored_hits); };
 
-    // The precursor charges of the charge features: of all PSMs the model sees, for one feature set
+    // The precursor charges of the charge features: of all PSMs the model sees, for one feature set (in parallel over
+    // the files: one thread took 85 ms for the samples of 353 files, whose PSMs it reads for the first time)
     int min_charge = std::numeric_limits<int>::max(), max_charge = std::numeric_limits<int>::min();
-    for (Size i : searched)
-    {
-      for (const PeptideIdentification& id : mfres.per_file[i].pre_fdr_peptide_ids)
+#pragma omp parallel
+    { // (no reduction(min) and (max), which the OpenMP 2.0 of MSVC lacks)
+      int min_here = std::numeric_limits<int>::max(), max_here = std::numeric_limits<int>::min();
+#pragma omp for schedule(dynamic, 1) nowait
+      for (SignedSize s = 0; s < static_cast<SignedSize>(searched.size()); ++s)
       {
-        for (Size h = 0; h < hits_rescored(id); ++h)
+        for (const PeptideIdentification& id : mfres.per_file[searched[s]].pre_fdr_peptide_ids)
         {
-          min_charge = std::min(min_charge, id.getHits()[h].getCharge());
-          max_charge = std::max(max_charge, id.getHits()[h].getCharge());
+          for (Size h = 0; h < hits_rescored(id); ++h)
+          {
+            min_here = std::min(min_here, id.getHits()[h].getCharge());
+            max_here = std::max(max_here, id.getHits()[h].getCharge());
+          }
         }
+      }
+#pragma omp critical (ProSEPooling_charges)
+      {
+        min_charge = std::min(min_charge, min_here);
+        max_charge = std::max(max_charge, max_here);
       }
     }
     const ProteinIdentification& first_run = mfres.per_file[searched[0]].protein_ids[0];
@@ -421,19 +432,48 @@ namespace OpenMS
       // At most percolator:max_train_psms / (the input files) PSMs of each file (Percolator's rows: the hits it rescores),
       // reproducible random whole spectra (transferSample_(): a file rescored on its own kept only these, unless
       // setKeepPreFdrPsms(), see applyPsmFDR_())
+      // The samples of the files are taken on the OpenMP threads, one file per thread at a time, then moved together in
+      // file order (serial, it took about a second per group with pooled files). They are moved out of the files' copies,
+      // which finish() releases anyway, and copied only if these are to be returned (setKeepPreFdrPsms()). The training
+      // PSMs are not destroyed here but handed to the result (MultiFileSearchResult::rescoring_training).
       PeptideIdentificationList training;
       Size available = 0;
-      for (Size i : own)
       {
-        const PeptideIdentificationList& ids = mfres.per_file[i].pre_fdr_peptide_ids;
-        for (const PeptideIdentification& id : ids) { available += hits_rescored(id); }
-        for (Size r : transferSample_(ids, transferQuota_(), rescored_hits))
+        std::vector<PeptideIdentificationList> parts(own.size());
+        std::vector<Size> part_available(own.size(), 0);
+        std::vector<std::exception_ptr> errors(own.size());
+#pragma omp parallel for schedule(dynamic, 1)
+        for (SignedSize k = 0; k < static_cast<SignedSize>(own.size()); ++k)
         {
-          PeptideIdentification& copy = training.emplace_back(ids[r]);
-          copy.setMetaValue(Constants::UserParam::ID_MERGE_INDEX, static_cast<int>(i));
+          try
+          {
+            const Size i = own[k];
+            PeptideIdentificationList& ids = mfres.per_file[i].pre_fdr_peptide_ids;
+            for (const PeptideIdentification& id : ids) { part_available[k] += hits_rescored(id); }
+            const std::vector<Size> rows = transferSample_(ids, transferQuota_(), rescored_hits);
+            parts[k].reserve(rows.size());
+            for (Size r : rows)
+            {
+              PeptideIdentification& copy = keep_pre_fdr_psms_ ? parts[k].emplace_back(ids[r]) : parts[k].emplace_back(std::move(ids[r]));
+              copy.setMetaValue(Constants::UserParam::ID_MERGE_INDEX, static_cast<int>(i));
+            }
+            cut_to_rescored(parts[k]);
+          }
+          catch (...) { errors[k] = std::current_exception(); }
+        }
+        for (const std::exception_ptr& error : errors)
+        {
+          if (error) { std::rethrow_exception(error); }
+        }
+        Size rows = 0;
+        for (Size k = 0; k < own.size(); ++k) { available += part_available[k]; rows += parts[k].size(); }
+        training.reserve(rows);
+        for (Size k = 0; k < own.size(); ++k)
+        {
+          for (PeptideIdentification& id : parts[k]) { training.push_back(std::move(id)); }
+          parts[k] = PeptideIdentificationList();
         }
       }
-      cut_to_rescored(training);
       Size training_psms = 0;
       for (const PeptideIdentification& id : training) { training_psms += id.getHits().size(); }
       OPENMS_LOG_INFO << "[ProSE] Percolator could not rescore " << alone.size() << " of " << searched.size()
@@ -450,7 +490,8 @@ namespace OpenMS
       {
         Percolator perc;
         perc.setParameters(pp);
-        const PercolatorModel model = perc.trainPSMs(training, feature_set, enzyme, min_charge, max_charge);
+        RescoreInput training_rows; // for the scoring below, which then does not build them again
+        const PercolatorModel model = perc.trainPSMs(training, feature_set, enzyme, min_charge, max_charge, &training_rows);
         const std::string transferred = "its PSMs are scored with a model trained on the PSMs of the "
           + StringUtils::toStr(own.size()) + " input(s) that Percolator rescored on their own, on the scale of that "
           "model's training PSMs (their PEP at the same score); the q-values are those of target-decoy competition of "
@@ -474,7 +515,7 @@ namespace OpenMS
         // the best hit of each spectrum by the SVM score (the q-values of the training PSMs at a score have plateaus,
         // which would leave ties to the search engine's order); target-decoy competition follows in adopt()
         cut_to_rescored(ids);
-        perc.scorePSMs(ids, model, training, feature_set, enzyme, min_charge, max_charge, "svm");
+        perc.scorePSMs(ids, model, training, feature_set, enzyme, min_charge, max_charge, "svm", &training_rows);
         IDFilter::keepNBestHits(ids, 1);
         std::vector<PeptideIdentificationList> parts(mfres.per_file.size());
         for (Size k = 0; k < ids.size(); ++k) { parts[file_of[k]].push_back(std::move(ids[k])); }
@@ -491,6 +532,8 @@ namespace OpenMS
                         << "of the other files either (" << e.what() << "); they keep their previous scores."
                         << std::endl;
       }
+      // (freeing them here took 0.1 s for 500,000 PSMs: the owner of the result decides when)
+      mfres.rescoring_training = std::move(training);
       finish_all();
       return;
     }
@@ -587,7 +630,40 @@ namespace OpenMS
     }
     // Warn once for the pool, but preserve the warning on every input for machine-readable exports.
     if (mfres.pooled_psm_fdr && !scope_warning.empty()) { OPENMS_LOG_WARN << "[ProSE] " << scope_warning << std::endl; }
-    for (Size i : searched) { adopt(i, std::move(parts[i]), scope_warning, outcome.used_default_direction); }
+    // The files up to the first one with PSMs one after another: that one registers the names of the meta values, whose
+    // order is that of the output. The others set the same names, so they share the threads (one after another they
+    // took 0.5 s of this step's 1.4 s for ten files). Not in an open search: its modification analysis writes its
+    // files and its log in file order.
+    Size next = 0;
+    for (bool names_set = false; next < searched.size() && !names_set; ++next)
+    {
+      const Size i = searched[next];
+      names_set = !isOpenSearchMode_() && hasPSMs_(parts[i]);
+      adopt(i, std::move(parts[i]), scope_warning, outcome.used_default_direction);
+    }
+    std::vector<std::exception_ptr> errors(searched.size());
+    bool in_parallel = false; // (a single file left keeps the threads for the loops inside)
+#ifdef _OPENMP
+    in_parallel = searched.size() - next > 1 && omp_get_max_threads() > 1;
+#endif
+    const UInt names_before = Internal::metaNameCounts().first;
+#pragma omp parallel for schedule(dynamic, 1) if (in_parallel)
+    for (SignedSize k = static_cast<SignedSize>(next); k < static_cast<SignedSize>(searched.size()); ++k)
+    {
+      try { adopt(searched[k], std::move(parts[searched[k]]), scope_warning, outcome.used_default_direction); }
+      catch (...) { errors[k] = std::current_exception(); }
+    }
+    for (const std::exception_ptr& error : errors)
+    {
+      if (error) { std::rethrow_exception(error); }
+    }
+    // No test within one process sees the order of the names (the registry is the process's, and filled by then): if a
+    // file of the parallel part set a name that the files before it did not, the log says so.
+    if (in_parallel && Internal::metaNameCounts().first != names_before)
+    {
+      OPENMS_LOG_WARN << "[ProSE] Meta value names were registered while the files took their rescored PSMs in parallel: the order of "
+                      << "the UserParams in the output can differ from that of a run with one thread." << std::endl;
+    }
     finish_all();
   }
 

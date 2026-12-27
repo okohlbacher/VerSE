@@ -25,6 +25,7 @@
 #include <OpenMS/SYSTEM/File.h>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +38,7 @@
 #include <new>
 #include <sstream>
 #include <streambuf>
+#include <thread>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -156,10 +158,9 @@ namespace
     return slurp4b(path).find(needle) != std::string::npos;
   }
 
-  // exposes the block formatter of the parallel writer and the parallel reader
+  // exposes the parallel reader
   struct IdXMLFileBlockWriter : public IdXMLFile
   {
-    using IdXMLFile::formatBlock_;
     bool loadInParallel(const std::string& file, std::vector<ProteinIdentification>& p, PeptideIdentificationList& q, std::string& id)
     {
       p.clear(); q.clear(); file_ = file; prot_ids_ = &p; pep_ids_ = &q; document_id_ = &id;
@@ -200,18 +201,20 @@ namespace
     return !content.empty() && content.find("</IdXML>") == std::string::npos;
   }
 
-  // a stream buffer that cannot grow, as a std::stringbuf whose allocation fails
-  struct BadAllocStreamBuf : public std::streambuf
+  // a progress display that fails while the file is written
+  struct ThrowingProgress : public ProgressLogger::ProgressLoggerImpl
   {
-  protected:
-    int_type overflow(int_type) override { throw std::bad_alloc(); }
-  };
-
-  // a stream buffer that fails without throwing
-  struct FailingStreamBuf : public std::streambuf
-  {
-  protected:
-    int_type overflow(int_type) override { return traits_type::eof(); }
+    // ProgressLogger passes on one setProgress() per second: wait, so that the first one of store() arrives
+    void startProgress(const SignedSize, const SignedSize, const std::string&, const int) const override
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    }
+    void setProgress(const SignedSize, const int) const override
+    {
+      throw Exception::InvalidValue(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, "injected by the test", "");
+    }
+    SignedSize nextProgress() const override { return 0; }
+    void endProgress(const int, UInt64) const override {}
   };
 
 #if FAULT_INJECTION_TESTS
@@ -1162,26 +1165,6 @@ END_SECTION
 
 START_SECTION([EXTRA] store - a failing store() throws and says so; the partial file is left in place)
 {
-  // The block formatter of the parallel writer: a failure of the block's stream buffer propagates. Without exceptions on
-  // the stream, the std::bad_alloc would only set badbit and the partial block would be written as if complete.
-  const auto write_block = [](std::ostream& out) { out << "\t\t<PeptideIdentification score_type=\"score\" >\n" << 1.25 << '\n'; };
-  {
-    std::ostringstream formatted, direct;
-    IdXMLFileBlockWriter::formatBlock_(formatted, write_block);
-    write_block(direct);
-    TEST_EQUAL(formatted.str(), direct.str())
-  }
-  {
-    BadAllocStreamBuf buffer;
-    std::ostream out(&buffer);
-    TEST_EXCEPTION(std::bad_alloc, IdXMLFileBlockWriter::formatBlock_(out, write_block))
-  }
-  {
-    FailingStreamBuf buffer;
-    std::ostream out(&buffer);
-    TEST_EXCEPTION(std::ios_base::failure, IdXMLFileBlockWriter::formatBlock_(out, write_block))
-  }
-
   std::vector<ProteinIdentification> prots(1);
   prots[0].setIdentifier("runFail");
   prots[0].setDateTime(DateTime::now());
@@ -1313,6 +1296,36 @@ START_SECTION([EXTRA] store - a failing store() throws and says so; the partial 
 }
 END_SECTION
 
+START_SECTION([EXTRA] store - an error of the progress display while the blocks are written is raised)
+{
+  std::vector<ProteinIdentification> prots(1);
+  prots[0].setIdentifier("runProgress");
+  prots[0].setDateTime(DateTime::now());
+  PeptideIdentificationList peps(400); // several blocks of the parallel writer
+  for (PeptideIdentification& pep : peps)
+  {
+    pep.setIdentifier("runProgress");
+    pep.setScoreType("score");
+    pep.insertHit(PeptideHit(1.0, 0, 2, AASequence::fromString("PEPTIDER")));
+  }
+  std::string file_bad;
+  NEW_TMP_FILE(file_bad)
+#ifdef _OPENMP
+  const int max_threads = omp_get_max_threads();
+  omp_set_num_threads(4);
+#endif
+  IdXMLFile writer;
+  writer.setLogger(new ThrowingProgress);
+  const std::string message = messageOf<Exception::InvalidValue>([&] { writer.store(file_bad, prots, peps); });
+#ifdef _OPENMP
+  omp_set_num_threads(max_threads);
+#endif
+  TEST_TRUE(saysPartialFileRemains(message, file_bad))
+  TEST_TRUE(isPartialIdXML(file_bad))
+  std::remove(file_bad.c_str()); // partial, not to be validated
+}
+END_SECTION
+
 START_SECTION([EXTRA] store - an allocation failure anywhere in store() is raised and leaves the output in place)
 {
 #if FAULT_INJECTION_TESTS
@@ -1323,10 +1336,11 @@ START_SECTION([EXTRA] store - an allocation failure anywhere in store() is raise
   else
   {
     // Every allocation of the calling thread in store() fails once, one after the other. store() must raise the failure
-    // (the std::bad_alloc unchanged; an OpenMS exception with a message that names the file and says that a partial file
-    // may remain), and must not remove its output: once the output exists when the allocation fails (it existed before,
-    // or opening created it), it is left in place. A store() that completes (the failed allocation was handled, e.g. a
-    // nothrow allocation) writes the complete file.
+    // (the std::bad_alloc unchanged, or the std::ios_base::failure that a string stream of libc++ makes of it; an OpenMS
+    // exception with a message that names the file and says that a partial file may remain), and must not remove its
+    // output: once the output exists when the allocation fails (it existed before, or opening created it), it is left in
+    // place. A store() that completes (the failed allocation was handled, e.g. a nothrow allocation) writes the complete
+    // file.
     std::vector<ProteinIdentification> prots(1);
     prots[0].setIdentifier("runAlloc");
     prots[0].setDateTime(DateTime::now());
@@ -1339,9 +1353,12 @@ START_SECTION([EXTRA] store - an allocation failure anywhere in store() is raise
       peps[l].setHigherScoreBetter(true);
       peps[l].setRT(double(l));
       peps[l].setMZ(500.0 + double(l));
-      PeptideHit hit(double(l), 0, 2, AASequence::fromString("PEPTIDER"));
-      hit.addPeptideEvidence(PeptideEvidence("ACC_ALLOC", 0, 7, '-', '-'));
+      // the sequence and the list are longer than any short-string buffer: AASequence::toString() and
+      // DataValue::toString() format them in a stream, which must not cut off the text if its buffer cannot grow
+      PeptideHit hit(double(l), 0, 2, AASequence::fromString("PEPT(Phospho)IDERM(Oxidation)K"));
+      hit.addPeptideEvidence(PeptideEvidence("ACC_ALLOC", 0, 9, '-', '-'));
       hit.setMetaValue("alloc_test", std::string(64, 'x'));
+      hit.setMetaValue("alloc_test_list", DoubleList{1.5, 2.5, 3.25, 4.125, 5.0625, 6.03125, 7.5, 8.5});
       peps[l].insertHit(hit);
     }
     // longer than any short-string buffer, so that copying the name allocates. Not a NEW_TMP_FILE: the sweep leaves
@@ -1359,7 +1376,7 @@ START_SECTION([EXTRA] store - an allocation failure anywhere in store() is raise
         std::remove(file.c_str());
         if (existed) { std::ofstream(file) << previous; }
         open_test_file_seen = false;
-        bool threw = false, bad_alloc = false, openms_error = false;
+        bool threw = false, bad_alloc = false, stream_error = false, openms_error = false;
         std::string message;
         IdXMLFile writer; // constructed before arming: only the allocations of store() fail
         AllocFault::arm(n, &noteWhetherOpenTestFileExists, true); // notes whether the output exists, then fails
@@ -1376,6 +1393,10 @@ START_SECTION([EXTRA] store - an allocation failure anywhere in store() is raise
         {
           threw = bad_alloc = true;
         }
+        catch (const std::ios_base::failure&)
+        {
+          threw = stream_error = true;
+        }
         catch (...)
         {
           threw = true;
@@ -1383,7 +1404,7 @@ START_SECTION([EXTRA] store - an allocation failure anywhere in store() is raise
         const bool fired = AllocFault::fired;
         AllocFault::disarm();
         const bool exists = File::exists(file);
-        const bool ok = threw ? (bad_alloc || (openms_error && saysPartialFileRemains(message, file)))
+        const bool ok = threw ? (bad_alloc || stream_error || (openms_error && saysPartialFileRemains(message, file)))
                                   && (exists || !open_test_file_seen)
                               : exists && slurp4b(file) == complete;
         if (!ok && wrong++ == 0) first_wrong = n;
@@ -1396,7 +1417,8 @@ START_SECTION([EXTRA] store - an allocation failure anywhere in store() is raise
       STATUS("file existed before: " << existed << "; " << injected << " allocations failed one at a time, " << failed_stores
              << " stores threw (" << raised_bad_alloc << " the std::bad_alloc), " << left_in_place
              << " left the output in place, " << wrong
-             << " raised another error, an OpenMS error without the note, or removed the output (first at allocation "
+             << " raised another error, an OpenMS error without the note, removed the output, or completed without an "
+             << "error but with another file (first at allocation "
              << first_wrong << ")")
       TEST_TRUE(failed_stores > 0)
       TEST_TRUE(left_in_place > 0)

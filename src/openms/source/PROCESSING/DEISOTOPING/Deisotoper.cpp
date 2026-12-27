@@ -15,9 +15,12 @@
 #include <OpenMS/KERNEL/MSSpectrum.h>
 #include <OpenMS/KERNEL/StandardTypes.h>
 #include <OpenMS/MATH/MathFunctions.h>
+#include <OpenMS/SYSTEM/SIMDe.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 
 namespace OpenMS
 {
@@ -57,6 +60,90 @@ namespace
     else if (from > 0 && !(std::fabs(spec[from].getMZ() - mz) < std::fabs(spec[from - 1].getMZ() - mz))) { nearest = from - 1; }
     const double found_mz = spec[nearest].getMZ();
     return found_mz >= mz - tolerance && found_mz <= mz + tolerance ? static_cast<Int>(nearest) : -1;
+  }
+
+  // the working vectors of deisotopeAndSingleCharge(), kept per thread and reused from spectrum to spectrum
+  struct DeisotopingBuffers
+  {
+    std::vector<size_t> mono_isotopic_peak, extensions;
+    std::vector<int> features;
+    std::vector<double> mono_iso_peak_intensity;
+    std::vector<Size> iso_peak_count, select_idx;
+    std::vector<std::pair<double, Size>> moved; // the peaks converted to charge one: new m/z, index
+    std::vector<float> mz, intensity, width, spacing; // see markEnvelopeStarts()
+    std::vector<std::uint8_t> starts;
+  };
+
+  // The bit of a charge in the marks of markEnvelopeStarts() (the eighth and all higher charges share one)
+  std::uint8_t chargeBit(const int q, const int min_charge) { return static_cast<std::uint8_t>(1u << std::min(q - min_charge, 7)); }
+
+  // Marks (buffers.starts, a bit per charge) the peaks of a spectrum that sortedAndFinite() accepts which can be the
+  // monoisotopic peak of an envelope: those with a peak within the tolerance of their second isotope peak at a charge from min_charge to
+  // max_charge, not more intense than them if @p decreasing. All other peaks fail the first test of every charge. It is
+  // a superset, found in float with a margin for the rounding: the caller searches the marked peaks (about a tenth) in
+  // double. Each block of peaks is compared with its next, second next, ... neighbours until these are too far away:
+  // few steps, without searches and without branches on the peaks (by hand: GCC makes branches of the plain loops).
+  void markEnvelopeStarts(const MSSpectrum& spec, const double tolerance, const bool ppm, const int min_charge, const int max_charge,
+                          const bool decreasing, DeisotopingBuffers& buffers)
+  {
+    constexpr Size block = 8;
+    const Size n = spec.size();
+    // peaks at infinity after the last one: they end the comparisons of the last blocks (and give no hit: inf - inf is NaN)
+    buffers.mz.assign(n + 3 * block, std::numeric_limits<float>::infinity());
+    buffers.intensity.assign(n + 3 * block, 0.0f);
+    buffers.width.assign(n + block, 0.0f);
+    buffers.starts.assign(n + block, 0);
+    float* const mz = buffers.mz.data();
+    float* const intensity = buffers.intensity.data();
+    float* const width = buffers.width.data();
+    // the margin: the two m/z (at most about 1.1 apart) and their difference are rounded, by 2^-24 of the larger m/z each
+    const float relative = static_cast<float>((ppm ? tolerance * 1e-6 * (1.0 + 1e-6) : 0.0) + 4.8e-7);
+    const float absolute = static_cast<float>((ppm ? 0.0 : tolerance * (1.0 + 1e-6)) + 1e-6);
+    for (Size i = 0; i < n; ++i)
+    {
+      mz[i] = static_cast<float>(spec[i].getMZ());
+      intensity[i] = spec[i].getIntensity();
+      width[i] = std::fabs(mz[i]) * relative + absolute;
+    }
+    buffers.spacing.clear();
+    for (int q = min_charge; q <= max_charge; ++q) { buffers.spacing.push_back(static_cast<float>(Constants::C13C12_MASSDIFF_U / q)); }
+    // every peak is marked if the tolerance is so wide that a peak can be its own second isotope peak, and if the tolerance
+    // or an m/z is negative: the width above is that of the search in double only if neither is (a tolerance in ppm is
+    // one of the m/z with its sign there)
+    if (tolerance < 0.0 || mz[0] < 0.0f || !(std::max(width[0], width[n - 1]) < buffers.spacing.back()))
+    {
+      std::fill(buffers.starts.begin(), buffers.starts.end(), 255);
+      return;
+    }
+    const simde__m128 farthest = simde_mm_set1_ps(buffers.spacing.front());
+    const simde__m128 no_sign = simde_mm_castsi128_ps(simde_mm_set1_epi32(0x7fffffff));
+    const simde__m128 check = simde_mm_castsi128_ps(simde_mm_set1_epi32(decreasing ? -1 : 0));
+    for (Size begin = 0; begin < n; begin += block)
+    {
+      simde__m128 hit[2] = {simde_mm_setzero_ps(), simde_mm_setzero_ps()};
+      int near = 1;
+      for (Size k = 1; near != 0; ++k)
+      {
+        near = 0;
+        for (Size half = 0; half < 2; ++half)
+        {
+          const Size at = begin + 4 * half;
+          const simde__m128 within = simde_mm_loadu_ps(width + at);
+          const simde__m128 distance = simde_mm_sub_ps(simde_mm_loadu_ps(mz + at + k), simde_mm_loadu_ps(mz + at));
+          near |= simde_mm_movemask_ps(simde_mm_cmple_ps(simde_mm_sub_ps(distance, farthest), within));
+          // (false if one is NaN; not cmpngt: the bundled SIMDe makes it "less or equal")
+          const simde__m128 stronger = simde_mm_and_ps(simde_mm_cmpgt_ps(simde_mm_loadu_ps(intensity + at + k), simde_mm_loadu_ps(intensity + at)), check);
+          for (Size c = 0; c < buffers.spacing.size(); ++c)
+          {
+            const simde__m128 error = simde_mm_and_ps(simde_mm_sub_ps(distance, simde_mm_set1_ps(buffers.spacing[c])), no_sign);
+            const simde__m128 bit = simde_mm_castsi128_ps(simde_mm_set1_epi32(chargeBit(static_cast<int>(c), 0)));
+            hit[half] = simde_mm_or_ps(hit[half], simde_mm_andnot_ps(stronger, simde_mm_and_ps(simde_mm_cmple_ps(error, within), bit)));
+          }
+        }
+      }
+      const simde__m128i marks = simde_mm_packs_epi32(simde_mm_castps_si128(hit[0]), simde_mm_castps_si128(hit[1]));
+      simde_mm_storel_epi64(reinterpret_cast<simde__m128i*>(buffers.starts.data() + begin), simde_mm_packus_epi16(marks, marks));
+    }
   }
 }
 
@@ -454,14 +541,28 @@ void Deisotoper::deisotopeAndSingleCharge(MSSpectrum& spec,
   // during discovery phase, work on a constant reference (just to make sure we do not modify spec)
   const MSSpectrum& old_spectrum = spec;
 
+  // the buffers of a spectrum of more than 2^16 peaks are not kept (bounds the memory a thread holds on to)
+  static thread_local DeisotopingBuffers kept_buffers;
+  DeisotopingBuffers own_buffers;
+  DeisotopingBuffers& buffers = old_spectrum.size() <= 65536 ? kept_buffers : own_buffers;
+
   // determine charge seeds and extend them
-  std::vector<size_t> mono_isotopic_peak(old_spectrum.size(), 0);
-  std::vector<int> features(old_spectrum.size(), -1);
-  std::vector<double> mono_iso_peak_intensity(old_spectrum.size(), 0);
-  std::vector<Size> iso_peak_count(old_spectrum.size(), 1);
+  std::vector<size_t>& mono_isotopic_peak = buffers.mono_isotopic_peak;
+  mono_isotopic_peak.assign(old_spectrum.size(), 0);
+  std::vector<int>& features = buffers.features;
+  features.assign(old_spectrum.size(), -1);
+  std::vector<double>& mono_iso_peak_intensity = buffers.mono_iso_peak_intensity;
+  mono_iso_peak_intensity.assign(old_spectrum.size(), 0);
+  std::vector<Size>& iso_peak_count = buffers.iso_peak_count;
+  iso_peak_count.assign(old_spectrum.size(), 1);
   int feature_number = 0;
 
-  std::vector<size_t> extensions;
+  std::vector<size_t>& extensions = buffers.extensions;
+  if (sorted_and_finite)
+  {
+    markEnvelopeStarts(old_spectrum, fragment_tolerance, fragment_unit_ppm, min_charge, max_charge,
+                       use_decreasing_model && start_intensity_check <= 1, buffers);
+  }
 
   bool has_precursor_data(false);
   double precursor_mass(0);
@@ -482,10 +583,7 @@ void Deisotoper::deisotopeAndSingleCharge(MSSpectrum& spec,
   for (size_t current_peak = 0; current_peak != old_spectrum.size(); ++current_peak)
   {
     const double current_mz = old_spectrum[current_peak].getMZ();
-    if (add_up_intensity)
-    {
-      mono_iso_peak_intensity[current_peak] = old_spectrum[current_peak].getIntensity();
-    }
+    if (sorted_and_finite && !buffers.starts[current_peak]) { continue; } // no second isotope peak at any charge
 
     for (int q = max_charge; q >= min_charge; --q) // important: test charge hypothesis from high to low
     {
@@ -493,7 +591,8 @@ void Deisotoper::deisotopeAndSingleCharge(MSSpectrum& spec,
       // if extension larger then min_isopeaks possible:
       //   - save charge q in mono_isotopic_peak[]
       //   - annotate_charge all isotopic peaks with feature number
-      if (features[current_peak] == -1) // only process peaks which have no assigned feature number
+      // only process peaks which have no assigned feature number (and a second isotope peak at this charge)
+      if (features[current_peak] == -1 && (!sorted_and_finite || (buffers.starts[current_peak] & chargeBit(q, min_charge))))
       {
         bool has_min_isopeaks = true;
         const double tolerance_dalton = fragment_unit_ppm ? Math::ppmToMass(fragment_tolerance, current_mz) : fragment_tolerance;
@@ -546,98 +645,76 @@ void Deisotoper::deisotopeAndSingleCharge(MSSpectrum& spec,
         if (has_min_isopeaks)
         {
           mono_isotopic_peak[current_peak] = q;
-          for (unsigned int i = 0; i != extensions.size(); ++i)
+          // (used with add_up_intensity; it starts from the peak's own intensity, not from 0: the sum of zeros keeps its sign)
+          double envelope_intensity = old_spectrum[current_peak].getIntensity();
+          features[current_peak] = feature_number;
+          for (Size e = 1; e < extensions.size(); ++e)
           {
-            features[extensions[i]] = feature_number;
-            // monoisotopic peak intensity is already set above, add up the other intensities here
-            if (add_up_intensity && (i != 0))
-            {
-              mono_iso_peak_intensity[current_peak] += old_spectrum[extensions[i]].getIntensity();
-            }
+            features[extensions[e]] = feature_number;
+            envelope_intensity += old_spectrum[extensions[e]].getIntensity();
           }
+          mono_iso_peak_intensity[current_peak] = envelope_intensity;
           ++feature_number;
         }
       }
     }
   }
 
-  if (annotate_features)
-  { // assign feature indices without copy
-    spec.getIntegerDataArrays()[feature_number_dataarray_index].std::vector<Int>::swap(features);
-  }
-  
-  // apply changes, i.e. select the indices which should survive
-  std::vector<Size> select_idx;
+  // (copies: the buffers are reused)
+  const auto annotate = [&spec](Size array, const auto& values) { spec.getIntegerDataArrays()[array].std::vector<Int>::assign(values.begin(), values.end()); };
+  if (annotate_features) { annotate(feature_number_dataarray_index, features); } // assign feature indices
+  if (annotate_charge) { annotate(charge_index, mono_isotopic_peak); }
+  if (annotate_iso_peak_count) { annotate(iso_peak_count_index, iso_peak_count); }
 
+  // apply changes, i.e. select the indices which should survive
+  std::vector<Size>& select_idx = buffers.select_idx;
+  std::vector<std::pair<double, Size>>& moved = buffers.moved;
+  select_idx.resize(spec.size());
+  moved.clear();
+  Size kept = 0;
   for (size_t i = 0; i != spec.size(); ++i)
   {
-    Size z = mono_isotopic_peak[i];
-    if (annotate_charge)
+    const Size z = mono_isotopic_peak[i];
+    if (z == 0)
     {
-      spec.getIntegerDataArrays()[charge_index].push_back((int)z);
-    }
-    if (annotate_iso_peak_count)
-    {
-      spec.getIntegerDataArrays()[iso_peak_count_index].push_back((int)iso_peak_count[i]);
+      select_idx[kept] = i;
+      kept += (!keep_only_deisotoped && features[i] < 0) ? 1 : 0; // keep all unassigned peaks
+      continue;
     }
     if (add_up_intensity)
     {
       spec[i].setIntensity(mono_iso_peak_intensity[i]);
     }
-
-    if (!keep_only_deisotoped)
-    { // keep all unassigned peaks
-      if (features[i] < 0)
+    // convert mono-isotopic peak with charge assigned by deisotoping
+    if (make_single_charged && z > 1)
+    {
+      spec[i].setMZ(spec[i].getMZ() * z - (z - 1) * Constants::PROTON_MASS_U);
+      if (sorted_and_finite)
       {
-        select_idx.push_back(i);
+        moved.emplace_back(spec[i].getMZ(), i);
         continue;
       }
     }
-
-    if (z == 0)
-    {
-      continue;
-    }
-    // convert mono-isotopic peak with charge assigned by deisotoping
-    if (make_single_charged)
-    {
-      spec[i].setMZ(spec[i].getMZ() * z - (z - 1) * Constants::PROTON_MASS_U);
-    }
-    select_idx.push_back(i);
+    select_idx[kept++] = i;
   }
+  select_idx.resize(kept);
 
-  // The kept peaks in the order of spec.select(select_idx) followed by spec.sortByPosition() (a stable sort by m/z):
-  // the peaks of each charge (charge 0 and 1: unchanged m/z) are in ascending order of their m/z, as the conversion to
-  // charge one keeps the order (also for a converted m/z that overflows to infinity), so they are merged, a peak of the
-  // same m/z as one of another charge first if it came first in the spectrum.
-  if (sorted_and_finite && make_single_charged)
+  // The order of spec.select() followed by spec.sortByPosition() (a stable sort by m/z): the other peaks are in order
+  // already, so the few converted ones are sorted and merged in from the end (of peaks of the same m/z the one that came
+  // first in the spectrum first).
+  if (sorted_and_finite)
   {
-    std::vector<std::pair<Size, std::vector<Size>>> by_charge; // the kept peaks of each charge (1 for charge 0) that occurs
-    for (const Size i : select_idx)
+    std::sort(moved.begin(), moved.end());
+    Size rest = select_idx.size(), to = rest + moved.size();
+    select_idx.resize(to);
+    for (Size m = moved.size(); m > 0;)
     {
-      const Size z = std::max<Size>(mono_isotopic_peak[i], 1);
-      auto group = std::find_if(by_charge.begin(), by_charge.end(), [z](const auto& g) { return g.first == z; });
-      if (group == by_charge.end()) { group = by_charge.emplace(by_charge.end(), z, std::vector<Size>()); }
-      group->second.push_back(i);
+      const Size i = rest > 0 ? select_idx[rest - 1] : 0;
+      if (rest > 0 && std::make_pair(spec[i].getMZ(), i) > moved[m - 1]) { select_idx[--to] = i; --rest; }
+      else { select_idx[--to] = moved[--m].second; }
     }
-    std::vector<Size> next(by_charge.size(), 0);
-    for (Size& i : select_idx)
-    {
-      Size best = by_charge.size(); // the group whose next peak comes first
-      for (Size g = 0; g < by_charge.size(); ++g)
-      {
-        if (next[g] == by_charge[g].second.size()) { continue; }
-        if (best == by_charge.size())
-        {
-          best = g;
-          continue;
-        }
-        const Size candidate = by_charge[g].second[next[g]], current = by_charge[best].second[next[best]];
-        const double mz = spec[candidate].getMZ(), best_mz = spec[current].getMZ();
-        if (mz < best_mz || (mz == best_mz && candidate < current)) { best = g; }
-      }
-      i = by_charge[best].second[next[best]++];
-    }
+    // (select() puts the peaks into storage of their number: written in place, they kept the storage of all peaks of the
+    // spectrum, a sixth more than they need in an Astral run, for as long as the caller keeps the spectrum)
     spec.select(select_idx);
     return;
   }

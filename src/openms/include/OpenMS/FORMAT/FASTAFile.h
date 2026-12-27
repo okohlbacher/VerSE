@@ -194,6 +194,9 @@ namespace OpenMS
         Size line_{0};              ///< line of the next character read (1-based); 0: unknown, after setPosition()
         Size entry_line_{0};        ///< line of the entry read last (0: unknown)
         std::streampos entry_offset_{}; ///< byte offset of the entry read last
+        /// Byte offset of the next character read, counted by the reader: tellg() of libc++ (macOS) syncs the stream
+        /// buffer, i.e. a seek and a reread of the buffer per call
+        std::streamoff pos_{0};
         std::string error_;         ///< why readEntry_() failed
     };
 

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <bit>
 #include <set>
+#include <sstream>
 
 using namespace std;
 
@@ -415,6 +416,68 @@ namespace OpenMS::Internal
       }
       // the name is written as it is (as it always was); only the value is escaped
       os << "\" name=\"" << name << "\" value=\"" << val << "\"/>\n";
+    }
+
+    void XMLHandler::appendUserParamValue_(std::string& target, const std::string& tag_start, const std::string& name, const DataValue& d)
+    {
+      const auto append_start = [&](const char* type)
+      {
+        target += tag_start;
+        target += type;
+        target += "\" name=\"";
+        target += name;
+        target += "\" value=\"";
+      };
+      switch (d.valueType())
+      {
+        case DataValue::STRING_VALUE:
+        {
+          append_start("string");
+          const std::string& value = d; // (a copy, as the argument of writeXMLEscape() there)
+          appendXMLEscape(target, value);
+          break;
+        }
+        case DataValue::INT_VALUE: // StringUtils::toStr(d): the digits of the Int64
+          append_start("int");
+          StringUtils::appendToStr(static_cast<long long>(d), target);
+          break;
+        case DataValue::DOUBLE_VALUE: // StringUtils::toStr(d): StringUtils::toStr(double) (full precision)
+          append_start("float");
+          StringUtils::appendToStr(static_cast<double>(d), target);
+          break;
+        default:
+        {
+          // (a stream per list or empty value, which are rare)
+          std::ostringstream os;
+          os.exceptions(std::ios::badbit | std::ios::failbit); // a failure of its buffer propagates
+          writeUserParamValue_(os, tag_start, name, d);
+          target += std::move(os).str();
+          return;
+        }
+      }
+      target += "\"/>\n";
+    }
+
+    void XMLHandler::appendXMLEscape(std::string& target, const std::string_view to_escape)
+    {
+      Size done = 0; // to_escape[0, done) is appended
+      for (Size i = 0; i < to_escape.size(); ++i)
+      {
+        const char* replacement;
+        switch (to_escape[i])
+        {
+          case '&': replacement = "&amp;"; break;
+          case '>': replacement = "&gt;"; break;
+          case '"': replacement = "&quot;"; break;
+          case '<': replacement = "&lt;"; break;
+          case '\'': replacement = "&apos;"; break;
+          default: continue;
+        }
+        target.append(to_escape.data() + done, i - done);
+        target += replacement;
+        done = i + 1;
+      }
+      target.append(to_escape.data() + done, to_escape.size() - done);
     }
 
     std::string XMLHandler::writeXMLEscapeASCII(const std::string& to_escape)

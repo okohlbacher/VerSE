@@ -21,12 +21,15 @@ namespace OpenMS { namespace Internal { namespace Percolator {
 
 
 uint64_t PseudoRandom::seed_ = 1u;
+thread_local uint64_t PseudoRandom::threadSeed_ = 1u;  // OpenMS: threadState
+thread_local bool PseudoRandom::threadOn_ = false;
 
 // Park–Miller random number generator
 // from wikipedia
 unsigned long PseudoRandom::lcg_rand() {
-  seed_ = (seed_ * 279470273u) % 4294967291u;
-  return seed_;
+  uint64_t& seed = state();  // OpenMS: threadState
+  seed = (seed * 279470273u) % 4294967291u;
+  return seed;
 }
 
 // Generates a random double between 0 and 1

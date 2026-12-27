@@ -7,21 +7,25 @@
 // --------------------------------------------------------------------------
 
 #include <OpenMS/ANALYSIS/ID/PROSE/ProSEAlgorithm.h>
+#include <OpenMS/ANALYSIS/ID/PROSE/ProSEResources.h>
 #include "ProSEImpl.h"
+#include "../GPU/CandidateScorer.h"
 
 #include <OpenMS/ANALYSIS/ID/CoIsolationDetector.h>
 #include <OpenMS/ANALYSIS/ID/FragmentIndex.h>
-#include <OpenMS/ANALYSIS/ID/PeptideIndexing.h>
 #include <OpenMS/ANALYSIS/ID/HyperScore.h>
 #include <OpenMS/ANALYSIS/OPENSWATH/MRMDecoy.h>
 #include <OpenMS/CHEMISTRY/DecoyGenerator.h>
 #include <OpenMS/CHEMISTRY/ProteaseDB.h>
 #include <OpenMS/CHEMISTRY/ProteaseDigestion.h>
+#include <OpenMS/CHEMISTRY/Residue.h>
+#include <OpenMS/CHEMISTRY/ResidueDB.h>
 #include <OpenMS/CHEMISTRY/TheoreticalSpectrumGenerator.h>
 #include <OpenMS/CONCEPT/Constants.h>
 #include <OpenMS/DATASTRUCTURES/Param.h>
 #include <OpenMS/DATASTRUCTURES/FASTAContainer.h>
 #include <OpenMS/FORMAT/FASTAFile.h>
+#include <OpenMS/FORMAT/FileHandler.h>
 #include <OpenMS/CONCEPT/LogStream.h>
 #include <OpenMS/METADATA/PeptideIdentificationList.h>
 #include <OpenMS/METADATA/ProteinIdentification.h>
@@ -30,14 +34,20 @@
 #include <OpenMS/KERNEL/Peak1D.h>
 #include <OpenMS/KERNEL/StandardTypes.h>
 #include <OpenMS/MATH/MathFunctions.h>
+#include <OpenMS/SYSTEM/PathUtils.h>
+#include <OpenMS/SYSTEM/StopWatch.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -47,6 +57,9 @@
 
 #ifdef _OPENMP
   #include <omp.h>
+#endif
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+  #include <intrin.h> // _mm_prefetch (prefetchForRead)
 #endif
 
 using namespace std;
@@ -87,6 +100,7 @@ namespace OpenMS
     // peaks: on sparse low-input spectra such candidates, which match few scored peaks, are mostly wrong (on a 250 pg
     // Astral run, accepting them as well gave 1,067 PSMs at 1% FDR instead of 1,337).
     p.setValue("fragment:min_matched_ions", 1);
+    if (without_gpu_) { p.setValue("gpu", "off"); }
     return p;
   }
 
@@ -218,11 +232,73 @@ namespace OpenMS
       }
       return {false, "?", true};
     }
+
+    // Whether all entries have different accessions: in parallel, each thread checks those of its share of the hash values
+    bool distinctAccessions(const std::vector<FASTAFile::FASTAEntry>& db)
+    {
+      std::vector<size_t> hashes(db.size());
+#pragma omp parallel for schedule(static) if (db.size() >= 4096)
+      for (SignedSize i = 0; i < static_cast<SignedSize>(db.size()); ++i)
+      {
+        hashes[static_cast<size_t>(i)] = std::hash<std::string_view>()(db[static_cast<size_t>(i)].identifier);
+      }
+      bool distinct = true;
+#pragma omp parallel if (db.size() >= 4096) reduction(&&: distinct)
+      {
+#ifdef _OPENMP
+        const size_t threads = static_cast<size_t>(omp_get_num_threads()), thread = static_cast<size_t>(omp_get_thread_num());
+#else
+        const size_t threads = 1, thread = 0;
+#endif
+        std::unordered_set<std::string_view> seen;
+        seen.reserve(db.size() / threads + 16);
+        for (size_t i = 0; i < db.size() && distinct; ++i)
+        {
+          if (hashes[i] % threads == thread && !seen.emplace(db[i].identifier).second) { distinct = false; }
+        }
+      }
+      return distinct;
+    }
+
+    // The residue letters that AASequence::fromString() reads as an unmodified residue whose one-letter code is the
+    // letter itself (every letter of ResidueDB): toString() and toUnmodifiedString() write a sequence of them unchanged.
+    std::array<bool, 256> roundTripLetters()
+    {
+      std::array<bool, 256> letters{};
+      for (int c = 'A'; c <= 'Z'; ++c)
+      {
+        const Residue* r = ResidueDB::getInstance()->getResidue(static_cast<unsigned char>(c));
+        letters[c] = r != nullptr && !r->isModified() && r->getOneLetterCode() == std::string(1, static_cast<char>(c));
+      }
+      return letters;
+    }
+
+    // DecoyGenerator::reversePeptides(AASequence::fromString(protein), enzyme).toString() for a @p protein of
+    // roundTripLetters(), on the string: the products of @p digestor (the enzyme without missed cleavages, fully specific,
+    // as DecoyGenerator digests; digestUnmodified() gives the products of ProteaseDigestion::digest()), each reversed
+    // except its last residue (the last product entirely), concatenated. Without @p digestor reverseProtein(): reversed.
+    std::string reverseDecoy(std::string_view protein, const ProteaseDigestion* digestor, std::vector<std::pair<Size, Size>>& spans)
+    {
+      if (digestor == nullptr) { return std::string(protein.rbegin(), protein.rend()); }
+      digestor->digestUnmodified(protein, spans, 1, 0);
+      if (spans.empty()) { return std::string(protein); }
+      std::string decoy;
+      decoy.reserve(protein.size());
+      for (Size i = 0; i < spans.size(); ++i)
+      {
+        const Size at = decoy.size();
+        decoy.append(protein.substr(spans[i].first, spans[i].second));
+        std::reverse(decoy.begin() + at, i + 1 == spans.size() ? decoy.end() : decoy.end() - 1);
+      }
+      return decoy;
+    }
   }
 
   // static
   Size ProSEAlgorithm::removeDuplicateProteins(std::vector<FASTAFile::FASTAEntry>& db, const std::string& source)
   {
+    // (usually every accession is new: then nothing to do)
+    if (distinctAccessions(db)) { return 0; }
     // accession -> position of its first entry; the entries are compared by their sequences
     std::unordered_map<std::string_view, Size> first;
     first.reserve(db.size());
@@ -439,6 +515,7 @@ namespace OpenMS
       for (const unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
       h ^= static_cast<unsigned char>('\n'); h *= 1099511628211ULL;
     }
+
   }
 
   // Build the searched database according to @p strategy: optionally strip
@@ -522,7 +599,13 @@ namespace OpenMS
             (is_decoy ? decoys : targets) += 1;
             (is_decoy ? decoys_with_met : targets_with_met) += (sequence.size() > 1 && sequence[0] == 'M') ? 1 : 0;
           }
-          if (&*kept != &e) { *kept = std::move(e); }
+          if (&*kept != &e)
+          {
+            // (FASTAEntry has no move assignment: assigning a moved entry would copy its three strings)
+            kept->identifier = std::move(e.identifier);
+            kept->description = std::move(e.description);
+            kept->sequence = std::move(sequence);
+          }
           ++kept;
         }
       }
@@ -611,10 +694,20 @@ namespace OpenMS
         fixed_residues = keepTerminiFixedResidues(regex);
       }
       const SegmentRule* const segment_rule_ptr = simple_segments ? &segment_rule : nullptr;
-      // The decoy sequences in parallel (each from its target alone; serially 1.2-1.6 s per run for a human database, as
-      // AASequence parsing and the digestion per protein dominate), then appended in target order as before.
+      // 'reverse' on the string (reverseDecoy()) for the sequences of roundTripLetters(); the others from AASequence
+      const bool string_decoys = !keep_termini && ProteaseDB::getInstance()->hasEnzyme(enzyme_);
+      const std::array<bool, 256> round_trip = roundTripLetters();
+      ProteaseDigestion reverse_digestion; // as DecoyGenerator::digestForDecoy_()
+      const bool reverse_whole = peptide_enzyme_specificity_ == EnzymaticDigestion::SPEC_NONE || enzyme_ == EnzymaticDigestion::UnspecificCleavage;
+      if (string_decoys && !reverse_whole)
+      {
+        reverse_digestion.setMissedCleavages(0);
+        reverse_digestion.setEnzyme(enzyme_);
+        reverse_digestion.setSpecificity(EnzymaticDigestion::SPEC_FULL);
+      }
+      // The decoy entries in parallel (each from its target alone; serially 1.2-1.6 s per run for a human database, as
+      // AASequence parsing and the digestion per protein dominate), written in place after the targets, in target order.
       const bool clip_nterm_methionine = param_.getValue("peptide:clip_nterm_methionine").toBool();
-      std::vector<std::string> decoy_sequences(old_size);
       std::vector<char> site_mismatch(old_size, 0);
       std::vector<std::exception_ptr> decoy_errors(old_size); // an exception must not leave the parallel region
       // Only sequences of plain residue letters in parallel: AASequence::fromString() of a sequence with modification
@@ -628,6 +721,7 @@ namespace OpenMS
       }
       const bool decoys_in_parallel = plain_letters && old_size >= 256;
       bool serial_stop = false; // (written only without the parallel region)
+      db.resize(2 * old_size); // the decoy entries written in place, in parallel
 #pragma omp parallel if (decoys_in_parallel)
       {
         std::vector<std::pair<Size, Size>> target_spans, decoy_spans;
@@ -644,24 +738,35 @@ namespace OpenMS
           try
           {
             const std::string& sequence = db[i].sequence;
+            std::string& decoy_sequence = db[old_size + i].sequence;
+            db[old_size + i].identifier = strategy.decoy_string + db[i].identifier; // decoy_string is the prefix to add
+            db[old_size + i].description = db[i].description;
             if (keep_termini)
             {
-              decoy_sequences[i] = keepTerminiDecoy(sequence, segments, segment_rule_ptr, fixed_residues, target_spans);
+              decoy_sequence = keepTerminiDecoy(sequence, segments, segment_rule_ptr, fixed_residues, target_spans);
               // the guarantee holds only if the decoy has the target's cleavage sites (every rule that tells residues
               // apart only by the letters it names, as those of the ProteaseDB; checked)
-              digestSegments(segments, segment_rule_ptr, decoy_sequences[i], decoy_spans);
+              digestSegments(segments, segment_rule_ptr, decoy_sequence, decoy_spans);
               site_mismatch[i] = decoy_spans != target_spans;
               continue;
             }
             // Keep an initial Met on generated decoys as well: otherwise clipping
             // expands the target N-terminal search space without its decoy counterpart.
             const bool preserve_met = clip_nterm_methionine && sequence.size() > 1 && sequence[0] == 'M';
-            const std::string target = preserve_met ? sequence.substr(1) : sequence;
-            std::string decoy = peptide_enzyme_specificity_ == EnzymaticDigestion::SPEC_NONE
-              ? decoy_generator.reverseProtein(AASequence::fromString(target)).toString()
-              : decoy_generator.reversePeptides(AASequence::fromString(target), enzyme_).toString();
+            const std::string_view target = std::string_view(sequence).substr(preserve_met ? 1 : 0);
+            std::string decoy;
+            if (string_decoys && std::all_of(target.begin(), target.end(), [&round_trip](char c) { return round_trip[static_cast<unsigned char>(c)]; }))
+            {
+              decoy = reverseDecoy(target, reverse_whole ? nullptr : &reverse_digestion, target_spans);
+            }
+            else
+            {
+              decoy = peptide_enzyme_specificity_ == EnzymaticDigestion::SPEC_NONE
+                ? decoy_generator.reverseProtein(AASequence::fromString(std::string(target))).toString()
+                : decoy_generator.reversePeptides(AASequence::fromString(std::string(target)), enzyme_).toString();
+            }
             if (preserve_met) { decoy.insert(decoy.begin(), 'M'); }
-            decoy_sequences[i] = std::move(decoy);
+            decoy_sequence = std::move(decoy);
           }
           catch (...)
           {
@@ -676,14 +781,9 @@ namespace OpenMS
       }
       for (size_t i = 0; i != old_size; ++i)
       {
-        FASTAFile::FASTAEntry e = db[i];
-        e.sequence = std::move(decoy_sequences[i]);
         site_mismatches += site_mismatch[i];
-        if (keep_termini || decoy_parity_report_) fnv1a(checksum, e.sequence);
-        e.identifier = strategy.decoy_string + e.identifier;  // decoy_string is the prefix to add
-        db.push_back(std::move(e));
+        if (decoy_parity_report_) fnv1a(checksum, db[old_size + i].sequence); // (the checksum only for decoy_parity_report)
       }
-      std::vector<std::string>().swap(decoy_sequences);
       if (keep_termini)
       {
         if (site_mismatches > 0)
@@ -700,7 +800,21 @@ namespace OpenMS
                         << ", FNV-1a 64 of the decoy sequences in target order " << std::hex << checksum << std::dec << std::endl;
       }
       Math::RandomShuffler shuffler(42);  // fixed seed for reproducible decoy ordering across runs/files
-      shuffler.portable_random_shuffle(db.begin(), db.end());
+      // the permutation of the shuffle (its draws depend on the length only), applied by moving the strings
+      std::vector<Size> order(db.size());
+      std::iota(order.begin(), order.end(), Size(0));
+      shuffler.portable_random_shuffle(order.begin(), order.end());
+      std::vector<FASTAFile::FASTAEntry> shuffled(db.size());
+#pragma omp parallel for schedule(static) if (db.size() >= 4096)
+      for (SignedSize k = 0; k < static_cast<SignedSize>(db.size()); ++k)
+      {
+        FASTAFile::FASTAEntry& from = db[order[static_cast<size_t>(k)]];
+        FASTAFile::FASTAEntry& to = shuffled[static_cast<size_t>(k)];
+        to.identifier = std::move(from.identifier);
+        to.description = std::move(from.description);
+        to.sequence = std::move(from.sequence);
+      }
+      db.swap(shuffled);
 
       // Under the default decoys=auto, decoys are generated whenever the database lacks them —
       // including no-ProSE-FDR runs, because the decoys are typically consumed by a downstream or
@@ -716,9 +830,91 @@ namespace OpenMS
     return db;
   }
 
+  Size ProSEAlgorithm::chooseChunkSize_(const std::vector<FASTAFile::FASTAEntry>& db, const bool generate_decoys, const std::vector<std::string>& files,
+                                        size_t& index_memory, size_t* const one_part_by_total, std::string& reason) const
+  {
+    if (one_part_by_total != nullptr) { *one_part_by_total = 0; }
+    if (chimeric_enabled_ || param_.getValue("low_memory").toBool() || (rescore_ && (reuse_mode_ == "joint" || reuse_mode_ == "static"))) { return 0; }
+
+    StopWatch watch;
+    watch.start();
+    FragmentIndex index;
+    index.setParameters(fragmentIndexParameters_(false));
+    index.setNumFiles(files.size());
+    // The size of the largest of n parts. For a single file, more than its index holds (restrictIndexToSpectra_()).
+    // Generated decoys are shuffled with their targets (buildDecoyAugmentedDB_()): the parts are of nearly the same size. The
+    // largest of 2 to 16 parts of the human database, unspecific, is 3 to 9 % above the share; databaseParts() adds 10 %.
+    const Size proteins = generate_decoys ? 2 * db.size() : db.size();
+    ProSEResources::SearchSize size = index.estimateSize(db, 0, db.size());
+    if (generate_decoys) { size = {2 * size.peptides, 2 * size.fragments, 2 * size.residues}; }
+    std::map<Size, ProSEResources::SearchSize> known; // by n
+    const auto largest_part = [&](const Size n)
+    {
+      if (n == 1 || generate_decoys) { return ProSEResources::SearchSize{size.peptides / n, size.fragments / n, size.residues / n}; }
+      const auto [most, is_new] = known.try_emplace(n);
+      const Size length = (proteins + n - 1) / n;
+      for (Size first = 0; is_new && first < proteins; first += length)
+      {
+        const ProSEResources::SearchSize part = index.estimateSize(db, first, std::min(first + length, proteins));
+        most->second.peptides = std::max(most->second.peptides, part.peptides);
+        most->second.fragments = std::max(most->second.fragments, part.fragments);
+        most->second.residues = std::max(most->second.residues, part.residues);
+      }
+      return most->second;
+    };
+
+    // The spectra in memory next to the index, at most
+    const size_t largest = ProSEResources::spectraBound(files, 1), all = ProSEResources::spectraBound(files, files.size());
+    const size_t available = ProSEResources::availableMemory(), reserve = ProSEResources::reserve(available);
+    // An unknown memory is no limit
+    const auto left = [available](const size_t spectra) { return available == 0 ? std::numeric_limits<size_t>::max() : available - std::min(available, spectra); };
+    // Parts that are smaller than the memory asks for, so that the GPU holds the fragment index of each, are several times as
+    // fast as a GPU without one (90 HLA files: A30, 64 cores, 3 parts 41 s, the whole database 263 s; RTX 5070, 12 cores, 8 parts
+    // 187 s, the whole 356 s). Each part costs the build of its index, once more for a calibration (DatabaseParts_): they pay from
+    // a third as many files as builds on (RTX 5070, ten files: 8 parts 30 s, the whole 51 s; with a calibration, 15 builds, 46 and
+    // 55 s), Metal without a calibration: always, as before. And not where the calibration, and so the result, would depend on the parts.
+    const auto pays = [&](const Size n)
+    {
+      if (n > 1 && calibration_enabled_ && calibratesOnSample_(n)) { return false; }
+      if (ProSEResources::GPU_SHARES_MEMORY && !calibration_enabled_) { return true; }
+      return files.size() > 2 && 3 * files.size() >= (calibration_enabled_ ? 2 * n - 1 : n);
+    };
+    // Next to the index of a part, the spectra of all files if they leave half of the memory, else those of a group of files: at least two
+    const size_t memory_whole = std::max(left(std::min(all, 2 * largest)), available / 4);
+    const auto parts_for = [&](const bool for_index, size_t* const by_total)
+    {
+      return index.databaseParts(largest_part, memory_whole, std::max(left(all), std::min(memory_whole, available / 2)), index_memory, by_total, reserve, for_index);
+    };
+    bool for_index = pays(1); // whether they are more than the memory asks for
+    Size parts = parts_for(for_index, one_part_by_total);
+    if (parts > 1 && for_index)
+    {
+      for_index = pays(parts);
+      if (for_index) { for_index = parts > parts_for(false, nullptr); }
+      else { parts = parts_for(false, one_part_by_total); }
+    }
+    OPENMS_LOG_DEBUG << "[ProSE] Estimated in " << watch.getClockTime() << " s: " << size.peptides << " peptides, " << size.fragments
+                     << " fragments, " << (all >> 20) << " MiB of spectra; " << (available >> 20) << " MiB available: " << parts << " part(s) of up to "
+                     << (parts > 1 ? largest_part(parts).peptides : size.peptides) << " peptides." << std::endl;
+    if (parts == 1) { return 0; }
+
+    const std::string needs = "the whole one, about " + StringUtils::toStr(size.peptides / 1000000) + " million peptides, needs about "
+                              + gibibytes(ProSEResources::indexMemory(size, false)) + " of memory on the CPU, the spectra up to " + gibibytes(all) + "; "
+                              + (available > 0 ? gibibytes(available) + " are available" : "the available memory is unknown");
+    if (parts == 0)
+    {
+      OPENMS_LOG_WARN << "[ProSE] Even the index of a part of the database does not fit (" << needs << "): it is not split, and the search may run out of memory." << std::endl;
+      return 0;
+    }
+    reason = for_index ? "so that the GPU has the fragment index of each: that of the whole one, about " + StringUtils::toStr(size.peptides / 1000000)
+                         + " million peptides, takes about " + gibibytes(ProSEResources::deviceIndexMemory(size)) + " there"
+                       : "the fewest whose indices fit the memory, also that of a GPU that searches; " + needs;
+    return (proteins + parts - 1) / parts;
+  }
+
   // =====================================================================
-  // Strided calibration sample. Used by the chunked search paths so that
-  // calibration always sees a representative, suitably-sized subset of the
+  // Strided calibration sample. Used by a search in many parts or with calibration:recalibrate
+  // curve (calibratesOnSample_()), so that calibration always sees a representative, suitably-sized subset of the
   // full DB — independent of database_chunk_size_. Prevents the first-chunk
   // starvation mode where small chunk_size values (e.g. 500) produce a
   // calibration pool below calibration_min_psms_ and silently disable
@@ -743,16 +939,13 @@ namespace OpenMS
     // Strided (not contiguous / random) to give the calibration pool even
     // coverage of the full DB.
     //
-    // Residual gap vs non-chunked calibration:
+    // Residual gap vs non-chunked calibration (none where the calibration takes all parts):
     //   - Trypsin / moderate chunk_size (e.g. 5000): cal sample is adequate;
     //     yield is within ~2% of non-chunked.
     //   - Small chunk_size (e.g. 100 proteins for MHC-II variants): cal pool
     //     can fall below calibration_min_psms_ → runCalibrationPass_ returns
     //     success=false, calibration silently no-ops. The main search uses
     //     user-configured tolerances.
-    // Follow-up issue: pool calibration PSMs across the first K chunks of the
-    // main search loop, so calibration quality becomes independent of
-    // chunk_size.
     const Size cal_target = std::min(
         std::max<Size>(database_chunk_size_, Size(1)),
         full_db.size());
@@ -788,6 +981,8 @@ namespace OpenMS
       const std::function<const PeakMap*(Size)>& searched_spectra) const
   {
     SearchContext ctx;
+    const Param index_parameters = fragmentIndexParameters_(electron_ions);
+    ctx.fragment_index.startGPUContext(index_parameters); // (next to the decoys and peptides)
 
     startProgress(0, 1, "Generate decoys...");
     const DecoyStrategy_ strategy = resolveDecoyStrategy_(fasta_db);
@@ -799,9 +994,10 @@ namespace OpenMS
 
     // build fragment index
     startProgress(0, 1, "Building fragment index...");
-    buildFragmentIndex_(ctx, fragmentIndexParameters_(electron_ions), searched_spectra);
+    buildFragmentIndex_(ctx, index_parameters, searched_spectra);
     ctx.electron_ions = electron_ions;
     endProgress();
+    logPlan_(ctx.fragment_index, "the whole database");
     reportDecoyParity_(ctx);
 
     return ctx;
@@ -833,18 +1029,33 @@ namespace OpenMS
     // With calibration, the peptides the calibration pass can reach: it searches with the widest precursor windows, and
     // the calibrated windows of the main search never exceed the configured ones. With calibration:recalibrate offset
     // the main search's windows lie around the corrected precursor m/z, moved by a median error of the pass (within its
-    // window on each side): the configured window is added. The tolerances are query-time parameters of the index
-    // (FragmentIndex::updateMembers_()), so the configured ones are set after the build.
+    // window on each side): the configured window is added. Given to the build as the reach of the spectra, not as the
+    // parameters of the index: above a configured 500 ppm or 0.5 Da these windows pass the limit of a closed search,
+    // and the index would take the search for an open one (the fragments on the CPU, no GPU search without them).
     const bool ppm = precursor_mass_tolerance_unit_ == "ppm";
     const bool offset = calibration_recalibrate_ == "offset" || calibration_recalibrate_ == "curve"; // (curve: the precursor model is the offset)
-    Param pass = params;
-    pass.setValue("precursor:mass_tolerance_lower", calibrationPassWindow_(precursor_mass_tolerance_lower_, ppm)
-                                                    + (offset ? precursor_mass_tolerance_lower_ : 0.0));
-    pass.setValue("precursor:mass_tolerance_upper", calibrationPassWindow_(precursor_mass_tolerance_upper_, ppm)
-                                                    + (offset ? precursor_mass_tolerance_upper_ : 0.0));
-    ctx.fragment_index.setParameters(pass);
-    ctx.fragment_index.build(ctx.db, searched_spectra);
     ctx.fragment_index.setParameters(params);
+    FragmentIndex::Tolerances reach = ctx.fragment_index.getTolerances();
+    reach.precursor_lower = calibrationPassWindow_(precursor_mass_tolerance_lower_, ppm) + (offset ? precursor_mass_tolerance_lower_ : 0.0);
+    reach.precursor_upper = calibrationPassWindow_(precursor_mass_tolerance_upper_, ppm) + (offset ? precursor_mass_tolerance_upper_ : 0.0);
+    // Windows beyond that limit restrict nothing, as before (when the index took the search for an open one): they hold
+    // nearly every peptide. In Da with an offset not all that are searched either: it is a median error in Th, which moves a
+    // precursor mass by the charge times that: further than the window of the pass, if the charge is higher than those of the pass.
+    if ((offset && !ppm) || FragmentIndex::isOpenSearchMode(reach.precursor_lower, reach.precursor_upper, ppm))
+    {
+      ctx.fragment_index.build(ctx.db);
+      return;
+    }
+    ctx.fragment_index.build(ctx.db, searched_spectra, &reach);
+  }
+
+  void ProSEAlgorithm::logPlan_(const FragmentIndex& index, const std::string& database, const std::string& beside) const
+  {
+    const Size peptides = index.getPeptides().size();
+    OPENMS_LOG_INFO << "[ProSE] Plan: " << database << " (" << peptides << " peptides, an index of about "
+                    << gibibytes(ProSEResources::indexMemory({peptides, index.getNumFragments(), 0}, index.isWithoutFragments()))
+                    << " on the host) is searched "
+                    << (without_gpu_ ? std::string("on the CPU (the GPU failed, or its memory is taken).") : index.plan()) << beside << std::endl;
   }
 
   void ProSEAlgorithm::reportDecoyParity_(const SearchContext& ctx) const
@@ -931,6 +1142,254 @@ namespace OpenMS
                     << any_label[1].size() << ", in both " << shared << std::endl;
   }
 
+  namespace
+  {
+    /// The ion series of TheoreticalSpectrumGenerator::getIonSeriesSpectrum() for the configuration of a generator, in its
+    /// order (per charge b, y, a, c, x, z, z+1, z+2); not supported where getIonSeriesSpectrum() supports it neither
+    struct LeanIonSeries
+    {
+      struct Series
+      {
+        bool prefix;
+        double offset;
+        float intensity;
+      };
+      bool supported = false;
+      bool add_first_prefix_ion = false;
+      std::array<Series, 8> series {};
+      Size n_series = 0;
+    };
+    LeanIonSeries leanIonSeries(const TheoreticalSpectrumGenerator& generator)
+    {
+      // the members that TheoreticalSpectrumGenerator::updateMembers_() sets from these parameters
+      const Param& p = generator.getParameters();
+      LeanIonSeries lean;
+      lean.supported = !(p.getValue("isotope_model") != "none") && !p.getValue("add_losses").toBool()
+                       && !p.getValue("add_internal_fragments").toBool() && !p.getValue("add_precursor_peaks").toBool()
+                       && !p.getValue("add_abundant_immonium_ions").toBool() && p.getValue("sort_by_position").toBool();
+      lean.add_first_prefix_ion = p.getValue("add_first_prefix_ion").toBool();
+      const double z_intensity = (double)p.getValue("z_intensity");
+      const struct
+      {
+        const char* add;
+        bool prefix;
+        double offset;
+        double intensity;
+      } all[] = {{"add_b_ions", true, Residue::getInternalToBIon().getMonoWeight(), (double)p.getValue("b_intensity")},
+                 {"add_y_ions", false, Residue::getInternalToYIon().getMonoWeight(), (double)p.getValue("y_intensity")},
+                 {"add_a_ions", true, Residue::getInternalToAIon().getMonoWeight(), (double)p.getValue("a_intensity")},
+                 {"add_c_ions", true, Residue::getInternalToCIon().getMonoWeight(), (double)p.getValue("c_intensity")},
+                 {"add_x_ions", false, Residue::getInternalToXIon().getMonoWeight(), (double)p.getValue("x_intensity")},
+                 {"add_z_ions", false, Residue::getInternalToZIon().getMonoWeight(), z_intensity},
+                 {"add_zp1_ions", false, Residue::getInternalToZp1Ion().getMonoWeight(), z_intensity},
+                 {"add_zp2_ions", false, Residue::getInternalToZp2Ion().getMonoWeight(), z_intensity}};
+      for (const auto& s : all)
+      {
+        if (p.getValue(s.add).toBool()) lean.series[lean.n_series++] = {s.prefix, s.offset, static_cast<float>(s.intensity)};
+      }
+      return lean;
+    }
+
+    /// Hint that the cache line @p byte_offset bytes from @p address is read soon (as in FragmentIndex.cpp). The line need
+    /// not exist: a prefetch never faults.
+    inline void prefetchForRead(const void* address, std::ptrdiff_t byte_offset)
+    {
+      const std::uintptr_t line = reinterpret_cast<std::uintptr_t>(address) + byte_offset;
+#if defined(__GNUC__) || defined(__clang__)
+      __builtin_prefetch(reinterpret_cast<const void*>(line));
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+      _mm_prefetch(reinterpret_cast<const char*>(line), _MM_HINT_T0);
+#else
+      (void)line;
+#endif
+    }
+
+    /// A residue and its getMonoWeight(Residue::Internal)
+    struct InternalWeight
+    {
+      const Residue* residue = nullptr;
+      double weight = 0.0;
+    };
+
+    /// A theoretical ion on its way through the merge of the chunks
+    struct ChunkIon
+    {
+      double mz;
+      uint32_t chunk;
+    };
+
+    /// The buffers of leanIonSeriesSpectrum(), per thread
+    struct LeanScratch
+    {
+      // by a hash of the pointer, a collision recomputes; ResidueDB never changes or frees a residue
+      std::array<InternalWeight, 256> weight_cache {};
+      std::vector<const Residue*> residues;
+      std::vector<double> weights;
+      std::vector<double> mz;
+      std::vector<Size> chunk_end; // per chunk (charge and series), its end in mz
+      std::vector<ChunkIon> ions, merged;
+      std::vector<uint8_t> chunk_series;
+      std::vector<float> chunk_intensity;
+    };
+    LeanScratch& leanScratch()
+    {
+      thread_local LeanScratch scratch;
+      return scratch;
+    }
+
+    /**
+      @brief TheoreticalSpectrumGenerator::getIonSeriesSpectrum() for the sequence of @p scratch.residues and the terminal
+      modifications: the same peaks (m/z from the same additions in the same order) in the same order, and ion series.
+
+      @return false (outputs unspecified) where getIonSeriesSpectrum() returns false, or a chunk is not finite and
+      ascending; getIonSeriesSpectrum() is then the way to generate the spectrum
+    */
+    bool leanIonSeriesSpectrum(const LeanIonSeries& lean, LeanScratch& scratch, const ResidueModification* n_term_mod,
+                               const ResidueModification* c_term_mod, Int min_charge, Int max_charge, PeakSpectrum& spectrum,
+                               std::vector<uint8_t>& ion_series)
+    {
+      const Size n = scratch.residues.size();
+      if (!lean.supported || n < 2) return false;
+      std::vector<double>& residue_weights = scratch.weights;
+      residue_weights.resize(n);
+      for (Size i = 0; i < n; ++i)
+      {
+        const Residue* residue = scratch.residues[i];
+        InternalWeight& cached = scratch.weight_cache[(static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(residue)) * 0x9E3779B97F4A7C15ULL) >> 56];
+        if (cached.residue != residue) cached = {residue, residue->getMonoWeight(Residue::Internal)};
+        residue_weights[i] = cached.weight;
+      }
+      const double n_term_diff = n_term_mod != nullptr ? n_term_mod->getDiffMonoMass() : 0.0;
+      const double c_term_diff = c_term_mod != nullptr ? c_term_mod->getDiffMonoMass() : 0.0;
+
+      // The m/z of the chunks (one per charge and series) as getIonSeriesSpectrum_() computes them
+      std::vector<double>& mz = scratch.mz;
+      mz.clear();
+      scratch.chunk_end.clear();
+      scratch.chunk_series.clear();
+      scratch.chunk_intensity.clear();
+      for (Int charge = min_charge; charge <= max_charge; ++charge)
+      {
+        for (Size k = 0; k < lean.n_series; ++k)
+        {
+          const LeanIonSeries::Series& s = lean.series[k];
+          const Size begin = mz.size();
+          double mono_weight(Constants::PROTON_MASS_U * charge);
+          if (s.prefix)
+          {
+            mono_weight += n_term_diff;
+            Size i = Size(!lean.add_first_prefix_ion);
+            if (i == 1) mono_weight += residue_weights[0];
+            for (; i < n - 1; ++i)
+            {
+              mono_weight += residue_weights[i];
+              mz.push_back((mono_weight + s.offset) / charge);
+            }
+          }
+          else
+          {
+            mono_weight += c_term_diff;
+            for (Size i = n - 1; i > 0; --i)
+            {
+              mono_weight += residue_weights[i];
+              mz.push_back((mono_weight + s.offset) / charge);
+            }
+          }
+          // ascending (getIonSeriesSpectrum_() returns false otherwise) and finite: a non-finite m/z makes every later one
+          // of the chunk non-finite, so the last one tells
+          if (mz.size() > begin && !std::isfinite(mz.back())) return false;
+          for (Size j = begin + 1; j < mz.size(); ++j)
+          {
+            if (mz[j] < mz[j - 1]) return false;
+          }
+          scratch.chunk_end.push_back(mz.size());
+          scratch.chunk_series.push_back(s.prefix ? 0 : 1);
+          scratch.chunk_intensity.push_back(s.intensity);
+        }
+      }
+
+      // getIonSeriesSpectrum_() merges the chunks stably one by one: the peaks sorted by m/z, on equal m/z by chunk,
+      // within a chunk in its order. The same order from one merge of all chunks that takes, on equal m/z, the
+      // first chunk.
+      // Neighbouring runs are merged in pairs until one is left, the left run first on equal m/z.
+      const Size total = mz.size();
+      std::vector<ChunkIon>& ions = scratch.ions;
+      std::vector<ChunkIon>& merged = scratch.merged;
+      ions.resize(total);
+      merged.resize(total);
+      std::vector<Size>& run_end = scratch.chunk_end; // of the runs, fewer after each round
+      for (Size k = 0, j = 0; k < run_end.size(); ++k)
+      {
+        for (; j < run_end[k]; ++j) ions[j] = {mz[j], static_cast<uint32_t>(k)};
+      }
+      while (run_end.size() > 1)
+      {
+        Size begin = 0, n_runs = 0;
+        for (Size k = 0; k < run_end.size(); k += 2)
+        {
+          const Size mid = run_end[k];
+          const Size end = k + 1 < run_end.size() ? run_end[k + 1] : mid;
+          const ChunkIon* left = ions.data() + begin;
+          const ChunkIon* const left_end = ions.data() + mid;
+          const ChunkIon* right = left_end;
+          const ChunkIon* const right_end = ions.data() + end;
+          ChunkIon* to = merged.data() + begin;
+          while (left != left_end && right != right_end)
+          {
+            const bool take_right = right->mz < left->mz;
+            *to++ = *(take_right ? right : left);
+            right += take_right;
+            left += !take_right;
+          }
+          to = std::copy(left, left_end, to);
+          std::copy(right, right_end, to);
+          run_end[n_runs++] = end;
+          begin = end;
+        }
+        run_end.resize(n_runs);
+        ions.swap(merged);
+      }
+      spectrum.clear(false);
+      spectrum.resize(total);
+      ion_series.resize(total);
+      for (Size out = 0; out < total; ++out)
+      {
+        const uint32_t chunk = ions[out].chunk;
+        spectrum[out] = Peak1D(ions[out].mz, scratch.chunk_intensity[chunk]);
+        ion_series[out] = scratch.chunk_series[chunk];
+      }
+      return true;
+    }
+  }
+
+  std::shared_ptr<const Internal::GPU::ScoreModel> ProSEAlgorithm::deviceScoreModel_(const SpectrumGenerators_& generators, double tolerance, bool ppm) const
+  {
+    using Internal::GPU::ScoreModel;
+    auto model = std::make_shared<ScoreModel>();
+    const Size keep = std::max(searchTopHits_(), Size(2)); // (as scoreSpectraAgainstIndex_())
+    const LeanIonSeries lean[2] = {leanIonSeries(generators.standard), leanIonSeries(generators.electron)};
+    if (!mass_accuracy_score_ || !lean[0].supported || !(tolerance > 0.0) || !std::isfinite(tolerance) || keep > ScoreModel::MAX_CANDIDATES
+        || static_cast<Size>(static_cast<int>(param_.getValue("scoring:max_candidates_per_spectrum"))) > ScoreModel::MAX_CANDIDATES
+        || !param_.getValue("peptide:deduplicate").toBool()) // (repeated peptides: hits that are equal, but for their index)
+    {
+      return nullptr;
+    }
+    for (int e = 0; e < 2; ++e)
+    {
+      model->num_series[e] = lean[e].supported ? static_cast<uint32_t>(lean[e].n_series) : 0; // (0: the CPU scores)
+      model->add_first_prefix_ion[e] = lean[e].add_first_prefix_ion;
+      for (Size k = 0; k < lean[e].n_series; ++k) model->series[e][k] = {lean[e].series[k].offset, lean[e].series[k].intensity, lean[e].series[k].prefix};
+    }
+    for (uint32_t charge = 0; charge <= ScoreModel::MAX_ION_CHARGE; ++charge) model->protons[charge] = Constants::PROTON_MASS_U * charge;
+    model->mass_error_sd = mass_error_sd_ppm_;
+    model->tolerance = ppm ? static_cast<float>(tolerance) / 1e6f : static_cast<float>(tolerance);
+    model->ppm = ppm;
+    model->min_matched_ions = min_matched_ions_;
+    model->keep = static_cast<uint32_t>(keep);
+    for (int charge = 0; charge < 256; ++charge) model->max_ion_charge[charge] = static_cast<uint8_t>(std::min(scoringMaxCharge_(charge), 255));
+    return model;
+  }
+
   void ProSEAlgorithm::scoreSpectraAgainstIndex_(
       const PeakMap& spectra,
       FragmentIndex& fi,
@@ -944,7 +1403,7 @@ namespace OpenMS
       const std::string& progress_label,
       const PeakMap* query_spectra,
       const std::vector<FASTAFile::FASTAEntry>* full_db,
-      Size offset, const ScanRoute_* route) const
+      Size offset, const ScanRoute_* route, const FragmentIndex::Tolerances* tolerances) const
   {
     if (route && (!full_db || &db != full_db || offset != 0 || route->order.size() != route->final_visit.size()))
     {
@@ -983,6 +1442,13 @@ namespace OpenMS
     if (full_db && !fi.isPeptideMassMode()) merger.emplace(fi, *full_db, offset);
     const bool last_chunk = full_db && offset + db.size() == full_db->size();
     const bool deduplicate_chunks = full_db && !merger && param_.getValue("peptide:deduplicate").toBool();
+    // The candidates (not in peptide-mass mode, which needs the sequence) are scored from their residues (FragmentIndex::reconstructModifiedResidues()) with the peaks of
+    // getIonSeriesSpectrum() computed by leanIonSeriesSpectrum(); the AASequence of a candidate is built only for a hit
+    // that is kept.
+    const bool lean = !fi.isPeptideMassMode();
+    const std::vector<FASTAFile::FASTAEntry>& candidate_db = merger ? *full_db : db; // (those of a merged shortlist are of any part)
+    const LeanIonSeries lean_standard = lean ? leanIonSeries(generators.standard) : LeanIonSeries {};
+    const LeanIonSeries lean_electron = lean ? leanIonSeries(generators.electron) : LeanIonSeries {};
 
     // An exception on a worker thread (a modification AASequence rejects, a scorer's parameter check, ...) must not
     // leave the parallel region, which would terminate the process. The one of the SMALLEST failing scan index is
@@ -992,47 +1458,26 @@ namespace OpenMS
     std::exception_ptr scoring_error;
     const SignedSize n_spectra = static_cast<SignedSize>(route ? route->order.size() : spectra.size());
     std::atomic<SignedSize> first_failed{static_cast<SignedSize>(spectra.size())};
+    // On a GPU: the candidates in batches; each batch is scored while the device counts the next one (score_batch). The
+    // loop queries the index itself for the spectra the GPU did not handle.
+    std::vector<FragmentIndex::SpectrumMatchesTopN> gpu_candidates;
+    std::vector<char> on_gpu;
+    // The device scores the candidates, and this loop only the best ones again: in a search in parts those of the merged list,
+    // from the scores that each part's index gave them
+    FragmentIndex::CandidateScoring device_scoring;
     // The spectra are scored in the order of their precursor mass (scoringOrder_()): neighbouring iterations then probe
     // the same precursor-window slices of the fragment index, which stay in the caches. Every spectrum is scored on its
     // own and its results go to its scan index: the same results in any order.
     const auto local_order = route ? std::vector<SignedSize>{} : scoringOrder_(spectra, query_spectra);
     const auto& order = route ? route->order : local_order;
-    // While a background read lends threads of this thread, in slices, between which this thread takes them back once
-    // the read has ended (see BackgroundSpectra). The slices run over positions in the scoring order.
-    const SignedSize slice = readLendsThreads() ? std::max<SignedSize>(1, (n_spectra + 15) / 16) : std::max<SignedSize>(1, n_spectra);
-    for (SignedSize slice_begin = 0; slice_begin < n_spectra; slice_begin += slice)
+    std::mutex scoring_mutex; // scoring_error with first_failed (not an omp critical, which the searches of all files would share)
+    // Scores the spectrum @p scan_index (@p position: its place in the order of a route), on any thread
+    const auto score_one = [&](const SignedSize scan_index, const SignedSize position = 0)
     {
-    takeBackThreadsOfEndedRead();
-    const SignedSize slice_end = std::min(n_spectra, slice_begin + slice);
-    // Runs of neighbouring masses per core (dynamic chunks of up to 64 spectra), but at least 8 chunks per thread of the
-    // slice so that small inputs and slices stay balanced. In peptide-mass mode (low_memory) a spectrum costs milliseconds
-    // (every candidate in its precursor windows is realised and its fragments generated), not microseconds, and the cost
-    // grows with the mass, so the last chunks of the ascending-mass order left the other threads idle (at 64 threads the
-    // last 2 of 10 s ran on 37 -> 12 cores): one spectrum per chunk then, the dispatch costs nothing against such spectra.
-#ifdef _OPENMP
-    // A small mass slice can hold very different numbers of candidate peptides per scan.
-    // Finer scheduling reduces idle threads at the heavy end while preserving contiguous work.
-    const bool fine = route && route->scheduled;
-    const int chunk = fi.isPeptideMassMode() ? 1 : static_cast<int>(std::clamp<SignedSize>(
-      (slice_end - slice_begin) / (SignedSize(fine ? 16 : 8) * std::max(1, omp_get_max_threads())), 1, fine ? 16 : 64));
-#else
-    [[maybe_unused]] const int chunk = 1; // (only the OpenMP directive uses it)
-#endif
-#pragma omp parallel for schedule(dynamic, chunk) default(none) shared(annotated_hits, pool_stats, query_spectra, count_spectra, scoring_threads, fi, generators, db, fragment_mass_tolerance_unit_ppm, spectra, open_search_mode, proton_mass_u, effective_fragment_tol, keep, deduplicate_chunks, merger, last_chunk, route, full_db, scoring_error, first_failed, order, slice_begin, slice_end, chunk)
-    for (SignedSize position = slice_begin; position < slice_end; ++position)
-    {
-      const SignedSize scan_index = order[position];
-      if (scan_index >= first_failed.load(std::memory_order_relaxed)) continue;
+      if (scan_index >= first_failed.load(std::memory_order_relaxed)) return;
       try
       {
-      const Size spectra_done = count_spectra.fetch_add(1, std::memory_order_relaxed) + 1;
-      IF_MASTERTHREAD
-      {
-        setProgress(spectra_done);
-#ifdef _OPENMP
-        if (scoring_threads.load(std::memory_order_relaxed) == 0) { scoring_threads.store(omp_get_num_threads(), std::memory_order_relaxed); }
-#endif
-      }
+      count_spectra.fetch_add(1, std::memory_order_relaxed);
 
       const MSSpectrum& exp_spectrum = spectra[scan_index];
       const TheoreticalSpectrumGenerator& spectrum_generator = generators.forSpectrum(exp_spectrum);
@@ -1044,27 +1489,49 @@ namespace OpenMS
       // ions:by_activation: only electron-activated spectra are matched against the c and z+1 ions,
       // so that these ions do not change which candidates the other spectra keep
       const MSSpectrum& query = query_spectra != nullptr ? (*query_spectra)[scan_index] : exp_spectrum;
-      if (merger) top_sms.match_floor = merger->floor(pool_stats[scan_index].shortlist);
-      fi.querySpectrum(query, db, top_sms, generators.electronIons(exp_spectrum));
+      if (!on_gpu.empty() && on_gpu[scan_index]) { std::swap(top_sms, gpu_candidates[scan_index]); }
+      else
+      {
+        if (merger) top_sms.match_floor = merger->floor(pool_stats[scan_index].shortlist);
+        fi.querySpectrum(query, db, top_sms, generators.electronIons(exp_spectrum), tolerances);
+      }
 
+      std::optional<FragmentIndex::CandidateScoring::Pool> pool; // of all candidates, if only the best ones are scored here
+      if (!on_gpu.empty() && on_gpu[scan_index] == FragmentIndex::CandidateScoring::SCORED) { pool = device_scoring.pools[scan_index]; }
       auto& shortlist = pool_stats[scan_index].shortlist;
       if (merger)
       {
-        merger->merge(top_sms, shortlist);
-        if (route ? !route->final_visit[position] : !last_chunk) continue;
+        const bool with_scores = !device_scoring.scores.empty();
+        if (with_scores) { merger->merge(top_sms, shortlist, device_scoring.scores[scan_index]); }
+        else { merger->merge(top_sms, shortlist); }
+        if (route ? !route->final_visit[position] : !last_chunk) return;
         // Score only after the final query, with the same ion series, tolerances and pool features
         // as a one-index search. Chunked protein mapping is performed against the full FASTA.
-        top_sms.clear();
-        for (const auto& candidate : shortlist)
+        FragmentIndex::ChunkMerger::toHits(shortlist, top_sms);
+        using namespace Internal::GPU;
+        if (with_scores && !shortlist.empty() && shortlist.size() <= ScoreModel::MAX_CANDIDATES)
         {
-          auto& hit = top_sms.hits_.emplace_back();
-          hit.peptide_idx_ = top_sms.hits_.size() - 1;
-          hit.precursor_charge_ = candidate.charge;
-          hit.isotope_error_ = candidate.isotope;
-          hit.num_matched_ = candidate.matches;
+          double scores[ScoreModel::MAX_CANDIDATES];
+          uint32_t ions[ScoreModel::MAX_CANDIDATES];
+          for (Size k = 0; k < shortlist.size(); ++k)
+          {
+            scores[k] = shortlist[k].score;
+            ions[k] = shortlist[k].ions;
+          }
+          const SpectrumScores all = summarizeScores(*device_scoring.model, scores, ions, static_cast<uint32_t>(shortlist.size()), true);
+          if (all.certain != 0) // (not so with a NaN, e.g. where the CPU searched a part for this spectrum)
+          {
+            pool = {all.sum, all.sumsq, all.count};
+            std::erase_if(top_sms.hits_, [&all](const auto& hit) { return (all.best >> hit.peptide_idx_ & 1) == 0; });
+            on_gpu[scan_index] = FragmentIndex::CandidateScoring::SCORED; // (for the log)
+          }
         }
       }
       const bool peptide_mass_mode = fi.isPeptideMassMode();
+      const auto candidate_peptide = [&](const Size index) -> const FragmentIndex::Peptide&
+      {
+        return merger ? shortlist[index].peptide : fi.getPeptides()[index];
+      };
 
       // Reused across the candidates of this spectrum and, per thread, across spectra. Avoids per-candidate heap
       // churn of a fresh PeakSpectrum + its DataArrays (TSG's add_metainfo fills
@@ -1073,16 +1540,53 @@ namespace OpenMS
       // clearing the spectrum, so what the previous candidate or spectrum left in it does not matter.
       PeakSpectrum& theo_spectrum = scratch.theo_spectrum;
       std::vector<uint8_t>& theo_ion_series = scratch.theo_ion_series;
+      LeanScratch* lean_scratch = lean ? &leanScratch() : nullptr;
+      const LeanIonSeries& lean_series = &spectrum_generator == &generators.electron ? lean_electron : lean_standard;
+      if (lean)
+      {
+        // The peptides of the candidates, their proteins and their residues are rarely in a cache, and each candidate waited
+        // for the three in turn (most of the time it took to get its residues): asked for here for all candidates, in three
+        // rounds, they arrive together
+        for (const auto& sms : top_sms.hits_) prefetchForRead(&candidate_peptide(sms.peptide_idx_), 0);
+        for (const auto& sms : top_sms.hits_) prefetchForRead(&candidate_db[candidate_peptide(sms.peptide_idx_).protein_idx].sequence, 0);
+        for (const auto& sms : top_sms.hits_)
+        {
+          const FragmentIndex::Peptide& peptide = candidate_peptide(sms.peptide_idx_);
+          prefetchForRead(candidate_db[peptide.protein_idx].sequence.data(), peptide.sequence_.first);
+        }
+      }
+
+      // (lean, no earlier hits) the hits wait here until the ones that are kept are known; only those (and ties in the
+      // score) need their sequence
+      const bool late = lean && annotated_hits[scan_index].empty();
+      thread_local std::vector<AnnotatedHit_> candidates;
+      candidates.clear();
+      std::vector<AnnotatedHit_>& scored = late ? candidates : annotated_hits[scan_index];
+      const auto set_delta_mass = [&](AnnotatedHit_& ah)
+      {
+        if (!open_search_mode) return;
+        double theo_mh_plus = ah.sequence.getMZ(1);
+        double exp_mz = exp_spectrum.getPrecursors()[0].getMZ();
+        double exp_mh_plus = exp_mz * ah.applied_charge - ((ah.applied_charge - 1) * proton_mass_u);
+        ah.delta_mass = exp_mh_plus - theo_mh_plus;
+      };
 
       for (const auto& sms : top_sms.hits_)
       {
-        const FragmentIndex::Peptide& sms_pep = merger ? shortlist[sms.peptide_idx_].peptide : fi.getPeptides()[sms.peptide_idx_];
+        const FragmentIndex::Peptide& sms_pep = candidate_peptide(sms.peptide_idx_);
+
+        // (lean) the theoretical spectrum from the residues, the sequence only for a hit that may be kept (below)
+        const ResidueModification* n_term_mod = nullptr;
+        const ResidueModification* c_term_mod = nullptr;
+        const bool lean_spectrum = lean && fi.reconstructModifiedResidues(sms_pep, candidate_db, lean_scratch->residues, n_term_mod, c_term_mod)
+          && leanIonSeriesSpectrum(lean_series, *lean_scratch, n_term_mod, c_term_mod, 1, scoringMaxCharge_(sms.precursor_charge_),
+                                   theo_spectrum, theo_ion_series);
 
         // Peptide-mass mode: the candidate is the prefix of the mother, with the variable modifications, that the index
         // matched to the precursor
-        AASequence mod_candidate = peptide_mass_mode
+        AASequence mod_candidate = lean_spectrum ? AASequence() : peptide_mass_mode
           ? fi.reconstructRealizedSubSequence(sms_pep, db, sms.realized_length_, sms.subset_bitmask_)
-          : fi.reconstructModifiedSequence(sms_pep, merger ? *full_db : db);
+          : fi.reconstructModifiedSequence(sms_pep, candidate_db);
 
         // Index construction already removes repeated occurrences within a
         // chunk. Across chunks, skip the same hypothesis before updating either
@@ -1098,7 +1602,7 @@ namespace OpenMS
         double score;
         // The peaks of getSpectrum() with the ion series per peak instead of the ion names (no strings, no data arrays):
         // the same scores
-        if (spectrum_generator.getIonSeriesSpectrum(theo_spectrum, theo_ion_series, mod_candidate, 1, scoringMaxCharge_(sms.precursor_charge_)))
+        if (lean_spectrum || spectrum_generator.getIonSeriesSpectrum(theo_spectrum, theo_ion_series, mod_candidate, 1, scoringMaxCharge_(sms.precursor_charge_)))
         {
           score = mass_accuracy_score_
             ? HyperScore::computeMassAccuracy(effective_fragment_tol, fragment_mass_tolerance_unit_ppm, exp_spectrum, theo_spectrum,
@@ -1122,7 +1626,6 @@ namespace OpenMS
                                               mass_error_sd_ppm_, detail)
             : HyperScore::computeWithDetail(effective_fragment_tol, fragment_mass_tolerance_unit_ppm, exp_spectrum, theo_spectrum, detail);
         }
-
         // Summarise the candidate before it can be dropped below or pruned at the
         // end of the loop: the pool-derived PSM features describe the whole search
         // space, so a candidate that scored 0 (no fragment matched) still counts
@@ -1137,10 +1640,12 @@ namespace OpenMS
         if (score == 0 || ! reportable) continue;
 
         AnnotatedHit_ ah;
-        ah.sequence = std::move(mod_candidate);
+        if (!lean_spectrum) ah.sequence = std::move(mod_candidate);
+        else if (!late) ah.sequence = fi.reconstructModifiedSequence(sms_pep, candidate_db);
         ah.score = score;
         // Account for the additional charge hypotheses in the ion-count fractions.
-        double seq_length = static_cast<double>(ah.sequence.size()) * scoringMaxCharge_(sms.precursor_charge_);
+        double seq_length = static_cast<double>(lean_spectrum ? lean_scratch->residues.size() : ah.sequence.size())
+                            * scoringMaxCharge_(sms.precursor_charge_);
         ah.prefix_fraction = static_cast<float>(detail.matched_prefix_ions / seq_length);
         ah.suffix_fraction = static_cast<float>(detail.matched_suffix_ions / seq_length);
         ah.mean_error = static_cast<float>(detail.mean_error);
@@ -1150,18 +1655,56 @@ namespace OpenMS
         ah.applied_charge = sms.precursor_charge_;
         ah.index_peptide = static_cast<UInt32>(sms.peptide_idx_);
         ah.delta_mass = 0.0;
-        if (open_search_mode)
-        {
-          double theo_mh_plus = ah.sequence.getMZ(1);
-          double exp_mz = exp_spectrum.getPrecursors()[0].getMZ();
-          double exp_mh_plus = exp_mz * sms.precursor_charge_ - ((sms.precursor_charge_ - 1) * proton_mass_u);
-          ah.delta_mass = exp_mh_plus - theo_mh_plus;
-        }
+        if (!late) set_delta_mass(ah);
 
-        annotated_hits[scan_index].push_back(std::move(ah));
+        scored.push_back(std::move(ah));
+      }
+
+      if (late)
+      {
+        auto& hits = annotated_hits[scan_index];
+        const auto materialize = [&](AnnotatedHit_& ah)
+        {
+          if (ah.sequence.empty()) ah.sequence = fi.reconstructModifiedSequence(candidate_peptide(ah.index_peptide), candidate_db);
+        };
+        const auto take = [&](AnnotatedHit_& ah)
+        {
+          materialize(ah);
+          set_delta_mass(ah);
+          hits.push_back(std::move(ah));
+        };
+        if (candidates.size() > keep)
+        {
+          // The pruning below on pointers to the candidates: std::partial_sort moves them as it would the hits, so equal
+          // hits are kept alike (not so on indices: libc++ builds the heap of an arithmetic type by other comparisons)
+          thread_local std::vector<AnnotatedHit_*> ranking;
+          ranking.clear();
+          for (AnnotatedHit_& ah : candidates) ranking.push_back(&ah);
+          std::partial_sort(ranking.begin(), ranking.begin() + keep, ranking.end(), [&](AnnotatedHit_* a, AnnotatedHit_* b)
+          {
+            if (a->score != b->score) return a->score > b->score; // (as hasBetterScore() does first)
+            materialize(*a);
+            materialize(*b);
+            return AnnotatedHit_::hasBetterScore(*a, *b);
+          });
+          hits.reserve(keep);
+          for (Size r = 0; r < keep; ++r) take(*ranking[r]);
+        }
+        else
+        {
+          for (AnnotatedHit_& ah : candidates) take(ah);
+        }
+        candidates.clear();
       }
 
       if (merger) std::vector<FragmentIndex::RankedPeptide>().swap(shortlist);
+      if (pool)
+      {
+        // (best and runner-up are those of the candidates above, but the pool has all of them)
+        pool_stats[scan_index].sum = pool->sum;
+        pool_stats[scan_index].sumsq = pool->sumsq;
+        pool_stats[scan_index].count = pool->count;
+      }
 
       // Prune to top-N per spectrum to bound memory: up to
       // scoring:max_candidates_per_spectrum hits (each owning a heap AASequence)
@@ -1182,16 +1725,243 @@ namespace OpenMS
       }
       catch (...)
       {
-#pragma omp critical (ProSEAlgorithm_scoring_error)
+        const std::lock_guard<std::mutex> lock(scoring_mutex);
+        if (scan_index < first_failed.load(std::memory_order_relaxed))
         {
-          if (scan_index < first_failed.load(std::memory_order_relaxed))
-          {
-            scoring_error = std::current_exception();
-            first_failed.store(scan_index, std::memory_order_relaxed);
-          }
+          scoring_error = std::current_exception();
+          first_failed.store(scan_index, std::memory_order_relaxed);
         }
       }
+    };
+    // @p share (the batches of the GPU): the team shares the threads with the loops of the other searches (ActiveLoop). It
+    // shrinks at once but grows only every 8th loop: libgomp ends the threads a smaller team leaves out and has to start
+    // them again. Not a loop over a whole run on the CPU: its team is set once, and would stay small when the others end.
+    [[maybe_unused]] int team = 0, threads_before = 0;
+    [[maybe_unused]] Size loops = 0;
+    // Scores the spectra of @p order (scan indices) in that order (a route's: route->order itself, see final_visit)
+    const auto score_in_order = [&](const std::vector<SignedSize>& order, [[maybe_unused]] const bool share = false, [[maybe_unused]] const int most = 64)
+    {
+    const SignedSize n_order = static_cast<SignedSize>(order.size());
+    // While a background read lends threads of this thread, in slices, between which this thread takes them back once
+    // the read has ended (see BackgroundSpectra). The slices run over positions in the scoring order.
+    const SignedSize slice = readLendsThreads() ? std::max<SignedSize>(1, (n_order + 15) / 16) : std::max<SignedSize>(1, n_order);
+    for (SignedSize slice_begin = 0; slice_begin < n_order; slice_begin += slice)
+    {
+    takeBackThreadsOfEndedRead();
+    const SignedSize slice_end = std::min(n_order, slice_begin + slice);
+    const ActiveLoop active;
+    // Runs of neighbouring masses per core (dynamic chunks of up to 64 spectra), but at least 8 chunks per thread of the
+    // slice so that small inputs and slices stay balanced. In peptide-mass mode (low_memory) a spectrum costs milliseconds
+    // (every candidate in its precursor windows is realised and its fragments generated), not microseconds, and the cost
+    // grows with the mass, so the last chunks of the ascending-mass order left the other threads idle (at 64 threads the
+    // last 2 of 10 s ran on 37 -> 12 cores): one spectrum per chunk then, the dispatch costs nothing against such spectra.
+#ifdef _OPENMP
+    const int threads = omp_get_max_threads(), now = share ? ActiveLoop::team(threads) : threads;
+    if (!share || threads != threads_before || now < team || ++loops % 8 == 0) { team = now; } // (threads: a read gave some back)
+    threads_before = threads;
+    // A small mass slice can hold very different numbers of candidate peptides per scan.
+    // Finer scheduling reduces idle threads at the heavy end while preserving contiguous work.
+    const bool fine = route && route->scheduled;
+    const int chunk = fi.isPeptideMassMode() ? 1 : static_cast<int>(std::clamp<SignedSize>(
+      (slice_end - slice_begin) / (SignedSize(fine ? 16 : 8) * team), 1, fine ? 16 : most));
+#else
+    [[maybe_unused]] const int chunk = 1; // (only the OpenMP directive uses it)
+#endif
+    // (No default(none) in the lambda: GCC then demands 'this' in the list, which Clang rejects.)
+#pragma omp parallel for schedule(dynamic, chunk) num_threads(team)
+    for (SignedSize position = slice_begin; position < slice_end; ++position)
+    {
+      IF_MASTERTHREAD
+      {
+        setProgress(count_spectra.load(std::memory_order_relaxed));
+#ifdef _OPENMP
+        if (scoring_threads.load(std::memory_order_relaxed) == 0) { scoring_threads.store(omp_get_num_threads(), std::memory_order_relaxed); }
+#endif
+      }
+      score_one(order[position], position);
     }
+    }
+    };
+    bool in_batches = false; // the GPU gave its spectra in batches, each scored at once (not so: an open search)
+    // With a host index beside a device that holds none (FragmentIndex::indexFragmentsOnHost()), or if there may be one before
+    // the query ends: the OpenMP threads of the thread of the query search and score spectra while it stages a batch, and it
+    // does so with them where it would wait for the device
+    std::optional<FragmentIndex::Shared> shared;
+    if (!route && fi.searchesOnGPU()) // (mass routing: on the CPU, its final visits by route positions)
+    {
+      std::vector<char> electron_ions(spectra.size());
+      for (Size i = 0; i < spectra.size(); ++i) electron_ions[i] = generators.electronIons(spectra[i]);
+      StopWatch sw;
+      sw.start();
+      // Each batch of the GPU is scored while the device counts the next ones, in the scoring order (below)
+      std::vector<SignedSize> position_of(spectra.size());
+      for (Size p = 0; p < order.size(); ++p) position_of[order[p]] = static_cast<SignedSize>(p);
+      const auto score_range = [&](const Size begin, const Size end) // the spectra from begin up to end that the device handled
+      {
+        std::vector<SignedSize> batch_order;
+        for (Size s = begin; s < end; ++s) { if (on_gpu[s]) batch_order.push_back(static_cast<SignedSize>(s)); } // (the others: below)
+        std::sort(batch_order.begin(), batch_order.end(), [&position_of](SignedSize a, SignedSize b) { return position_of[a] < position_of[b]; });
+        score_in_order(batch_order, !constant_team_ && end - begin < 65536); // (more in one range would take long, as a run on the CPU)
+      };
+      // The device is driven in one of two ways:
+      // - with a feeder: the query runs on a thread of its own, which only stages, launches and unpacks batches, with few
+      //   OpenMP threads (ProSEResources::feederThreads()), and this thread scores them meanwhile, all that are counted in
+      //   one loop (they follow each other). (Where this thread fed the device between its scoring loops, 10 tryptic files
+      //   took 4 % longer, also if it staged the next batch before it scored: 3.77 instead of 3.61 s on a Mac Studio);
+      // - with the cores (shared, below): this thread runs the query, and searches and scores with its OpenMP threads
+      //   while it stages a batch and where it would wait for the device.
+      struct Feeder
+      {
+        std::mutex mutex;
+        std::condition_variable changed;
+        Size begin = 0, end = 0; // the spectra counted and not scored
+        bool on_device = false;  // the query has its first batch there
+        bool ended = false;      // no more batches
+      } feeder;
+      const auto score_batch = [&](Size begin, Size end)
+      {
+        const bool on_device = begin == end; // this search has a device from here on (see querySpectraOnGPU())
+        in_batches = in_batches || !on_device;
+        if (batch_counted_ && !on_device) { batch_counted_(double(end - begin) / double(spectra.size())); }
+        if (shared)
+        {
+          if (!on_device) { score_range(begin, end); }
+          else if (device_taken_) { device_taken_(); }
+          return;
+        }
+        {
+          const std::lock_guard<std::mutex> lock(feeder.mutex);
+          feeder.on_device = true;
+          if (feeder.begin == feeder.end) { feeder.begin = begin; }
+          feeder.end = end;
+        }
+        feeder.changed.notify_all();
+      };
+      if (lean)
+      {
+        device_scoring.every = merger.has_value();
+        device_scoring.spectra = &spectra;
+        device_scoring.model = deviceScoreModel_(generators, effective_fragment_tol, fragment_mass_tolerance_unit_ppm);
+      }
+      if (fi.hostBegun() || (batch_counted_ && device_taken_ && fi.hostFragmentsBeside() > 0))
+      {
+        // (left: what a thread has not looked at of its block when the batch beside it was staged; it goes on there)
+        shared.emplace(order, [&, left = std::vector<std::pair<SignedSize, SignedSize>>()](const std::function<void()>& work) mutable
+        {
+          takeBackThreadsOfEndedRead();
+          const ActiveLoop active;
+          // The team is the whole one of this thread, as in the other loops of the query (libgomp ends the threads that a
+          // smaller team leaves out); of it search: this search's share of the threads of all (a constant team is a third)
+          int all = 1, search = 1;
+#ifdef _OPENMP
+          all = omp_get_max_threads();
+          search = std::clamp(ActiveLoop::share(constant_team_ ? 3 * all : all), 1, all);
+#endif
+          left.resize(std::max<Size>(left.size(), all));
+          std::atomic<bool> staged {false};
+          std::exception_ptr error; // (of the work, which must not leave the region)
+#pragma omp parallel num_threads(all)
+          {
+            int thread = 0;
+#ifdef _OPENMP
+            thread = omp_get_thread_num();
+#endif
+            if (work && thread == 0)
+            {
+              try { work(); }
+              catch (...) { error = std::current_exception(); }
+              staged = true;
+            }
+            else if (thread < search)
+            {
+              auto& [first, last] = left[thread];
+              bool taken = false; // a block
+              while (!staged)
+              {
+                if (first == last)
+                {
+                  if (taken && thread == 0) break; // (no batch to stage: after a block, the thread of the query asks the device)
+                  shared->block(first, last);
+                  if (first == last) break; // (none is left)
+                  taken = true;
+                }
+                if (shared->claim(--last)) score_one(order[last]);
+              }
+              if (taken && thread == 0) staged = true;
+            }
+          }
+          if (error) std::rethrow_exception(error);
+        });
+      }
+      Size n_gpu = 0;
+      const auto query = [&]()
+      {
+        n_gpu = fi.querySpectraOnGPU(query_spectra != nullptr ? *query_spectra : spectra, db, electron_ions, gpu_candidates, on_gpu, score_batch,
+                                     device_scoring.model ? &device_scoring : nullptr, tolerances, shared ? &*shared : nullptr);
+      };
+      if (shared || !fi.isWithoutFragments()) { query(); } // (an open search on the GPU gives its spectra in one piece)
+      else
+      {
+        std::exception_ptr query_error;
+        OmpRootThread thread = feederThread([&]()
+        {
+          const OnScopeExit ended([&feeder]() // (also after an exception)
+          {
+            {
+              const std::lock_guard<std::mutex> lock(feeder.mutex);
+              feeder.ended = true;
+            }
+            feeder.changed.notify_all();
+          });
+          query();
+        }, query_error);
+        {
+          const OnScopeExit join([&thread]() { thread.join(); }); // (also after an exception here)
+          std::unique_lock<std::mutex> lock(feeder.mutex);
+          feeder.changed.wait(lock, [&feeder]() { return feeder.on_device || feeder.ended; });
+          if (feeder.on_device && device_taken_) // (on this thread, whose OpenMP threads it sets)
+          {
+            lock.unlock();
+            device_taken_();
+            lock.lock();
+          }
+          while (true)
+          {
+            feeder.changed.wait(lock, [&feeder]() { return feeder.begin < feeder.end || feeder.ended; });
+            if (feeder.begin == feeder.end) { break; }
+            const Size begin = std::exchange(feeder.begin, feeder.end), end = feeder.end;
+            lock.unlock();
+            score_range(begin, end);
+            lock.lock();
+          }
+        }
+        if (query_error) { std::rethrow_exception(query_error); }
+      }
+      sw.stop();
+      if (n_gpu > 0)
+      {
+        OPENMS_LOG_INFO << "[ProSE] Candidates of " << n_gpu << " of " << spectra.size() << " spectra searched on the GPU in "
+                        << sw.getClockTime() << " s, those of "
+                        << std::count(on_gpu.begin(), on_gpu.end(), FragmentIndex::CandidateScoring::SCORED) << " scored there" << std::endl;
+      }
+      if (shared)
+      {
+        Size n_cores = 0;
+        for (Size s = 0; s < spectra.size(); ++s) { n_cores += shared->taken[s] == FragmentIndex::Shared::CORES; }
+        if (n_cores > 0) { OPENMS_LOG_INFO << "[ProSE] Beside the GPU, the cores searched the candidates of " << n_cores << " of " << spectra.size() << " spectra." << std::endl; }
+      }
+    }
+    if (!in_batches && !shared) { score_in_order(order); }
+    else
+    {
+      // Left to the CPU: by a failure of the GPU, or too many peaks for it. One of them can take as long as many batches, which
+      // held up the loop of each batch that had one: together here, handed out one by one. (Not those the cores searched.)
+      std::vector<SignedSize> rest;
+      for (const SignedSize s : order)
+      {
+        if (!on_gpu[s] && !(shared && shared->taken[s] == FragmentIndex::Shared::CORES)) { rest.push_back(s); }
+      }
+      score_in_order(rest, false, 1);
     }
     OPENMS_LOG_DEBUG << "[ProSE] Scored " << n_spectra << " spectra with " << std::max(1, scoring_threads.load(std::memory_order_relaxed)) << " OpenMP threads" << std::endl;
     endProgress();
@@ -1298,6 +2068,7 @@ namespace OpenMS
                                          double fragment_tol,
                                          bool fragment_tol_ppm,
                                          bool open_search_mode,
+                                         const FragmentIndex::Tolerances& tolerances,
                                          std::vector<CoIsolatedPSM_>& psms,
                                          std::vector<std::vector<AnnotatedHit_>>& hits,
                                          std::vector<CandidatePoolStats_>& pool_stats) const
@@ -1399,7 +2170,7 @@ namespace OpenMS
         std::vector<std::vector<AnnotatedHit_>> batch_hits(residuals.size());
         std::vector<CandidatePoolStats_> batch_stats(residuals.size());
         scoreSpectraAgainstIndex_(residuals, fi, db, generators, fragment_tol, fragment_tol_ppm, open_search_mode,
-                                  batch_hits, batch_stats, "Scoring co-isolated precursors...");
+                                  batch_hits, batch_stats, "Scoring co-isolated precursors...", nullptr, nullptr, 0, nullptr, &tolerances);
         n_searched += residuals.size();
         residuals.clear(true);
         for (Size b = begin; b < end; ++b)
@@ -1452,251 +2223,5 @@ namespace OpenMS
     }
     OPENMS_LOG_INFO << "[ProSE] Chimeric search: " << n_searched << " co-isolated precursors searched, " << psms.size()
                     << " with a PSM (" << n_dropped << " more repeat a PSM of their spectrum and are dropped)." << std::endl;
-  }
-
-  // =====================================================================
-  // Chunked search implementation. Takes a pre-built decoy-augmented DB
-  // (from buildDecoyAugmentedDB_) and splits it into chunks for scoring.
-  // Called from the single-file search() wrapper and the multi-file wrapper.
-  // =====================================================================
-  ProSEAlgorithm::ExitCodes ProSEAlgorithm::searchChunked_(
-      PeakMap& spectra,
-      std::vector<FASTAFile::FASTAEntry>& full_db,
-      const DecoyStrategy_& strategy,
-      vector<ProteinIdentification>& protein_ids,
-      PeptideIdentificationList& peptide_ids) const
-  {
-    const Size n_chunks = (full_db.size() + database_chunk_size_ - 1) / database_chunk_size_;
-    if (chimeric_enabled_)
-    {
-      OPENMS_LOG_WARN << "[ProSE] chimeric:enabled is not supported with database:chunk_size > 0 and is ignored." << std::endl;
-    }
-    OPENMS_LOG_INFO << "[ProSE] Database chunking enabled: " << full_db.size()
-                    << " proteins (incl. decoys), chunk_size=" << database_chunk_size_
-                    << " → " << n_chunks << " chunks." << std::endl;
-
-    bool fragment_mass_tolerance_unit_ppm = (fragment_mass_tolerance_unit_ == "ppm");
-    bool open_search_mode = isOpenSearchMode_();
-    FragmentIonLikelihoodModel::PeakLists ion_evidence; // annotate:self_trained_ion_priors
-    PeakMap evidence_spectra, query_spectra;
-    PeakMap* query_ptr = query_raw_spectrum_ ? &query_spectra : nullptr;
-    PeakMap* evidence_ptr = param_.getValue("annotate:local_fragment_evidence").toBool() ? &evidence_spectra : nullptr;
-    PeakCharges_ peak_charges; // calibration:recalibrate curve: the correction in place (applyRecalibration_())
-    preprocessSearchedSpectra_(spectra, "", ion_evidence, evidence_ptr, query_ptr, &peak_charges);
-
-    // ions:by_activation: the chunk indices hold c and z+1 ions if electron-activated spectra are searched
-    const Size n_electron_activated = countElectronActivated_(spectra);
-    const bool electron_ions = n_electron_activated > 0;
-    if (electron_ions)
-    {
-      OPENMS_LOG_INFO << "[ProSE] " << n_electron_activated << " of " << spectra.size()
-                      << " spectra are electron-activated (ETD, ECD, EThcD or ETciD) and are also scored"
-                      << " with c and z+1 ions." << std::endl;
-    }
-
-    // Effective tolerances — may be narrowed by calibration below. Kept asymmetric
-    // (lower / upper separately) so the FragmentIndex query can exploit the full
-    // calibrated window rather than the looser max() collapse.
-    double effective_precursor_tol_lower = precursor_mass_tolerance_lower_;
-    double effective_precursor_tol_upper = precursor_mass_tolerance_upper_;
-    double effective_fragment_tol = fragment_mass_tolerance_;
-
-    // Save originals so we can restore algo-level members after search (they may be
-    // mutated below for the OSMA mod-match tolerance computation).
-    const double orig_prec_tol_lower = precursor_mass_tolerance_lower_;
-    const double orig_prec_tol_upper = precursor_mass_tolerance_upper_;
-    bool calibration_applied = false;
-    // Restore algo-level tolerance members on every return path, and when an exception leaves this function (e.g. a
-    // worker exception that the scoring loop rethrows). Calibration may mutate them below; leaving them mutated would
-    // poison subsequent searches that reuse this ProSEAlgorithm instance (e.g. the multi-file wrapper, or a caller
-    // that catches the exception).
-    auto restore_tolerances = [&]()
-    {
-      if (calibration_applied)
-      {
-        calibration_applied = false;
-        precursor_mass_tolerance_lower_ = orig_prec_tol_lower;
-        precursor_mass_tolerance_upper_ = orig_prec_tol_upper;
-      }
-    };
-    const OnScopeExit restore_on_exit(restore_tolerances);
-
-    // Optional calibration on a strided sample of the full DB. The sample size is
-    // bounded (see buildCalibrationSample_) so calibration memory stays O(chunk)
-    // regardless of database_chunk_size_. Strided rather than first-N so small
-    // chunk_size values don't starve the calibration pool (#9182).
-    CalibrationResult_ cal; // (its recalibration, if any, is recorded in the search parameters below)
-    if (calibration_enabled_ && !open_search_mode)
-    {
-      std::vector<FASTAFile::FASTAEntry> cal_db = buildCalibrationSample_(full_db);
-      FragmentIndex cal_fi;
-      cal_fi.setParameters(fragmentIndexParameters_(electron_ions));
-      cal_fi.build(cal_db);
-
-      cal = runCalibrationPass_(spectra, cal_fi, cal_db, query_ptr, strategy.have_decoys ? strategy.decoy_string : std::string(),
-                                strategy.is_prefix, &peak_charges);
-      if (cal.success)
-      {
-        applyRecalibration_(cal, spectra, query_ptr, evidence_ptr, &ion_evidence, &peak_charges);
-        effective_fragment_tol = cal.fragment_tolerance;
-        if (!cal.extreme_bias)
-        {
-          effective_precursor_tol_lower = cal.cal_lower;
-          effective_precursor_tol_upper = cal.cal_upper;
-          precursor_mass_tolerance_lower_ = cal.cal_lower;
-          precursor_mass_tolerance_upper_ = cal.cal_upper;
-          calibration_applied = true;
-          OPENMS_LOG_INFO << "[ProSE] Calibration (chunked, strided sample): shift=" << cal.precursor_shift
-                          << " " << precursor_mass_tolerance_unit_
-                          << " -> window [-" << cal.cal_lower << ", +" << cal.cal_upper << "]"
-                          << " fragment=" << cal.fragment_tolerance << std::endl;
-        }
-        else
-        {
-          OPENMS_LOG_WARN << "[ProSE] Calibration: extreme bias, precursor calibration discarded. "
-                          << "Fragment calibration applied." << std::endl;
-        }
-      }
-    }
-
-    // 3. Prepare spectrum generators (once).
-    const SpectrumGenerators_ generators = spectrumGenerators_();
-
-    // 4. Allocate per-spectrum hit accumulator (persists across chunks).
-    // not reserved: most spectra keep few hits or none, and report:top_hits per spectrum ahead of time is a lot
-    vector<vector<AnnotatedHit_>> annotated_hits(spectra.size());
-    // Accumulates across chunks: every chunk contributes its own candidates for the
-    // same spectrum, and the pool features must see all of them.
-    std::vector<CandidatePoolStats_> pool_stats(spectra.size());
-
-    // 5. Chunk loop.
-    const Size chunk_size = database_chunk_size_;
-    Size chunk_idx = 0;
-    for (Size start = 0; start < full_db.size(); start += chunk_size)
-    {
-      ++chunk_idx;
-      const Size end = std::min(start + chunk_size, full_db.size());
-
-      OPENMS_LOG_INFO << "[ProSE] Chunk " << chunk_idx << ": proteins "
-                      << start << "–" << (end - 1) << " (" << (end - start) << " proteins)" << std::endl;
-
-      // Build FragmentIndex for this chunk only.
-      std::vector<FASTAFile::FASTAEntry> chunk_db(full_db.begin() + start, full_db.begin() + end);
-      FragmentIndex chunk_fi;
-      {
-        Param fi_params = fragmentIndexParameters_(electron_ions);
-        // Apply calibrated tolerances (if calibration succeeded above). Asymmetric
-        // lower/upper preserved — collapsing to max() would re-open the tight side
-        // of the calibrated window and admit spurious decoy candidates.
-        fi_params.setValue("fragment:mass_tolerance", effective_fragment_tol);
-        fi_params.setValue("precursor:mass_tolerance_lower", effective_precursor_tol_lower);
-        fi_params.setValue("precursor:mass_tolerance_upper", effective_precursor_tol_upper);
-        chunk_fi.setParameters(fi_params);
-      }
-      chunk_fi.build(chunk_db);
-
-      // Score all spectra against this chunk's index.
-      scoreSpectraAgainstIndex_(spectra, chunk_fi, chunk_db, generators,
-                                effective_fragment_tol, fragment_mass_tolerance_unit_ppm,
-                                open_search_mode, annotated_hits, pool_stats,
-                                "Scoring chunk " + StringUtils::toStr(chunk_idx) + "...", query_ptr, &full_db, start);
-
-    } // end chunk loop
-    query_spectra.clear(true);
-    for (auto& stats : pool_stats)
-    {
-      std::unordered_set<std::string>().swap(stats.seen_candidates);
-    }
-
-    // 6. Post-process merged hits (sort, annotate, PeptideIndexing, FDR).
-    //    This runs once on ALL hits accumulated across all chunks.
-    //    Set mod-match tolerance for open-search modification analysis downstream.
-    last_mod_match_tolerance_used_ = computeModMatchTolerance_();
-
-    startProgress(0, 1, "Post-processing PSMs...");
-    postProcessHits_(spectra,
-      annotated_hits,
-      pool_stats,
-      protein_ids,
-      peptide_ids,
-      searchTopHits_(),
-      modifications_fixed_,
-      modifications_variable_,
-      peptide_missed_cleavages_,
-      std::max(precursor_mass_tolerance_lower_, precursor_mass_tolerance_upper_),
-      effective_fragment_tol,
-      precursor_mass_tolerance_unit_,
-      fragment_mass_tolerance_unit_,
-      precursor_min_charge_,
-      precursor_max_charge_,
-      enzyme_,
-      "", // no database filename for in-memory search
-      evidence_ptr,
-      nullptr,
-      false,
-      cal.appliedFragmentRecalibration()
-      );
-    recordRecalibration_(cal, protein_ids);
-    // Release the hits and the additional peak list before PeptideIndexing.
-    freeOnOwnerThreads(annotated_hits, [&pool_stats](SignedSize i) { return pool_stats[i].scoring_thread; }); // (where scored)
-    freeInParallel(pool_stats);
-    freeInParallel(evidence_spectra);
-    endProgress();
-
-    annotatePeptDeepFeatures_(spectra, protein_ids, peptide_ids);
-
-    // 7. PeptideIndexing against the FULL database (not per-chunk).
-    PeptideIndexing indexer;
-    Param param_pi = indexer.getParameters();
-    // Use the effective decoy marker/position that was actually searched. A
-    // non-empty string (decoy_prefix_ when target-only) avoids PeptideIndexing's
-    // own auto-detection; missing_decoy_action=silent keeps it quiet when none match.
-    param_pi.setValue("decoy_string", strategy.decoy_string.empty() ? decoy_prefix_ : strategy.decoy_string);
-    param_pi.setValue("decoy_string_position", strategy.is_prefix ? "prefix" : "suffix");
-    param_pi.setValue("enzyme:name", enzyme_);
-    param_pi.setValue("enzyme:specificity",
-                      EnzymaticDigestion::NamesOfSpecificity[peptide_enzyme_specificity_]);
-    param_pi.setValue("missing_decoy_action", "silent");
-    indexer.setParameters(param_pi);
-
-    PeptideIndexing::ExitCodes indexer_exit = indexer.run(full_db, protein_ids, peptide_ids);
-
-    if ((indexer_exit != PeptideIndexing::ExitCodes::EXECUTION_OK) &&
-        (indexer_exit != PeptideIndexing::ExitCodes::PEPTIDE_IDS_EMPTY))
-    {
-      restore_tolerances();
-      if (indexer_exit == PeptideIndexing::ExitCodes::DATABASE_EMPTY)
-        return ExitCodes::INPUT_FILE_EMPTY;
-      else if (indexer_exit == PeptideIndexing::ExitCodes::UNEXPECTED_RESULT)
-        return ExitCodes::UNEXPECTED_RESULT;
-      else
-        return ExitCodes::UNKNOWN_ERROR;
-    }
-
-    // 8. PSM-level FDR only. Protein-level FDR is the caller's responsibility
-    //    (matching the non-chunked search(spectra, ctx, ...) semantics — that
-    //    method also does PSM FDR only; the file-based search() and the single-file
-    //    searchWithModificationAnalysis overloads apply protein FDR post-call).
-    const bool has_decoys = strategy.have_decoys;
-
-    // Optional per-run ion priors need the target/decoy labels and the native scores: after
-    // PeptideIndexing, before FDR overwrites the scores.
-    if (self_trained_ion_priors_)
-    {
-      annotateIonPriors_(spectra, ion_evidence, protein_ids, peptide_ids);
-      ion_evidence.clear();
-    }
-
-    // Pre-FDR stats (target/decoy counts + HyperScore distribution).
-    capturePreFdrStats_(peptide_ids, last_run_stats_);
-
-    // PSM-level FDR, after Percolator rescoring with 'rescore' (see applyPsmFDR_)
-    last_percolator_ = applyPsmFDR_(protein_ids, peptide_ids, has_decoys, last_run_stats_, nullptr, &inference_only_peptide_ids_);
-
-    restore_tolerances();
-
-    collectRunStatistics_(spectra, protein_ids, peptide_ids, last_run_stats_);
-
-    return ExitCodes::EXECUTION_OK;
   }
 } // namespace OpenMS

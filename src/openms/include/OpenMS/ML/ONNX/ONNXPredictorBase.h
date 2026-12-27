@@ -39,13 +39,17 @@ namespace OpenMS
       at once, each on one thread (the session has one intra-op thread). On CPU, the small models of PeptDeep scale much
       better over their calls than within one call (2.2x faster with 16 threads), and the result of a
       call does not depend on the number of its threads.
+
+      Several threads may use one predictor at a time (each calls forEachBatch(), e.g. the files of a search that
+      share the loaded model): with @p threads 0, each of them runs its batches on its own OpenMP threads.
     */
     class OPENMS_DLLAPI ONNXPredictorBase
     {
     public:
         /// @brief Constructor initializes the generic ONNX session safely across platforms.
         /// @param[in] model_path Path to the ONNX model file.
-        /// @param[in] threads The model runs forEachBatch() runs at once (each on one thread); at least 1.
+        /// @param[in] threads The model runs forEachBatch() runs at once (each on one thread); at least 1. Or 0: as many
+        ///        as the calling thread has OpenMP threads (omp_get_max_threads()), looked up at each call.
         explicit ONNXPredictorBase(const std::string& model_path, int threads = 4);
 
         virtual ~ONNXPredictorBase();
@@ -79,19 +83,23 @@ namespace OpenMS
         /// @brief Return the number of model outputs.
         size_t getOutputCount() const;
 
+        /// @brief The model runs that forEachBatch() runs at once if the calling thread calls it now: the
+        ///        constructor's @p threads, or with 0 the OpenMP threads of the calling thread (1 without OpenMP).
+        int threads() const;
+
         /**
-          @brief Runs @p run on each batch of @p groups, up to the constructor's @p threads batches at once (with OpenMP)
+          @brief Runs @p run on each batch of @p groups, up to threads() batches at once (with OpenMP)
 
           The batches of a group are its consecutive slices of at most @p batch_size indices (the last one shorter);
           @p run(indices, n) gets one of them, e.g. to run the session on those peptides (Ort::Session::Run() may be
           called concurrently) and store their predictions. Once all have run, the first exception of a batch, if any,
-          is rethrown.
+          is rethrown. May be called by several threads at a time.
         */
         void forEachBatch(const std::vector<std::vector<size_t>>& groups, size_t batch_size,
                           const std::function<void(const size_t* indices, size_t n)>& run) const;
 
     private:
-        int threads_ = 1;
+        int threads_ = 1; ///< the constructor's threads (0: those of the calling thread, see threads())
         std::unique_ptr<Ort::SessionOptions> session_options_;
         std::unique_ptr<Ort::Session> session_;
         std::unique_ptr<Ort::MemoryInfo> memory_info_;

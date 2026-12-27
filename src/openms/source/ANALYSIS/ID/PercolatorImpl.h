@@ -128,6 +128,14 @@ namespace OpenMS
     /// Why the last training has no weights_text although it succeeded (an unexpected layout of the vendored output)
     std::string weights_error;
 
+    /// Percolator::setSerialSection(); with it, the destructor releases the process-wide state only if
+    /// holds_process_state (a rescore(), train() or score() that no section released: reset() sets it)
+    PercolatorSerialSection serial;
+    bool holds_process_state = false;
+    /// rescore() in a section next to the cores of other sections: the settings and feature names
+    /// of the vendored code are those that the first of them set (CoreShare_ in Percolator.cpp), the generator its thread's
+    bool shared_state = false;
+
     /// Pi0 (null fraction) estimated on the post-CV, post-TDC merged Scores
     /// set right before calcPep. Populated by rescore() and score(). Read by
     /// Percolator::getPi0(). Negative (-1.0) before the first call.

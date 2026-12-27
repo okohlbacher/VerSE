@@ -685,6 +685,7 @@ namespace OpenMS
     }
     // only the lists are written through a stream (constructing one costs more than formatting a number)
     std::stringstream ss;
+    ss.exceptions(std::ios::badbit | std::ios::failbit); // a failure of its buffer propagates (no cut-off list)
     switch (value_type_)
     {
       case DataValue::STRING_LIST: ss << *(data_.str_list_); 

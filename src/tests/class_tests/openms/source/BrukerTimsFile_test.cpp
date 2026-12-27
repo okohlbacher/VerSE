@@ -49,6 +49,10 @@
 #include <thread>
 #include <tuple>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 using namespace OpenMS;
 using namespace std;
 using namespace BrukerTimsTestData;
@@ -2391,6 +2395,89 @@ START_SECTION([EXTRA] DDA-PASEF precursors have the collision energy and fragmen
   TEST_EQUAL(prec.size(), 2)
   TEST_EQUAL(prec.at(1).getActivationMethods().empty(), true)
   TEST_EQUAL(prec.at(2).getActivationMethods().empty(), true)
+}
+END_SECTION
+
+START_SECTION([EXTRA] DDA-PASEF spectra and their order do not depend on the number of threads)
+{
+  // The frames of the precursors are decoded, and their spectra built, in batches of 32 precursors per thread
+  TempDir tmp;
+  std::vector<SyntheticFrame> frames;
+  std::map<uint32_t, std::vector<SyntheticPeak>> peaks;
+  std::string precursors, windows;
+  for (uint32_t id = 1; id <= 400; ++id)
+  {
+    const bool ms1 = id % 8 == 1;
+    frames.push_back({id, ms1 ? 0 : 8, '+', 0});
+    if (id % 7 == 0) continue; // no peaks (precursors with only such frames give no spectrum)
+    for (uint32_t scan : {120u, 150u, 151u, 450u}) peaks[id].push_back({scan, 100000 + scan + 37 * (id / 2), 10 + id % 11});
+  }
+  for (uint32_t id = 1; id <= 400; ++id)
+  {
+    if (id % 8 == 1) continue;
+    // two windows per frame; a precursor is fragmented in two consecutive frames, neighbouring precursors share frames
+    for (uint32_t w : {0u, 1u})
+    {
+      const uint32_t precursor = 2 * ((id + w) / 2) + w + 1;
+      const std::string begin = std::to_string(100 + 300 * w), end = std::to_string(201 + 300 * w);
+      windows += (windows.empty() ? "(" : ", (") + std::to_string(id) + ", " + begin + ", " + end + ", 500.25, 2.0, 30.0, " + std::to_string(precursor) + ")";
+    }
+  }
+  for (uint32_t precursor = 1; precursor <= 403; ++precursor)
+  {
+    precursors += (precursors.empty() ? "(" : ", (") + std::to_string(precursor) + ", 500.25, 500.3, 500.25, 2, 150.0, 1000.0, NULL)";
+  }
+  const auto addPrecursors = [&](const std::string& d)
+  {
+    SqliteConnector conn(d + "/analysis.tdf", SqliteConnector::SqlOpenMode::READWRITE);
+    conn.executeStatement("CREATE TABLE Precursors (Id INTEGER PRIMARY KEY, LargestPeakMz REAL, AverageMz REAL, MonoisotopicMz REAL, "
+                          "Charge INTEGER, ScanNumber REAL, Intensity REAL, Parent INTEGER);");
+    conn.executeStatement("INSERT INTO Precursors VALUES " + precursors + ";");
+    conn.executeStatement("CREATE TABLE PasefFrameMsMsInfo (Frame INTEGER NOT NULL, ScanNumBegin INTEGER NOT NULL, ScanNumEnd INTEGER NOT NULL, "
+                          "IsolationMz REAL NOT NULL, IsolationWidth REAL NOT NULL, CollisionEnergy REAL NOT NULL, Precursor INTEGER, "
+                          "PRIMARY KEY(Frame, ScanNumBegin)) WITHOUT ROWID;");
+    conn.executeStatement("INSERT INTO PasefFrameMsMsInfo VALUES " + windows + ";");
+  };
+  const std::string d = makeSyntheticTdf(tmp.getPath() + "/many.d", frames, peaks);
+  addPrecursors(d);
+  // frames 300 and 310 cannot be decoded
+  for (const uint32_t id : {300u, 310u})
+  {
+    frames[id - 1].num_peaks = 5;
+    peaks.erase(id);
+  }
+  const std::string corrupt = makeSyntheticTdf(tmp.getPath() + "/corrupt.d", frames, peaks);
+  addPrecursors(corrupt);
+
+  BrukerTimsFile f;
+  BrukerTimsFile::Config hill;
+  hill.ms2_centroid_algo = BrukerTimsFile::Config::CentroidAlgo::HILL_BASED;
+  hill.ms2_centroid_min_hill_length = 1;
+#ifdef _OPENMP
+  const int max_threads = omp_get_max_threads();
+#endif
+  for (const BrukerTimsFile::Config& config : {BrukerTimsFile::Config(), hill})
+  {
+    MSExperiment expected;
+    for (const int threads : {1, 2, 5})
+    {
+#ifdef _OPENMP
+      omp_set_num_threads(threads);
+#endif
+      MSExperiment exp;
+      f.load(d, exp, config);
+      if (threads == 1)
+      {
+        expected = exp;
+        TEST_EQUAL(std::count_if(exp.begin(), exp.end(), [](const MSSpectrum& s) { return s.getMSLevel() == 2; }) > 300, true)
+      }
+      TEST_STRING_EQUAL(spectraDifference(spectrumPointers(expected), spectrumPointers(exp)), "")
+      TEST_EQUAL(hasText(parseErrorOf([&] { f.load(corrupt, exp, config); }), "Frame 300: error uncompressing frame"), true)
+    }
+  }
+#ifdef _OPENMP
+  omp_set_num_threads(max_threads);
+#endif
 }
 END_SECTION
 

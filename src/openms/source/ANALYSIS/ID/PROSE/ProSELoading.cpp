@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <fstream>
 #include <functional>
@@ -30,6 +31,11 @@
 #include <iterator>
 #include <string_view>
 #include <utility>
+
+#ifndef _WIN32
+  #include <fcntl.h>
+  #include <unistd.h>
+#endif
 
 #ifdef _OPENMP
   #include <omp.h>
@@ -199,6 +205,55 @@ namespace OpenMS
       spectra.erase(std::remove_if(spectra.begin(), spectra.end(), [&keep](const MSSpectrum& s) { return !keep(s); }), spectra.end());
     }
 
+    // Byte ranges of a file, for the threads of loadMzMLChunked(): one pread() per range (not on Windows) instead of
+    // std::ifstream::read(), which libc++ (macOS) splits into reads of the 4 KB stream and FILE buffers (millions of
+    // system calls for a large data set).
+    class RangeReader
+    {
+    public:
+      explicit RangeReader(const std::string& filename) : filename_(filename) {}
+      RangeReader(const RangeReader&) = delete;
+      RangeReader& operator=(const RangeReader&) = delete;
+      ~RangeReader()
+      {
+#ifndef _WIN32
+        if (fd_ >= 0) { ::close(fd_); }
+#endif
+      }
+      /// Reads bytes [from, from + n) into @p out; false if the file has fewer or cannot be read
+      bool read(Size from, char* out, Size n)
+      {
+#ifndef _WIN32
+        if (fd_ < 0) { fd_ = ::open(filename_.c_str(), O_RDONLY | O_CLOEXEC); }
+        if (fd_ < 0) { return false; }
+        while (n > 0)
+        {
+          const ssize_t got = ::pread(fd_, out, n, static_cast<off_t>(from));
+          if (got < 0 && errno == EINTR) { continue; }
+          if (got <= 0) { return false; }
+          out += got;
+          from += static_cast<Size>(got);
+          n -= static_cast<Size>(got);
+        }
+        return true;
+#else
+        if (!file_.is_open()) { file_.open(to_path(filename_), std::ios::binary); }
+        file_.clear();
+        file_.seekg(static_cast<std::streamoff>(from));
+        file_.read(out, static_cast<std::streamsize>(n));
+        return static_cast<bool>(file_);
+#endif
+      }
+
+    private:
+      const std::string& filename_; // (a reference: copying could throw outside the per-chunk catch; the name outlives the reader)
+#ifndef _WIN32
+      int fd_ = -1;
+#else
+      std::ifstream file_;
+#endif
+    };
+
     // MzMLFile::load() with @p threads OpenMP threads (at least 2). The spectra are cut into chunks at
     // their <spectrum> start tags; every chunk is parsed together with the file's header and closing
     // tags by an MzMLFile of its own (MzMLFile::loadBuffer), and the spectra are joined in file order.
@@ -241,7 +296,7 @@ namespace OpenMS
       bool ok = true;
 #pragma omp parallel num_threads(threads)
       {
-        std::ifstream file; // opened by the thread's first block, in the try below
+        RangeReader file(filename); // opened by the thread's first block, in the try below
         std::string buffer;
 #pragma omp for schedule(dynamic, 1)
         for (SignedSize sb = 0; sb < static_cast<SignedSize>(n_blocks); ++sb)
@@ -249,14 +304,11 @@ namespace OpenMS
           bool read = false;
           try // exceptions (e.g. std::bad_alloc of the buffers) must not leave the parallel region
           {
-            if (!file.is_open()) { file.open(to_path(filename), std::ios::binary); }
             const Size b = static_cast<Size>(sb);
             const Size from = b * block;
             const Size end = std::min(block, size - from); // marks starting before end belong to this block
             buffer.resize(std::min(block + lookahead, size - from));
-            file.seekg(static_cast<std::streamoff>(from));
-            file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-            read = static_cast<bool>(file);
+            read = file.read(from, buffer.data(), buffer.size());
             for (Size i = 0; read && i < end; ++i)
             {
               const char* p = static_cast<const char*>(std::memchr(buffer.data() + i, '<', end - i));
@@ -278,7 +330,6 @@ namespace OpenMS
           {
 #pragma omp critical (ProSEAlgorithm_loadMzMLChunked)
             ok = false;
-            file.clear();
           }
         }
       }
@@ -381,23 +432,21 @@ namespace OpenMS
       {
 #pragma omp parallel num_threads(team)
       {
-        std::ifstream file; // opened by the thread's first chunk, in the try below
+        const bool names_counted = Internal::countMetaNamesOfThread(true); // (as those of the reader: ReadAhead)
+        RangeReader file(filename); // opened by the thread's first chunk, in the try below
         std::string chunk;
         for (Size c = next_chunk++; c < n_chunks_used; c = next_chunk++)
         {
           bool parsed = false;
           try // exceptions (a parse error, std::bad_alloc of the chunk text, ...) must not leave the parallel region
           {
-            if (!file.is_open()) { file.open(to_path(filename), std::ios::binary); }
             const bool last = c + 1 == n_chunks_used;
             const Size from = starts[first[c]];
             const Size to = last ? run_end : starts[first[c + 1]];
             chunk_text(first[c + 1] - first[c], chunk);
             const Size at = chunk.size();
             chunk.resize(at + (to - from));
-            file.seekg(static_cast<std::streamoff>(from));
-            file.read(chunk.data() + at, static_cast<std::streamsize>(to - from));
-            parsed = static_cast<bool>(file);
+            parsed = file.read(from, chunk.data() + at, to - from);
             if (parsed)
             {
               chunk += last ? end_of_run : "</spectrumList>" + end_of_run;
@@ -423,9 +472,9 @@ namespace OpenMS
           if (!parsed)
           {
             chunks_ok = false;
-            file.clear();
           }
         }
+        Internal::countMetaNamesOfThread(names_counted);
       }
       };
       {
@@ -548,7 +597,7 @@ namespace OpenMS
       else
       {
         // An mzPeak file is read whole here (MzPeakFile decodes its spectra with the OpenMP threads of this thread,
-        // and skips the MS1 spectra before decoding them); not in the background like an mzML file (see search()).
+        // and skips the MS1 spectra before decoding them); after the first file in the background, as an mzML file.
         f.loadExperiment(filename, spectra, {FileTypes::MZML, FileTypes::BRUKER_TDF, FileTypes::RAW, FileTypes::MZPEAK});
         removeUnkept(spectra.getSpectra(), keep); // (Bruker .d, Thermo .raw, mzPeak)
       }

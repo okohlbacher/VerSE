@@ -11,6 +11,7 @@
 
 ///////////////////////////////
 #include <OpenMS/ANALYSIS/ID/FragmentIndex.h>
+#include <OpenMS/ANALYSIS/ID/HyperScore.h>
 #include <OpenMS/SYSTEM/File.h>
 #include <OpenMS/CHEMISTRY/AASequence.h>
 #include <OpenMS/CHEMISTRY/EmpiricalFormula.h>
@@ -18,6 +19,7 @@
 #include <OpenMS/CHEMISTRY/ModifiedPeptideGenerator.h>
 #include <OpenMS/CHEMISTRY/TheoreticalSpectrumGenerator.h>
 #include <OpenMS/CONCEPT/Constants.h>
+#include <OpenMS/CONCEPT/LogStream.h>
 #include <OpenMS/DATASTRUCTURES/ListUtils.h>
 #include <OpenMS/FORMAT/FASTAFile.h>
 #include <OpenMS/SYSTEM/TempFiles.h>
@@ -25,15 +27,24 @@
 #include <OpenMS/KERNEL/MSSpectrum.h>
 #include <OpenMS/KERNEL/Peak1D.h>
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
+#include <future>
 #include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <set>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
 #include <tuple>
 #ifdef _OPENMP
   #include <omp.h>
@@ -54,20 +65,49 @@
   - Peptides are sorted by precursor_mz_ (non-decreasing).
   - Fragments are bucketed and within each bucket sorted by peptide_idx_.
 */
+#include "../../../../openms/source/ANALYSIS/ID/GPU/CandidateScorer.h"
+
 using namespace OpenMS;
 using namespace std;
+
+// Said by a section, or a part of one, that checks nothing without a GPU
+#define SKIPPED_WITHOUT_GPU STATUS("skipped: " << (FragmentIndex::hasGPUBackend() ? "no GPU device" : "OpenMS was built without a GPU backend"))
 
 // Helper test subclass exposing internal invariants (fi_peptides_, fi_fragments_, bucketsize_).
 // Only used in tests to assert ordering and to craft white-box expectations.
 class FragmentIndex_test : public FragmentIndex
 {
 public:
+  /// The failures and checks the GPU sections inject (resetHooks() after each)
+  using Hooks = GPUTestHooks_;
+  static Hooks& hooks() { return gpuTestHooks_(); }
+  static void resetHooks()
+  {
+    hooks() = Hooks();
+    hooks().device_index = 0; // (the GPU search without fragments without the fragment index, unless a section asks for it)
+  }
+
+  /// Whether sortAndBucketFragments_() (@p stop as there) gives the fragments of this built index again, from their m/z order
+  bool sortsAgain(const std::atomic<bool>* stop)
+  {
+    std::vector<Fragment> fragments = fi_fragments_;
+    std::sort(fragments.begin(), fragments.end(), [](const Fragment& a, const Fragment& b) { return std::tie(a.fragment_mz_, a.peptide_idx_) < std::tie(b.fragment_mz_, b.peptide_idx_); });
+    std::vector<float> bucket_min_mz;
+    sortAndBucketFragments_(fragments, bucket_min_mz, 1, stop);
+    return bucket_min_mz == bucket_min_mz_ && std::equal(fragments.begin(), fragments.end(), fi_fragments_.begin(), fi_fragments_.end(),
+             [](const Fragment& a, const Fragment& b) { return a.peptide_idx_ == b.peptide_idx_ && a.fragment_mz_ == b.fragment_mz_; });
+  }
+
   /// The spans that generatePeptides() gave no entries since an earlier span has the same residues and context
   Size spanRepeatCount() const { return span_repeats_.size(); }
   /// generatePeptides() collapses the repeated spans with at least this many subsets of modification slots (0: all)
   void setSpanCollapseMinSubsets(Size subsets) { span_collapse_min_subsets_ = subsets; }
   Size spanCollapseMinSubsets() const { return span_collapse_min_subsets_; }
+  /// The bins of masses that getPeptidesInMassWindow() searches one of (0: it searches all entries)
+  Size massBinCount() const { return mass_bins_.size(); }
+  void dropMassBins() { mass_bins_.clear(); }
   using FragmentIndex::MassBins;
+  using FragmentIndex::generatePeptides;
   using FragmentIndex::partition;
   using FragmentIndex::routes;
   using FragmentIndex::buildBin;
@@ -76,6 +116,16 @@ public:
   {
     ModSlot slots[MAX_MOD_SLOTS];
     return buildModSlots_(sequence.data(), sequence.size(), slots, protein_nterm, protein_cterm);
+  }
+
+  /// The full ids of the modifications of the variable modification slots of @p sequence in slot (bit) order, joined by ", "
+  std::string modificationSlotIds(const std::string& sequence) const
+  {
+    ModSlot slots[MAX_MOD_SLOTS];
+    const Size n = buildModSlots_(sequence.data(), sequence.size(), slots, false, false);
+    std::string ids;
+    for (Size i = 0; i < n; ++i) ids += (i == 0 ? "" : ", ") + slots[i].mod_ptr->getFullId();
+    return ids;
   }
 
   // Independent mass oracle: the indexed fragments of a peptide are its singly charged b and y ions.
@@ -168,7 +218,7 @@ public:
   // Replaces the fragments by @p fragments ({peptide index, m/z}) in the layout build() gives them:
   // ordered by (m/z, peptide index), cut into buckets of @p bucketsize, each bucket ordered by
   // (peptide index, m/z), bucket_min_mz_ the m/z of the first fragment by rank of each bucket.
-  // Only query() may be called afterwards: the skip tables of queryPeaks() are not rebuilt.
+  // Only query() may be called afterwards: the directories of queryPeaks() are not rebuilt.
   void installFragments(const std::vector<std::pair<UInt32, float>>& fragments, size_t bucketsize)
   {
     std::vector<Fragment> layout;
@@ -256,8 +306,32 @@ public:
   }
 };
 
+/// A search of @p db with @p params ('gpu' 'auto': too few fragments for the device, it stays on the CPU) after
+/// startGPUContext(): whether its context thread gave up the GPU context it had made. 1: yes; 0: the context stayed, or
+/// the backend has none to give up (Metal); -1: the thread asked no device. No GPU context of this process is left
+/// before (FragmentIndex::releaseGPUs(): no index may be on a device); @p before runs then, ahead of the search.
+static int contextGivenUp(const Param& params, const std::vector<FASTAFile::FASTAEntry>& db, const std::function<void()>& before = {})
+{
+  FragmentIndex::releaseGPUs();
+  std::ostringstream log; // of all threads
+  getGlobalLogDebug().insert(log);
+  if (before) before();
+  {
+    FragmentIndex small;
+    small.setParameters(params);
+    small.startGPUContext(params);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300)); // (the thread asks the device after 50 ms)
+    small.build(db);
+  } // (waits for the thread)
+  getGlobalLogDebug().remove(log);
+  const std::string text = log.str();
+  if (text.find("GPU context thread done") == std::string::npos || text.find(": device ") == std::string::npos) return -1;
+  return text.find("GPU context of device") != std::string::npos ? 1 : 0;
+}
+
 //////////////////////////////
 START_TEST(FragmentIndex, "$Id")
+FragmentIndex_test::resetHooks();
 
 //////////////////////////////
 
@@ -952,6 +1026,24 @@ START_SECTION(fixed_plus_variable_mods)
 }
 END_SECTION
 
+// The variable modifications of a residue take their slots (bits) in the order of their full ids: neither in the order
+// of the parameter nor in that of their heap addresses (getModifications() returns a hash map keyed by pointer), which
+// changes from run to run and decides the slots past the 31st and the order of equal-mass peptidoforms.
+START_SECTION([EXTRA] variable modifications take their slots in the order of their full ids)
+{
+  const std::vector<std::string> by_id{"Label:13C(6)15N(2)+TMT6plex (K)", "Phospho (S)", "TMT6plex (K)", "TMT6plex (S)"};
+  for (const std::vector<std::string>& variable : {by_id, std::vector<std::string>(by_id.rbegin(), by_id.rend())})
+  {
+    FragmentIndex_test fi;
+    auto params = fi.getParameters();
+    params.setValue("modifications:variable", variable);
+    params.setValue("modifications:fixed", std::vector<std::string>{});
+    fi.setParameters(params);
+    TEST_EQUAL(fi.modificationSlotIds("SK"), "Phospho (S), TMT6plex (S), Label:13C(6)15N(2)+TMT6plex (K), TMT6plex (K)")
+  }
+}
+END_SECTION
+
 // Cross-validate bitmask enumeration against ModifiedPeptideGenerator.
 // For each test case: build FragmentIndex with bitmask path, also run
 // ModifiedPeptideGenerator independently, then compare:
@@ -1430,6 +1522,175 @@ START_SECTION((getPeptidesInMassWindow half-open contract))
   TEST_EQUAL(r8.first, 1u);
   // peptide 2 (mass == upper bound) IS included; peptide 3 is not.
   TEST_EQUAL(r8.second, 3u);   // [1, 3) contains peptides 1 and 2
+}
+END_SECTION
+
+START_SECTION(([EXTRA] getPeptidesInMassWindow(): the mass bins give the range of a search among all entries))
+{
+  using Range = std::pair<size_t, size_t>;
+  // the search among all entries
+  const auto plain = [](const FragmentIndex& fi, float mass, const std::pair<float, float>& window) -> Range
+  {
+    const auto& peptides = fi.getPeptides();
+    if (window.first > window.second) return {0, 0};
+    const auto lower = std::lower_bound(peptides.begin(), peptides.end(), mass + window.first,
+                                        [](const FragmentIndex::Peptide& a, float b) { return a.precursor_mz_ < b; });
+    const auto upper = std::upper_bound(peptides.begin(), peptides.end(), mass + window.second,
+                                        [](float b, const FragmentIndex::Peptide& a) { return b < a.precursor_mz_; });
+    return {static_cast<size_t>(lower - peptides.begin()), static_cast<size_t>(upper - peptides.begin())};
+  };
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const std::vector<std::pair<float, float>> windows = {{0.0f, 0.0f}, {-0.0005f, 0.0005f}, {-0.02f, 0.01f}, {-1.5f, 3.0f}, {-150.0f, 500.0f},
+                                                        {0.0f, 1.0f / 1024.0f}, {-1.0f / 1024.0f, 0.0f}, {0.01f, -0.01f}, {-inf, 0.0f}, {0.0f, inf},
+                                                        {-1.0e9f, 1.0e9f}, {nan, 0.0f}, {0.0f, nan}};
+  // Compares getPeptidesInMassWindow() with the search among all entries: around every entry, on the borders of its
+  // bin and of the next one, below the lightest and above the heaviest entry, for a negative, infinite or NaN mass
+  Size checked = 0, differences = 0;
+  const auto compare = [&](const FragmentIndex& fi)
+  {
+    std::vector<float> masses = {-5.0f, -0.0f, 0.0f, 1.0f / 2048.0f, 1.0f, 15999.9995f, 16000.0f, 20000.0f, 1.0e9f, 3.0e38f, inf, -inf, nan};
+    for (const auto& peptide : fi.getPeptides())
+    {
+      const float mass = peptide.precursor_mz_;
+      const float border = std::floor(mass * 1024.0f) / 1024.0f;
+      for (const float m : {mass, std::nextafter(mass, 0.0f), std::nextafter(mass, inf), border, std::nextafter(border, 0.0f),
+                            border + 1.0f / 1024.0f, std::nextafter(border + 1.0f / 1024.0f, 0.0f), mass - 300.0f, mass + 300.0f})
+      {
+        masses.push_back(m);
+      }
+    }
+    for (const float mass : masses)
+    {
+      for (const auto& window : windows)
+      {
+        differences += (fi.getPeptidesInMassWindow(mass, window) == plain(fi, mass, window)) ? 0 : 1;
+        ++checked;
+      }
+    }
+  };
+
+  FragmentIndex_test fi;
+  // not built: no entries, no bins
+  TEST_EQUAL(fi.massBinCount(), 0)
+  compare(fi);
+  TEST_TRUE(fi.getPeptidesInMassWindow(500.0f, {-10.0f, 10.0f}) == Range(0, 0))
+
+  Param p = fi.getParameters();
+  p.setValue("decoys", "false");
+  p.setValue("enzyme", "no cleavage");
+  p.setValue("peptide:min_size", 1);
+  fi.setParameters(p);
+  // one entry
+  fi.build({{"P1", "", "AAAAAK"}});
+  TEST_EQUAL(fi.getPeptides().size(), 1)
+  TEST_EQUAL(fi.massBinCount(), 3) // (the bin of the entry, and two more)
+  compare(fi);
+  TEST_TRUE(fi.getPeptidesInMassWindow(fi.getPeptides()[0].precursor_mz_, {0.0f, 0.0f}) == Range(0, 1))
+  // no entries (the only peptide is too short)
+  p.setValue("peptide:min_size", 7);
+  fi.setParameters(p);
+  fi.build({{"P1", "", "AAAAAK"}});
+  TEST_EQUAL(fi.getPeptides().size(), 0)
+  TEST_EQUAL(fi.massBinCount(), 0)
+  compare(fi);
+
+  // many entries, some of equal mass and some in one bin (G + G and N differ by 0.00000 Da, K and Q by 0.036 Da)
+  p.setValue("enzyme", "Trypsin");
+  p.setValue("peptide:min_size", 5);
+  p.setValue("peptide:missed_cleavages", 2);
+  p.setValue("modifications:variable", std::vector<std::string>{"Oxidation (M)"});
+  fi.setParameters(p);
+  const std::vector<FASTAFile::FASTAEntry> db = {{"P1", "", "MPEPGGTIDEKPEPNTIDEKAMDEQKMSTQMPEPKGGQMSTMK"},
+                                                 {"P2", "", "PEPTIDEQRPEPTIDEKRAMDEKKMSTKMPEPRGGKMSTMRCMQEDKQQMMCR"},
+                                                 {"P3", "", "TIDEPEPKEDITPEPKAAGGSSKAANSSKGGAASSKWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWK"}};
+  fi.build(db);
+  TEST_TRUE(fi.getPeptides().size() > 50)
+  TEST_TRUE(fi.massBinCount() > 0)
+  compare(fi);
+  // the search among all entries (no bins) gives the same ranges
+  FragmentIndex_test all;
+  all.setParameters(p);
+  all.build(db);
+  all.dropMassBins();
+  TEST_EQUAL(all.massBinCount(), 0)
+  Size differences_all = 0;
+  for (const auto& peptide : fi.getPeptides())
+  {
+    for (const auto& window : windows)
+    {
+      differences_all += (fi.getPeptidesInMassWindow(peptide.precursor_mz_, window) == all.getPeptidesInMassWindow(peptide.precursor_mz_, window)) ? 0 : 1;
+    }
+  }
+  TEST_EQUAL(differences_all, 0)
+  // another build, generatePeptides() and clear() leave no bins of the entries before
+  const Size bins_before = fi.massBinCount();
+  fi.build({{"P1", "", "AAAAAK"}});
+  TEST_EQUAL(fi.getPeptides().size(), 1)
+  TEST_TRUE(fi.massBinCount() > 0 && fi.massBinCount() < bins_before)
+  compare(fi);
+  fi.generatePeptides(db); // (adds the peptides of db to the one of the build)
+  TEST_TRUE(fi.getPeptides().size() > 50)
+  TEST_EQUAL(fi.massBinCount(), 0)
+  compare(fi);
+  fi.build(db);
+  TEST_EQUAL(fi.massBinCount(), bins_before)
+  fi.clear();
+  TEST_EQUAL(fi.massBinCount(), 0)
+  compare(fi);
+
+  // a database in parts by mass: the index of a part has the bins of its mass range only
+  {
+    Param routed = p;
+    routed.setValue("peptide:deduplicate", "true");
+    routed.setValue("precursor:mass_tolerance_lower", 20.0);
+    routed.setValue("precursor:mass_tolerance_upper", 20.0);
+    routed.setValue("precursor:mass_tolerance_unit", "ppm");
+    TempDir temp;
+    FragmentIndex_test::MassBins parts;
+    parts.directory = temp.getPath();
+    parts.width = 256;
+    FragmentIndex_test planner;
+    planner.setParameters(routed);
+    planner.partition(db, 1, parts);
+    Size built = 0;
+    for (Size b = 0; b < parts.counts.size(); ++b)
+    {
+      if (parts.counts[b] == 0) continue;
+      FragmentIndex_test part;
+      part.setParameters(routed);
+      part.buildBin(db, parts, b);
+      ++built;
+      const float lightest = part.getPeptides().front().precursor_mz_, heaviest = part.getPeptides().back().precursor_mz_;
+      TEST_EQUAL(part.massBinCount(), static_cast<Size>(heaviest * 1024.0f) - static_cast<Size>(lightest * 1024.0f) + 3)
+      TEST_TRUE(part.massBinCount() <= 256 * 1024 + 3)
+      compare(part);
+    }
+    TEST_TRUE(built > 1)
+  }
+
+  // an entry of 16000 Da or more: no bins (a bin number would not be exact), all entries are searched
+  p.setValue("enzyme", "no cleavage");
+  p.setValue("peptide:min_size", 1);
+  p.setValue("peptide:max_size", 200);
+  p.setValue("peptide:max_mass", 40000);
+  p.setValue("modifications:variable", std::vector<std::string>{});
+  fi.setParameters(p);
+  fi.build({{"P1", "", "AAAAAK"}, {"P2", "", std::string(90, 'W')}});
+  TEST_EQUAL(fi.getPeptides().size(), 2)
+  TEST_TRUE(fi.getPeptides().back().precursor_mz_ > 16000.0f)
+  TEST_EQUAL(fi.massBinCount(), 0)
+  compare(fi);
+  // and just below: bins
+  fi.build({{"P1", "", "AAAAAK"}, {"P2", "", std::string(85, 'W')}});
+  TEST_EQUAL(fi.getPeptides().size(), 2)
+  TEST_TRUE(fi.getPeptides().back().precursor_mz_ > 15800.0f && fi.getPeptides().back().precursor_mz_ < 16000.0f)
+  TEST_EQUAL(fi.massBinCount(), static_cast<Size>(fi.getPeptides().back().precursor_mz_ * 1024.0f)
+                                - static_cast<Size>(fi.getPeptides().front().precursor_mz_ * 1024.0f) + 3)
+  compare(fi);
+
+  TEST_TRUE(checked > 10000)
+  TEST_EQUAL(differences, 0)
 }
 END_SECTION
 
@@ -4006,7 +4267,7 @@ START_SECTION(([EXTRA] optional peptidoform deduplication preserves modification
     };
     append_hit(2, 8);
     append_hit(3, 7);
-    FragmentIndex::ChunkMerger(part, db, 0).merge(local, best);
+    FragmentIndex::ChunkMerger(part, db, 0).merge(local, best, {{1.5, 9}, {2.5, 10}}); // (with the scores of the GPU)
     ABORT_IF(best.size() != 2)
     local.clear();
     append_hit(4, 9);
@@ -4017,6 +4278,9 @@ START_SECTION(([EXTRA] optional peptidoform deduplication preserves modification
     TEST_EQUAL(best.front().peptide.protein_idx, 1)
     TEST_EQUAL(best.back().charge, 2)
     TEST_EQUAL(best.back().peptide.protein_idx, 0)
+    TEST_TRUE(std::isnan(best.front().score)) // (of a part without them)
+    TEST_EQUAL(best.back().score, 1.5)
+    TEST_EQUAL(best.back().ions, 9)
   }
 
   // Rebuilding with the default restores every occurrence; clear() carries no identity state.
@@ -4129,6 +4393,55 @@ START_SECTION(([EXTRA] peptidoform deduplication keeps the first entry of every 
   TEST_TRUE(span_repeats[1] > span_repeats[3])
   TEST_TRUE(span_repeats[3] > 0)
   TEST_EQUAL(span_repeats.back(), 0)
+}
+END_SECTION
+
+START_SECTION(([EXTRA] peptidoform deduplication keeps the first entry of every peptidoform also in long runs of site isomers))
+{
+  // The site isomers of a phosphopeptide have one mass: 4 of 9 sites make a run of 126 entries per occurrence, more than
+  // the 64 from which the keys of a run are hashed. With a protein-terminal variable modification, an occurrence at a
+  // protein's start has other modification slots than one inside a protein, so the key comes from the rendered peptidoform.
+  const string block = "SSTSYSTSSK";
+  const vector<FASTAFile::FASTAEntry> db = {
+    {"P0", "", block + "AMDEQK"}, {"P1", "", "AMDEQK" + block}, {"P2", "", "M" + block}, {"P3", "", "AMDEQK" + block + "AMDEQK" + block}};
+  FragmentIndex_test fi;
+  Param p = fi.getParameters();
+  p.setValue("decoys", "false");
+  p.setValue("peptide:min_size", 5);
+  p.setValue("peptide:missed_cleavages", 1);
+  p.setValue("modifications:fixed", vector<string>{});
+  p.setValue("modifications:variable", vector<string>{"Phospho (S)", "Phospho (T)", "Phospho (Y)", "Acetyl (Protein N-term)"});
+  p.setValue("modifications:variable_max_per_peptide", 4);
+  p.setValue("peptide:deduplicate", "false");
+  fi.setParameters(p);
+  fi.build(db);
+  vector<string> expected;
+  std::set<string> seen;
+  map<double, Size> run_lengths;
+  for (const auto& peptide : fi.getPeptides())
+  {
+    const string rendered = fi.reconstructModifiedSequence(peptide, db).toString();
+    if (seen.insert(rendered).second) { expected.push_back(rendered + "@" + std::to_string(peptide.protein_idx)); }
+    ++run_lengths[peptide.precursor_mz_];
+  }
+  Size longest = 0;
+  for (const auto& run : run_lengths) { longest = std::max(longest, run.second); }
+  TEST_TRUE(longest > 64)
+  TEST_TRUE(expected.size() < fi.getPeptides().size())
+  p.setValue("peptide:deduplicate", "true");
+  fi.setParameters(p);
+  for (const Size min_subsets : {Size(0), std::numeric_limits<Size>::max()}) // all repeated spans collapsed before, or none
+  {
+    fi.setSpanCollapseMinSubsets(min_subsets);
+    fi.build(db);
+    vector<string> observed;
+    for (const auto& peptide : fi.getPeptides())
+    {
+      observed.push_back(fi.reconstructModifiedSequence(peptide, db).toString() + "@" + std::to_string(peptide.protein_idx));
+    }
+    TEST_EQUAL(observed.size(), expected.size())
+    TEST_TRUE(observed == expected)
+  }
 }
 END_SECTION
 
@@ -4718,6 +5031,9 @@ START_SECTION((void getProteinOccurrences(Size peptide_idx, const std::vector<FA
     {{"Carbamidomethyl (C)"}, {"Carbamidomethyl (C)", "Oxidation (M)"}}}; // fixed and variable: deduplicated as strings
   using Occurrences = vector<pair<UInt32, UInt32>>;
   Size checked = 0, mismatches = 0, repeated = 0, removed = 0;
+  // Entries with the mass, residues and modification slots of the entry before them (the entries of one mass are
+  // neighbours): with peptide:deduplicate there are none, which is why getProteinOccurrences() then looks at no other entry
+  Size twins = 0, twins_deduplicated = 0;
   for (const Config& config : configs)
   {
     for (const string clip : {"false", "true"})
@@ -4757,6 +5073,20 @@ START_SECTION((void getProteinOccurrences(Size peptide_idx, const std::vector<FA
           fi.build(db);
           TEST_TRUE(fi.hasProteinOccurrences(db))
           removed += all_entries - fi.getPeptides().size();
+          {
+            const auto& entries = fi.getPeptides();
+            for (Size i = 0; i < entries.size(); ++i)
+            {
+              for (Size j = i; j-- > 0 && entries[j].precursor_mz_ == entries[i].precursor_mz_;)
+              {
+                if (entries[j].mod_bitmask_ == entries[i].mod_bitmask_ && residues(entries[j]) == residues(entries[i]))
+                {
+                  ++(deduplicate == "true" ? twins_deduplicated : twins);
+                  break;
+                }
+              }
+            }
+          }
           for (Size i = 0; i < fi.getPeptides().size(); ++i)
           {
             Occurrences occurrences;
@@ -4774,6 +5104,8 @@ START_SECTION((void getProteinOccurrences(Size peptide_idx, const std::vector<FA
   TEST_EQUAL(mismatches, 0)
   TEST_EQUAL(repeated, 0)
   TEST_TRUE(removed > 0)
+  TEST_TRUE(twins > 0)
+  TEST_EQUAL(twins_deduplicated, 0)
 }
 END_SECTION
 
@@ -4828,7 +5160,7 @@ START_SECTION((bool hasProteinOccurrences(const std::vector<FASTAFile::FASTAEntr
 }
 END_SECTION
 
-START_SECTION((void build(const std::vector<FASTAFile::FASTAEntry>& fasta_entries, const std::function<const MSExperiment*(Size)>& searched_spectra)))
+START_SECTION((void build(const std::vector<FASTAFile::FASTAEntry>& fasta_entries, const std::function<const MSExperiment*(Size)>& searched_spectra, const Tolerances* reach = nullptr)))
 {
   // The index built for some spectra keeps only the peptides in their precursor windows, in their order: these
   // spectra get the same candidates (peptides, matched peaks, charges, isotope errors) as from the full index.
@@ -4916,6 +5248,64 @@ START_SECTION((void build(const std::vector<FASTAFile::FASTAEntry>& fasta_entrie
       TEST_EQUAL(a.num_matched_, b.num_matched_)
       TEST_EQUAL(a.precursor_charge_, b.precursor_charge_)
       TEST_EQUAL(a.isotope_error_, b.isotope_error_)
+    }
+  }
+
+  // reach: the windows of the restriction, for queries with wider tolerances than those of the parameters. Twice a window
+  // of 600 ppm passes the limit of a closed search (1000 ppm), but the parameters alone decide whether the search is open:
+  // the index is restricted, to the peptides in the wider windows. Of SAMPLEPEPTIDER's precursor (1584.8 Da, +/- 0.95 Da
+  // and +/- 1.90 Da): N for D is 0.98 Da lighter, N for D and Q for E 1.97 Da.
+  {
+    const std::vector<FASTAFile::FASTAEntry> close{
+      {"C0", "C0", "MAGDEFHILNPKSAMPLEPEPTIDERWYVTSNMLIHGFEDCAKLLIGHTDFEK"},
+      {"C1", "C1", "GASTCVLIMPFWKSAMPLEPEPTINERHKDENQSTGAVLKMEDITATESK"},
+      {"C2", "C2", "PQSTVWYACDEFGHILMNKSAMPLEPQPTINERAAGVHELPR"}};
+    MSExperiment one;
+    one.addSpectrum(make_spectrum("SAMPLEPEPTIDER", 2, 2));
+    const auto configure_closed = [&configure](FragmentIndex& fi)
+    {
+      configure(fi, 600.0);
+      Param p = fi.getParameters();
+      p.setValue("precursor:isotope_error_min", 0);
+      p.setValue("precursor:isotope_error_max", 0);
+      p.setValue("peptide:missed_cleavages", 0);
+      fi.setParameters(p);
+    };
+    const auto holds = [&close](FragmentIndex& fi, const std::string& sequence)
+    {
+      for (const FragmentIndex::Peptide& peptide : fi.getPeptides())
+      {
+        if (fi.reconstructModifiedSequence(peptide, close).toUnmodifiedString() == sequence) return true;
+      }
+      return false;
+    };
+    FragmentIndex all, narrow, wide;
+    configure_closed(all);
+    configure_closed(narrow);
+    configure_closed(wide);
+    all.build(close);
+    calls = 0;
+    const FragmentIndex::Tolerances reach{1200.0, 1200.0, 20.0f};
+    narrow.build(close, [&](Size) { ++calls; return &one; });
+    wide.build(close, [&](Size) { ++calls; return &one; }, &reach);
+    TEST_EQUAL(calls, 2) // (both restricted)
+    for (const std::string sequence : {"SAMPLEPEPTIDER", "SAMPLEPEPTINER", "SAMPLEPQPTINER"}) { TEST_EQUAL(holds(all, sequence), true) }
+    TEST_EQUAL(holds(narrow, "SAMPLEPEPTIDER"), true)
+    TEST_EQUAL(holds(narrow, "SAMPLEPEPTINER"), false)
+    TEST_EQUAL(holds(wide, "SAMPLEPEPTIDER"), true)
+    TEST_EQUAL(holds(wide, "SAMPLEPEPTINER"), true)
+    TEST_EQUAL(holds(wide, "SAMPLEPQPTINER"), false)
+    TEST_EQUAL(wide.getPeptides().size() < all.getPeptides().size(), true)
+    // a query with the tolerances of the reach gets the candidates of the full index
+    FragmentIndex::SpectrumMatchesTopN from_all, from_wide;
+    all.querySpectrum(one[0], close, from_all, false, &reach);
+    wide.querySpectrum(one[0], close, from_wide, false, &reach);
+    TEST_EQUAL(from_all.hits_.size() >= 2, true) // (the peptide and the one 0.98 Da lighter)
+    ABORT_IF(from_all.hits_.size() != from_wide.hits_.size())
+    for (Size k = 0; k < from_all.hits_.size(); ++k)
+    {
+      TEST_TRUE(same_peptide(all.getPeptides()[from_all.hits_[k].peptide_idx_], wide.getPeptides()[from_wide.hits_[k].peptide_idx_]))
+      TEST_EQUAL(from_all.hits_[k].num_matched_, from_wide.hits_[k].num_matched_)
     }
   }
 
@@ -5261,6 +5651,47 @@ START_SECTION(([EXTRA] query() matches the fragments on the bounds of a toleranc
     fi.installFragments(fragments, bucketsize);
     TEST_EQUAL(matched(peak_a), "1,2,3,4,11")
     TEST_EQUAL(matched(peak_b), "7,8,9")
+  }
+}
+END_SECTION
+
+// queryPeaks() counts in one byte and counts again with 32 bits if a counter wraps
+START_SECTION(([EXTRA] querySpectrum() counts more than 255 matches of a candidate))
+{
+  const std::vector<FASTAFile::FASTAEntry> entries {{"test1", "test1", "PEPTIDEAAGK"}};
+  FragmentIndex_test fi;
+  Param p = fi.getParameters();
+  p.setValue("precursor:min_charge", 1);
+  p.setValue("peptide:min_size", 7);
+  p.setValue("fragment:min_mz", 0);
+  p.setValue("fragment:mass_tolerance", 0.5);
+  p.setValue("fragment:mass_tolerance_unit", "Da");
+  p.setValue("modifications:variable", std::vector<std::string> {});
+  p.setValue("modifications:fixed", std::vector<std::string> {});
+  fi.setParameters(p);
+  fi.build(entries);
+  ABORT_IF(fi.getPeptides().size() != 1 || fi.getFragments().empty())
+  const float fragment = fi.getFragments().back().fragment_mz_;
+  for (const size_t num_peaks : {255, 256, 257, 600})
+  {
+    MSSpectrum spectrum;
+    spectrum.setMSLevel(2);
+    Precursor precursor;
+    precursor.setMZ(fi.getPeptides()[0].precursor_mz_);
+    precursor.setCharge(1);
+    spectrum.setPrecursors({precursor});
+    for (size_t k = 0; k < num_peaks; ++k) spectrum.emplace_back(fragment + 0.0001 * static_cast<double>(k), 1.0f);
+    uint32_t expected = 0; // of all fragments: another one may lie within the tolerance
+    for (const Peak1D& peak : spectrum)
+    {
+      const float mz = static_cast<float>(peak.getMZ());
+      for (const auto& f : fi.getFragments()) expected += f.fragment_mz_ >= mz - 0.5f && f.fragment_mz_ <= mz + 0.5f;
+    }
+    FragmentIndex::SpectrumMatchesTopN sms;
+    fi.querySpectrum(spectrum, entries, sms);
+    ABORT_IF(sms.hits_.size() != 1)
+    TEST_EQUAL(expected >= num_peaks, true)
+    TEST_EQUAL(sms.hits_[0].num_matched_, expected)
   }
 }
 END_SECTION
@@ -5875,6 +6306,8 @@ START_SECTION((static void restrictSearchParameters(Param& param)))
   TEST_EQUAL(defaults.getEntry("modifications:variable_max_per_peptide").max_int, 5)
   TEST_EQUAL(defaults.getEntry("precursor:isotope_error_min").min_int, -5)
   TEST_EQUAL(defaults.getDescription("peptide:motif"), p.getDescription("peptide:motif"))
+  // the class indexes the fragments unless asked for the GPU: query() and querySpectrum() without FASTA entries need them
+  TEST_EQUAL(defaults.getValue("gpu").toString(), "off")
 }
 END_SECTION
 
@@ -5958,6 +6391,54 @@ START_SECTION((static void precursorCharges(const Precursor& precursor, int min_
   precursor.setCharge(0);
   FragmentIndex::precursorCharges(precursor, 1, 65535, charges);
   TEST_EQUAL(charges.size(), 65535)
+}
+END_SECTION
+
+START_SECTION(([EXTRA] querySpectrum() at tolerances of the query: the hits of an index with these parameters))
+{
+  const std::vector<FASTAFile::FASTAEntry> db{{"P1", "", "MKACDEFMGNRHILNPQSTVWYAKMLDENQRTGSAMTNPEDLRKVEACDEFMGNRHYSQLKDWM"}};
+  Param p = FragmentIndex().getParameters();
+  p.setValue("gpu", "off");
+  p.setValue("peptide:enzyme_specificity", "none");
+  p.setValue("peptide:min_size", 7);
+  p.setValue("peptide:max_size", 25);
+  p.setValue("fragment:min_matched_ions", 1);
+  Param narrow_parameters = p;
+  narrow_parameters.setValue("precursor:mass_tolerance_lower", 2.0);
+  narrow_parameters.setValue("precursor:mass_tolerance_upper", 6.0);
+  narrow_parameters.setValue("fragment:mass_tolerance", 4.0);
+  FragmentIndex wide, narrow;
+  wide.setParameters(p);
+  wide.build(db);
+  narrow.setParameters(narrow_parameters);
+  narrow.build(db);
+  const FragmentIndex::Tolerances tolerances = narrow.getTolerances();
+  TheoreticalSpectrumGenerator tsg;
+  Size differ = 0, differ_from_wide = 0;
+  for (Size i = 0; i < wide.getPeptides().size(); ++i)
+  {
+    // precursor and fragment errors of -10 to 10 ppm
+    const AASequence sequence = wide.reconstructModifiedSequence(wide.getPeptides()[i], db);
+    PeakSpectrum spectrum;
+    tsg.getSpectrum(spectrum, sequence, 1, 1);
+    for (Size k = 0; k < spectrum.size(); ++k) { spectrum[k].setMZ(spectrum[k].getMZ() * (1.0 + (double(k % 21) - 10.0) * 1e-6)); }
+    Precursor precursor;
+    precursor.setMZ(sequence.getMZ(2) * (1.0 + (double(i % 21) - 10.0) * 1e-6));
+    precursor.setCharge(2);
+    spectrum.setPrecursors({precursor});
+    spectrum.setMSLevel(2);
+    std::vector<std::pair<Size, uint32_t>> hits[3];
+    for (int k = 0; k < 3; ++k) // the wide index, that at the tolerances of the narrow one, the narrow one
+    {
+      FragmentIndex::SpectrumMatchesTopN sms;
+      (k == 2 ? narrow : wide).querySpectrum(spectrum, db, sms, false, k == 1 ? &tolerances : nullptr);
+      for (const auto& hit : sms.hits_) { hits[k].emplace_back(hit.peptide_idx_, hit.num_matched_); }
+    }
+    differ += hits[1] != hits[2];
+    differ_from_wide += hits[1] != hits[0];
+  }
+  TEST_EQUAL(differ, 0)
+  TEST_EQUAL(differ_from_wide > 0, true)
 }
 END_SECTION
 
@@ -6116,6 +6597,2313 @@ START_SECTION(([EXTRA] mass routing preserves isotope windows at partition bound
     TEST_TRUE(candidates.hits_.empty())
   }
   TEST_TRUE(matched)
+}
+END_SECTION
+
+START_SECTION(([EXTRA] querySpectraOnGPU() without fragments: batches of more queries than the device counts at a time, and failed batches, keep the device))
+{
+  // Only with a GPU backend and a device: 'gpu' = 'always' leaves out the fragments then (and fails without a device).
+  // A spectrum without a recorded charge is searched at every charge of the range and every isotope error: 8 * 11 = 88
+  // queries, while the device counts at most 65,536 at a time. A batch of 2048 such spectra made the device fail, and
+  // with it the device for the rest of the run.
+  const std::vector<FASTAFile::FASTAEntry> db{
+    {"P1", "", "MKACDEFMGNRHILNPQSTVWYAKMLDENQRT"},
+    {"P2", "", "GSAMTNPEDLRKVEACDEFMGNRHYSQLKDWM"},
+    {"P3", "", "MSTTQNDLKEEAMRLAGVHCDFNPRSTWYQME"}};
+  FragmentIndex fi;
+  Param p = fi.getParameters();
+  p.setValue("gpu", "always");
+  p.setValue("peptide:enzyme_specificity", "none");
+  p.setValue("peptide:min_size", 7);
+  p.setValue("peptide:max_size", 25);
+  p.setValue("precursor:min_charge", 1);
+  p.setValue("precursor:max_charge", 8);
+  p.setValue("precursor:isotope_error_min", -5);
+  p.setValue("precursor:isotope_error_max", 5);
+  p.setValue("fragment:min_matched_ions", 2);
+  p.setValue("modifications:fixed", std::vector<std::string>{"Carbamidomethyl (C)"});
+  p.setValue("modifications:variable", std::vector<std::string>{"Oxidation (M)"});
+  fi.setParameters(p);
+  bool device = true;
+  try { fi.build(db); }
+  catch (const Exception::InvalidParameter&) { device = false; }
+  if (device && fi.isWithoutFragments())
+  {
+    // Theoretical spectra of the peptides, three of four without a charge: 68.75 queries per spectrum on average
+    MSExperiment spectra;
+    TheoreticalSpectrumGenerator tsg;
+    const Size num_spectra = 3000;
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      const AASequence sequence = fi.reconstructModifiedSequence(fi.getPeptides()[(i * 7919) % fi.getPeptides().size()], db);
+      PeakSpectrum theo;
+      tsg.getSpectrum(theo, sequence, 1, 2);
+      MSSpectrum spectrum;
+      for (Size k = 0; k < theo.size(); ++k) { if ((k + i) % 3 != 0) spectrum.push_back(theo[k]); }
+      if (i % 1000 == 500) // three spectra with more windows than fit the shared memory of a CUDA block
+      {
+        for (Size k = 0; k < 20000; ++k) spectrum.emplace_back(150.0 + 0.09 * double(k), 1.0f);
+        spectrum.sortByPosition();
+      }
+      Precursor precursor;
+      precursor.setMZ(sequence.getMZ(2 + i % 3));
+      precursor.setCharge(i % 4 == 0 ? 2 + i % 3 : 0);
+      spectrum.setPrecursors({precursor});
+      spectrum.setMSLevel(2);
+      spectra.addSpectrum(spectrum);
+    }
+    using Hits = std::vector<std::tuple<uint32_t, uint16_t, int16_t, Size>>;
+    const auto hits = [](const FragmentIndex::SpectrumMatchesTopN& sms)
+    {
+      Hits result;
+      for (const auto& hit : sms.hits_) result.emplace_back(hit.num_matched_, hit.precursor_charge_, hit.isotope_error_, hit.peptide_idx_);
+      return result;
+    };
+    std::vector<Hits> expected(num_spectra);
+    Size with_hits = 0;
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      FragmentIndex::SpectrumMatchesTopN sms;
+      fi.querySpectrum(spectra[i], db, sms, false);
+      expected[i] = hits(sms);
+      with_hits += !expected[i].empty();
+    }
+    TEST_EQUAL(with_hits > num_spectra / 2, true)
+
+    const std::vector<char> electron_ions(num_spectra, 0);
+    std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+    std::vector<char> done;
+    std::vector<std::pair<Size, Size>> ranges;
+    const auto batch_done = [&ranges](Size begin, Size end) { ranges.emplace_back(begin, end); };
+    // The spectra at which the batches end: by their number of queries (65,536; 11 isotope errors at one charge or eight), before 2,048 spectra
+    std::vector<Size> ends;
+    for (Size i = 0, queries = 0; i < num_spectra; ++i)
+    {
+      const Size more = spectra[i].getPrecursors()[0].getCharge() == 0 ? 88 : 11;
+      if (queries + more > 65536)
+      {
+        ends.push_back(i);
+        queries = 0;
+      }
+      queries += more;
+    }
+    ends.push_back(num_spectra);
+    TEST_EQUAL(ends.size(), 4)
+    TEST_EQUAL(ends[0] < 2048, true)
+    const auto at_end = [&ends](Size i) { return std::binary_search(ends.begin(), ends.end(), i); };
+    // Every spectrum done has the hits of querySpectrum(), every other none, by batches; the ranges follow each other from 0 (after
+    // the empty range of the start), each of one or more batches. Returns the number of spectra done.
+    const auto check = [&](Size handled)
+    {
+      Size num_done = 0, differ = 0;
+      for (Size i = 0; i < num_spectra; ++i)
+      {
+        num_done += done[i];
+        differ += hits(sms[i]) != (done[i] ? expected[i] : Hits());
+        if (i > 0 && done[i] != done[i - 1]) { TEST_EQUAL(at_end(i), true) }
+      }
+      TEST_EQUAL(differ, 0)
+      TEST_EQUAL(handled, num_done)
+      TEST_EQUAL(ranges.empty(), false)
+      TEST_EQUAL(ranges[0].first == 0 && ranges[0].second == 0, true)
+      for (Size r = 1; r < ranges.size(); ++r)
+      {
+        TEST_EQUAL(ranges[r].first, ranges[r - 1].second)
+        TEST_EQUAL(at_end(ranges[r].second), true)
+      }
+      return num_done;
+    };
+    Size handled = fi.querySpectraOnGPU(spectra, db, electron_ions, sms, done, batch_done);
+    TEST_EQUAL(check(handled), num_spectra)
+    TEST_EQUAL(ranges.back().second, num_spectra)
+    // With 'always', a batch that fails twice is an error. With 'auto', the search goes on:
+    FragmentIndex_test::hooks().batch_fault_every = 1;
+    TEST_EXCEPTION(Exception::InvalidParameter, fi.querySpectraOnGPU(spectra, db, electron_ions, sms, done, batch_done))
+    p.setValue("gpu", "auto");
+    fi.setParameters(p);
+    // Of every third batch, the first attempt fails; of every sixth, the second one too. Those spectra are left to the
+    // caller, and the device stays.
+    FragmentIndex_test::hooks().batch_fault_every = 3;
+    Size left = 0;
+    for (int query = 0; query < 4; ++query)
+    {
+      ranges.clear();
+      handled = fi.querySpectraOnGPU(spectra, db, electron_ions, sms, done, batch_done);
+      left += num_spectra - check(handled);
+      TEST_EQUAL(ranges.back().second, num_spectra)
+    }
+    TEST_EQUAL(left > 0, true) // (of the 16 batches two or three)
+    FragmentIndex_test::resetHooks();
+    ranges.clear();
+    handled = fi.querySpectraOnGPU(spectra, db, electron_ions, sms, done, batch_done);
+    TEST_EQUAL(check(handled), num_spectra)
+    // Every attempt fails. After three batches in a row, the device is given up.
+    FragmentIndex_test::hooks().batch_fault_every = 1;
+    ranges.clear();
+    handled = fi.querySpectraOnGPU(spectra, db, electron_ions, sms, done, batch_done);
+    TEST_EQUAL(check(handled), 0)
+    TEST_EQUAL(ranges.back().second >= ends[2], true) // three batches and at most the one on its way then
+    FragmentIndex_test::resetHooks();
+    ranges.clear();
+    TEST_EQUAL(fi.querySpectraOnGPU(spectra, db, electron_ions, sms, done, batch_done), 0)
+    TEST_EQUAL(ranges.empty(), true)
+  }
+  else SKIPPED_WITHOUT_GPU
+  FragmentIndex_test::resetHooks();
+}
+END_SECTION
+
+START_SECTION(([EXTRA] querySpectraOnGPU() without fragments, once every device is given up: the fragments are indexed on the host in their place, once for all queries, or the caller decides the parts of the database again if the host cannot hold them))
+{
+  const std::vector<FASTAFile::FASTAEntry> db{
+    {"P1", "", "MKACDEFMGNRHILNPQSTVWYAKMLDENQRT"},
+    {"P2", "", "GSAMTNPEDLRKVEACDEFMGNRHYSQLKDWM"},
+    {"P3", "", "MSTTQNDLKEEAMRLAGVHCDFNPRSTWYQME"}};
+  Param p = FragmentIndex().getParameters();
+  p.setValue("peptide:enzyme_specificity", "none");
+  p.setValue("peptide:min_size", 7);
+  p.setValue("peptide:max_size", 25);
+  p.setValue("fragment:min_matched_ions", 2);
+  p.setValue("ions:electron_ions", "true"); // (no fragment index on a device holds these)
+  p.setValue("modifications:variable", std::vector<std::string>{"Oxidation (M)"});
+  p.setValue("gpu", "off");
+  FragmentIndex cpu;
+  cpu.setParameters(p);
+  cpu.build(db);
+  TEST_EQUAL(cpu.searchesOnGPU(), false)
+  MSExperiment spectra;
+  TheoreticalSpectrumGenerator tsg;
+  const Size num_spectra = 200;
+  for (Size i = 0; i < num_spectra; ++i)
+  {
+    const AASequence sequence = cpu.reconstructModifiedSequence(cpu.getPeptides()[(i * 7919) % cpu.getPeptides().size()], db);
+    PeakSpectrum theo;
+    tsg.getSpectrum(theo, sequence, 1, 1);
+    MSSpectrum spectrum(theo);
+    Precursor precursor;
+    precursor.setMZ(sequence.getMZ(2));
+    precursor.setCharge(2);
+    spectrum.setPrecursors({precursor});
+    spectrum.setMSLevel(2);
+    spectra.addSpectrum(spectrum);
+  }
+  std::vector<char> electron_ions(num_spectra);
+  for (Size i = 0; i < num_spectra; ++i) { electron_ions[i] = i % 2; }
+  // the spectra to which querySpectrum() gives other hits than the index of a search on the CPU
+  const auto differ = [&](FragmentIndex& index)
+  {
+    Size n = 0;
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      FragmentIndex::SpectrumMatchesTopN hits, expected;
+      index.querySpectrum(spectra[i], db, hits, electron_ions[i]);
+      cpu.querySpectrum(spectra[i], db, expected, electron_ions[i]);
+      n += expected.hits_.empty() || !std::equal(expected.hits_.begin(), expected.hits_.end(), hits.hits_.begin(), hits.hits_.end(), [](const auto& a, const auto& b)
+      {
+        return std::tie(a.num_matched_, a.precursor_charge_, a.isotope_error_, a.peptide_idx_)
+               == std::tie(b.num_matched_, b.precursor_charge_, b.isotope_error_, b.peptide_idx_);
+      });
+    }
+    return n;
+  };
+  const auto query = [&](FragmentIndex& index) // the spectra in one batch
+  {
+    std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+    std::vector<char> done;
+    return index.querySpectraOnGPU(spectra, db, electron_ions, sms, done);
+  };
+  p.setValue("gpu", "auto");
+  FragmentIndex fi;
+  fi.setParameters(p);
+  FragmentIndex_test::hooks().small_auto = true; // 'auto' leaves out the fragments of this small database
+  fi.build(db);
+  if (fi.isWithoutFragments())
+  {
+    TEST_EQUAL(fi.searchesOnGPU(), true)
+    TEST_EQUAL(query(fi), num_spectra)
+    TEST_EQUAL(fi.hostReady(), false)
+    // Six queries at a time, whose batches all fail: the device is given up after three. Every query that finds it so
+    // returns with the host index, which one of them builds.
+    FragmentIndex_test::hooks().batch_fault_every = 1;
+    std::ostringstream log; // of all threads
+    getGlobalLogInfo().insert(log);
+    std::atomic<Size> handled {0};
+    {
+      std::vector<std::thread> queries;
+      for (int q = 0; q < 6; ++q) queries.emplace_back([&]() { handled += query(fi); });
+      for (std::thread& q : queries) q.join();
+    }
+    getGlobalLogInfo().remove(log);
+    FragmentIndex_test::hooks().batch_fault_every = 0;
+    const std::string text = log.str(), built = "Host index in place of the GPU";
+    const size_t at = text.find(built);
+    TEST_EQUAL(at != std::string::npos && text.find(built, at + 1) == std::string::npos, true)
+    TEST_EQUAL(handled, 0)
+    TEST_EQUAL(fi.hostReady(), true)
+    TEST_EQUAL(fi.isWithoutFragments(), true)
+    TEST_EQUAL(fi.searchesOnGPU(), false)
+    TEST_EQUAL(fi.getNumFragments(), cpu.getNumFragments())
+    TEST_EQUAL(differ(fi), 0)
+    TEST_EQUAL(query(fi), 0)
+
+    // The device is lost while the fragments are being indexed beside it: the query waits for that index, or, if its build
+    // is given up, indexes them itself
+    for (const bool given_up : {false, true})
+    {
+      FragmentIndex lost;
+      lost.setParameters(p);
+      lost.build(db);
+      FragmentIndex_test::hooks().host_hold = 1; // (that build waits up to so many seconds for abandonHost())
+      std::thread host([&]() { lost.indexFragmentsOnHost(db, [](Size) { return true; }); });
+      while (!lost.hostBegun()) { std::this_thread::yield(); }
+      FragmentIndex_test::hooks().batch_fault_every = 1;
+      if (given_up) { lost.abandonHost(); }
+      for (int batch = 0; batch < 3; ++batch) { query(lost); }
+      TEST_EQUAL(lost.hostReady(), true)
+      TEST_EQUAL(differ(lost), 0)
+      host.join();
+      FragmentIndex_test::hooks().batch_fault_every = 0;
+      FragmentIndex_test::hooks().host_hold = 0;
+    }
+
+    // The host cannot hold the fragments: the search goes on without an index (slowly), or the caller plans again
+    for (const bool replan : {false, true})
+    {
+      FragmentIndex lost;
+      lost.setParameters(p);
+      if (replan) { lost.replanIfGPULost(); }
+      lost.build(db);
+      FragmentIndex_test::hooks().batch_fault_every = 1;
+      FragmentIndex_test::hooks().no_host_index = true;
+      bool thrown = false, lost_device = false;
+      try { for (int batch = 0; batch < 3; ++batch) { query(lost); } }
+      catch (const FragmentIndex::GPUMemoryTaken& taken)
+      {
+        thrown = true;
+        lost_device = taken.lost;
+      }
+      TEST_EQUAL(thrown, replan)
+      TEST_EQUAL(lost_device, replan)
+      TEST_EQUAL(lost.hostBegun(), false)
+      TEST_EQUAL(lost.hostReady(), false)
+      TEST_EQUAL(differ(lost), 0)
+      FragmentIndex_test::hooks().batch_fault_every = 0;
+
+      // so do the setup of a device that fails, and a device with too little free memory, in the build
+      FragmentIndex_test::hooks().setup_fault = true;
+      thrown = lost_device = false;
+      try { lost.build(db); }
+      catch (const FragmentIndex::GPUMemoryTaken& taken)
+      {
+        thrown = true;
+        lost_device = taken.lost;
+      }
+      TEST_EQUAL(thrown && lost_device, replan)
+      FragmentIndex_test::hooks().setup_fault = false;
+      FragmentIndex_test::hooks().free_peptides = 1;
+      if (replan) { TEST_EXCEPTION(FragmentIndex::GPUMemoryTaken, lost.build(db)) }
+      // (a host that holds the fragments indexes them: nothing to plan again)
+      FragmentIndex_test::hooks().no_host_index = false;
+      lost.build(db);
+      TEST_EQUAL(lost.isWithoutFragments(), false)
+      TEST_EQUAL(differ(lost), 0)
+      FragmentIndex_test::hooks().free_peptides = std::numeric_limits<size_t>::max();
+
+      // The setup of the device fails and the host holds the fragments: they are indexed there. A caller that split the
+      // database for the device plans again, as the CPU searches it whole
+      FragmentIndex_test::hooks().setup_fault = true;
+      for (const bool split_for_gpu : {false, true})
+      {
+        if (replan) { lost.replanIfGPULost(split_for_gpu); }
+        thrown = lost_device = false;
+        try { lost.build(db); }
+        catch (const FragmentIndex::GPUMemoryTaken& taken)
+        {
+          thrown = true;
+          lost_device = taken.lost;
+        }
+        TEST_EQUAL(thrown, replan && split_for_gpu)
+        TEST_EQUAL(lost_device, thrown)
+        if (!thrown) { TEST_EQUAL(lost.isWithoutFragments(), false) }
+      }
+      FragmentIndex_test::hooks().setup_fault = false;
+    }
+  }
+  else SKIPPED_WITHOUT_GPU
+  FragmentIndex_test::resetHooks();
+}
+END_SECTION
+
+START_SECTION(([EXTRA] querySpectraOnGPU() without fragments: a batch with a spectrum whose windows do not fit the shared memory, spectra over the edge to one more block per SM and small ones))
+{
+  // Only with a GPU backend and a device. A block of the CUDA counting kernel keeps the windows of its query in its shared
+  // memory. A launch gets the shared memory of its query with the most windows, and the more that is, the fewer blocks
+  // stay resident per SM. A batch is therefore counted in up to three launches: the queries whose windows do not fit the
+  // shared memory of a block (by a kernel that reads them from the device memory), of the others those over the edge to
+  // one more block per SM if they hold less than half of the peptides, and the rest. Here: 60 theoretical spectra (at most
+  // 96 windows each), three with 1,500, 4,000 and 9,000 more peaks (2,200, 5,900 and 13,300 windows) and one with 20,000
+  // more (29,500 windows; the 227 KiB of an H100 hold 23,000). The hits are those of querySpectrum(), in one batch and for
+  // each spectrum alone, and the 63 other spectra are launched as in a batch without the dense one.
+  const std::vector<FASTAFile::FASTAEntry> db{
+    {"P1", "", "MKACDEFMGNRHILNPQSTVWYAKMLDENQRT"},
+    {"P2", "", "GSAMTNPEDLRKVEACDEFMGNRHYSQLKDWM"},
+    {"P3", "", "MSTTQNDLKEEAMRLAGVHCDFNPRSTWYQME"}};
+  Param p = FragmentIndex().getParameters();
+  p.setValue("gpu", "always");
+  p.setValue("peptide:enzyme_specificity", "none");
+  p.setValue("peptide:min_size", 7);
+  p.setValue("peptide:max_size", 25);
+  p.setValue("fragment:min_matched_ions", 2);
+  FragmentIndex reference;
+  reference.setParameters(p);
+  bool device = true;
+  try { reference.build(db); }
+  catch (const Exception::InvalidParameter&) { device = false; }
+  if (device && reference.isWithoutFragments())
+  {
+    MSExperiment spectra;
+    TheoreticalSpectrumGenerator tsg;
+    const std::vector<Size> more{1500, 4000, 9000, 20000}; // peaks between m/z 150 and 1950 of the last four spectra
+    const Size num_spectra = 60 + more.size();
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      const AASequence sequence = reference.reconstructModifiedSequence(reference.getPeptides()[(i * 7919) % reference.getPeptides().size()], db);
+      PeakSpectrum theo;
+      tsg.getSpectrum(theo, sequence, 1, 1);
+      MSSpectrum spectrum;
+      for (const Peak1D& peak : theo) spectrum.push_back(peak);
+      if (i + more.size() >= num_spectra)
+      {
+        const Size n = more[i + more.size() - num_spectra];
+        for (Size k = 0; k < n; ++k) spectrum.emplace_back(150.0 + 1800.0 * double(k) / double(n), 1.0f);
+        spectrum.sortByPosition();
+      }
+      Precursor precursor;
+      precursor.setMZ(sequence.getMZ(2));
+      precursor.setCharge(2);
+      spectrum.setPrecursors({precursor});
+      spectrum.setMSLevel(2);
+      spectra.addSpectrum(spectrum);
+    }
+    using Hits = std::vector<std::tuple<uint32_t, uint16_t, int16_t, Size>>;
+    const auto hits = [](const FragmentIndex::SpectrumMatchesTopN& sms)
+    {
+      Hits result;
+      for (const auto& hit : sms.hits_) result.emplace_back(hit.num_matched_, hit.precursor_charge_, hit.isotope_error_, hit.peptide_idx_);
+      return result;
+    };
+    std::vector<Hits> expected(num_spectra);
+    Size with_hits = 0;
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      FragmentIndex::SpectrumMatchesTopN sms;
+      reference.querySpectrum(spectra[i], db, sms, false);
+      expected[i] = hits(sms);
+      with_hits += !expected[i].empty();
+    }
+    TEST_EQUAL(with_hits, num_spectra)
+
+    // What the CUDA counter launched, from the debug line of its device (found: false with another backend): the blocks
+    // with 1 to 4 of them per SM, the most windows of a query in such a launch, and the blocks of the denser queries
+    struct Launched
+    {
+      unsigned long blocks[4] = {}, dense = 0, limit = 0;
+      long windows[4] = {};
+      bool found = false;
+    };
+    // The spectra [0, n) in one batch of an index of their own: the spectra that differ from expected, and its launches
+    const auto search = [&](const Size n, Size& differ)
+    {
+      MSExperiment batch;
+      for (Size i = 0; i < n; ++i) batch.addSpectrum(spectra[i]);
+      const std::vector<char> electron_ions(n, 0);
+      std::ostringstream log;
+      getGlobalLogDebug().insert(log);
+      {
+        FragmentIndex fi;
+        fi.setParameters(p);
+        fi.build(db);
+        std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+        std::vector<char> done;
+        TEST_EQUAL(fi.querySpectraOnGPU(batch, db, electron_ions, sms, done, [](Size, Size) {}), n)
+        differ = 0;
+        for (Size i = 0; i < n; ++i) differ += i >= sms.size() || hits(sms[i]) != expected[i];
+      } // (the device logs its launches when its index goes)
+      getGlobalLogDebug().remove(log);
+      const std::string text = log.str();
+      Launched l; // (a line per device: the blocks of all of them, the edges of the first, which takes a single batch)
+      for (Size at = text.find("counting kernel: "); at != std::string::npos; at = text.find("counting kernel: ", at + 1))
+      {
+        Launched d;
+        if (std::sscanf(text.c_str() + at, "counting kernel: %lu, %lu, %lu and %lu blocks launched with 1, 2, 3 and 4 of them per SM "
+                        "(queries of up to %ld, %ld, %ld and %ld windows), %lu for queries of more than %lu windows", &d.blocks[0],
+                        &d.blocks[1], &d.blocks[2], &d.blocks[3], &d.windows[0], &d.windows[1], &d.windows[2], &d.windows[3], &d.dense,
+                        &d.limit) != 10) continue;
+        if (!l.found) l = d;
+        else
+        {
+          for (int b = 0; b < 4; ++b) l.blocks[b] += d.blocks[b];
+          l.dense += d.dense;
+        }
+        l.found = true;
+      }
+      return l;
+    };
+    Size differ = 0, differ_others = 0, differ_two = 0, differ_alone = 0;
+    const Launched all = search(num_spectra, differ), others = search(num_spectra - 1, differ_others);
+    FragmentIndex_test::hooks().devices = 2; // (two counters on the device: each logs its line, the first takes the batch)
+    const Launched two = search(num_spectra, differ_two);
+    FragmentIndex_test::hooks().devices = 0;
+    TEST_EQUAL(differ, 0)
+    TEST_EQUAL(differ_others, 0)
+    TEST_EQUAL(differ_two, 0)
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      MSExperiment one;
+      one.addSpectrum(spectra[i]);
+      std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+      std::vector<char> done;
+      differ_alone += reference.querySpectraOnGPU(one, db, std::vector<char>(1, 0), sms, done, [](Size, Size) {}) != 1 || hits(sms[0]) != expected[i];
+    }
+    TEST_EQUAL(differ_alone, 0)
+    TEST_EQUAL(all.found, others.found)
+    if (all.found && others.found)
+    {
+      TEST_EQUAL(all.dense > others.dense, true) // the dense spectrum is counted on the device, without its windows in the shared memory
+      TEST_EQUAL(two.dense, all.dense) // the launches of a search with several devices are those of all its devices
+      Size classes = 0; // of the launches of the others
+      for (int b = 0; b < 4; ++b)
+      {
+        TEST_EQUAL(all.windows[b], others.windows[b])
+        TEST_EQUAL(all.blocks[b], others.blocks[b]) // the others are launched as without it
+        TEST_EQUAL(two.blocks[b], all.blocks[b])
+        classes += others.blocks[b] > 0;
+      }
+      // (a device that keeps two blocks per SM for the small spectra, as all since Ampere: they are not launched with the
+      // shared memory of the spectra with thousands of windows. On an H100 the one with 13,300 is launched by itself.)
+      if (others.windows[1] >= 96) { TEST_EQUAL(classes >= 2, true) }
+    }
+  }
+  else SKIPPED_WITHOUT_GPU
+  FragmentIndex_test::resetHooks();
+}
+END_SECTION
+
+START_SECTION(([EXTRA] startGPUContext(): the device is chosen on a thread of its own, as build() would choose it))
+{
+  const std::vector<FASTAFile::FASTAEntry> db{
+    {"P1", "", "MKACDEFMGNRHILNPQSTVWYAKMLDENQRT"},
+    {"P2", "", "GSAMTNPEDLRKVEACDEFMGNRHYSQLKDWM"}};
+  FragmentIndex plain;
+  Param p = plain.getParameters();
+  p.setValue("gpu", "always"); // (leaves out the fragments with a GPU backend and a device, else build() fails)
+  p.setValue("peptide:enzyme_specificity", "none");
+  p.setValue("peptide:min_size", 7);
+  p.setValue("peptide:max_size", 25);
+  p.setValue("fragment:min_matched_ions", 2);
+  p.setValue("modifications:variable", std::vector<std::string>{"Oxidation (M)"});
+  plain.setParameters(p);
+  bool device = true;
+  try { plain.build(db); }
+  catch (const Exception::InvalidParameter&) { device = false; }
+
+  FragmentIndex early;
+  early.setParameters(p);
+  early.startGPUContext(p);
+  bool early_device = true;
+  try { early.build(db); }
+  catch (const Exception::InvalidParameter&) { early_device = false; }
+  TEST_EQUAL(early_device, device)
+  TEST_EQUAL(early.isWithoutFragments(), plain.isWithoutFragments())
+  if (device && early.isWithoutFragments())
+  {
+    TEST_EQUAL(early.getPeptides().size(), plain.getPeptides().size())
+    MSExperiment spectra;
+    TheoreticalSpectrumGenerator tsg;
+    for (Size i = 0; i < 50; ++i)
+    {
+      const AASequence sequence = early.reconstructModifiedSequence(early.getPeptides()[(i * 7919) % early.getPeptides().size()], db);
+      PeakSpectrum theo;
+      tsg.getSpectrum(theo, sequence, 1, 1);
+      MSSpectrum spectrum(theo);
+      Precursor precursor;
+      precursor.setMZ(sequence.getMZ(2));
+      precursor.setCharge(2);
+      spectrum.setPrecursors({precursor});
+      spectrum.setMSLevel(2);
+      spectra.addSpectrum(spectrum);
+    }
+    const std::vector<char> electron_ions(spectra.size(), 0);
+    std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+    std::vector<char> done;
+    // the hits on the device are those of querySpectrum(); also after a rebuild, on the device chosen before
+    for (int build = 0; build < 2; ++build)
+    {
+      if (build == 1) { early.clear(); early.build(db); }
+      TEST_EQUAL(early.querySpectraOnGPU(spectra, db, electron_ions, sms, done), spectra.size())
+      Size differ = 0;
+      for (Size i = 0; i < spectra.size(); ++i)
+      {
+        FragmentIndex::SpectrumMatchesTopN expected;
+        early.querySpectrum(spectra[i], db, expected, false);
+        differ += expected.hits_.size() != sms[i].hits_.size();
+        for (Size h = 0; h < expected.hits_.size() && h < sms[i].hits_.size(); ++h)
+        {
+          differ += expected.hits_[h].peptide_idx_ != sms[i].hits_[h].peptide_idx_ || expected.hits_[h].num_matched_ != sms[i].hits_[h].num_matched_;
+        }
+      }
+      TEST_EQUAL(differ, 0)
+    }
+  }
+  else SKIPPED_WITHOUT_GPU
+  // 'gpu' = 'off': no thread, and the fragments are indexed
+  p.setValue("gpu", "off");
+  FragmentIndex off;
+  off.startGPUContext(p);
+  off.build(db);
+  TEST_EQUAL(off.isWithoutFragments(), false)
+  TEST_EQUAL(off.getNumFragments() > 0, true)
+}
+END_SECTION
+
+START_SECTION((Size databaseParts(const std::function<ProSEResources::SearchSize(Size)>& largest_part, size_t memory_whole, size_t memory_parts, size_t& index_memory, size_t* by_total = nullptr, size_t reserve = 0, bool parts_for_index = true) const))
+{
+  using R = ProSEResources;
+  const size_t GiB = size_t(1) << 30;
+  // A closed search whose index takes 26.6 GB on the CPU (above the 8 GiB that are decided without asking the GPU) and
+  // that needs 6.1 GiB on a device; its parts are alike
+  const R::SearchSize whole{200000000, 2000000000, 100000000};
+  const auto part = [&whole](const Size n) { return R::SearchSize{whole.peptides / n, whole.fragments / n, whole.residues / n}; };
+  Param p = FragmentIndex().getParameters();
+  p.setValue("peptide:enzyme_specificity", "none");
+  p.setValue("peptide:min_size", 7);
+  p.setValue("peptide:max_size", 25);
+  size_t index_memory = 0;
+  {
+    // without the GPU: the parts that the memory of the CPU holds
+    p.setValue("gpu", "off");
+    FragmentIndex off;
+    off.setParameters(p);
+    TEST_EQUAL(off.databaseParts(part, 100 * GiB, 100 * GiB, index_memory), 1)
+    TEST_EQUAL(index_memory, R::indexMemory(whole, false))
+    TEST_EQUAL(off.databaseParts(part, 10 * GiB, 10 * GiB, index_memory), 3)
+    TEST_EQUAL(index_memory, R::indexMemory(whole, false))
+  }
+  const std::vector<FASTAFile::FASTAEntry> db{
+    {"P1", "", "MKACDEFMGNRHILNPQSTVWYAKMLDENQRT"},
+    {"P2", "", "GSAMTNPEDLRKVEACDEFMGNRHYSQLKDWM"}};
+  p.setValue("gpu", "always"); // (leaves out the fragments with a GPU backend and a device, else build() fails)
+  bool device = true;
+  {
+    FragmentIndex plain;
+    plain.setParameters(p);
+    try { plain.build(db); }
+    catch (const Exception::InvalidParameter&) { device = false; }
+    device = device && plain.isWithoutFragments();
+  }
+  if (device)
+  {
+    FragmentIndex::releaseGPUs(); // no GPU context of this process is left, and none counts as chosen
+    p.setValue("gpu", "auto");
+    std::ostringstream log; // of all threads
+    getGlobalLogDebug().insert(log);
+    size_t by_total = 0;
+    {
+      FragmentIndex asked;
+      asked.setParameters(p);
+      const Size parts = asked.databaseParts(part, 100 * GiB, 100 * GiB, index_memory, &by_total);
+      // a device with four times the 6.1 GiB holds the whole search by its total memory; a smaller one is asked for its
+      // free memory, as before (and the CPU holds the search if the device does not)
+      TEST_EQUAL(by_total > 0, log.str().find("without a GPU context") != std::string::npos)
+      if (by_total > 0)
+      {
+        TEST_EQUAL(parts, 1)
+        TEST_EQUAL(index_memory, R::indexMemory(whole, true))
+      }
+      else { TEST_EQUAL(parts >= 1, true) }
+    }
+    // A question answered by the total memory chose no device: the context thread of a search that then stays on the
+    // CPU (too few fragments for 'auto') is the only one that did, and gives its context up.
+    {
+      FragmentIndex small;
+      small.setParameters(p);
+      small.startGPUContext(p);
+      std::this_thread::sleep_for(std::chrono::milliseconds(300)); // (the thread asks the device after 50 ms)
+      small.build(db);
+      TEST_EQUAL(small.isWithoutFragments(), false)
+    } // (waits for the thread)
+    getGlobalLogDebug().remove(log);
+    const std::string text = log.str();
+    // (a thread that started after build() decided made no GPU call: nothing to give up then)
+    if (by_total && text.find("GPU context thread done") != std::string::npos && text.find(": device ") != std::string::npos)
+    {
+      TEST_EQUAL(text.find("GPU context of device") != std::string::npos, true)
+    }
+
+    // The same with a device of 64 GiB of which other processes hold all but 4.2 GiB (the test hooks): the memory for
+    // 80 million of the 200 million peptides, next to the reserve.
+    FragmentIndex_test::hooks().total_memory = 64 * GiB;
+    FragmentIndex_test::hooks().free_peptides = 80000000;
+    FragmentIndex taken;
+    taken.setParameters(p);
+    size_t total = 0;
+    // by the total memory, one part (the build then finds that it does not fit, below); the host holds the index of the
+    // device, not that of the CPU (26.6 GB)
+    if (!R::GPU_SHARES_MEMORY) FragmentIndex_test::hooks().device_index = -1; // (the fragment index that ProSEResources decides)
+    TEST_EQUAL(taken.databaseParts(part, 20 * GiB, 20 * GiB, index_memory, &total), 1)
+    FragmentIndex_test::hooks().device_index = 0;
+    TEST_EQUAL(total > 0, true)
+    TEST_EQUAL(total >= R::deviceIndexMemory(whole), !R::GPU_SHARES_MEMORY) // (with the fragment index of a device with memory of its own)
+    TEST_EQUAL(index_memory, R::indexMemory(whole, true))
+    // by the free memory (no by_total, as a search asks after GPUMemoryTaken): three parts on the device (more, or those
+    // of the CPU, should the device of the test have less free memory than the hook leaves)
+    TEST_EQUAL(taken.databaseParts(part, 20 * GiB, 20 * GiB, index_memory) > 1, true)
+    // A database that the memory of the host splits is split by the free memory of the device at once: a quarter of
+    // the 64 GiB would hold two parts, the free memory does not
+    for (const size_t host : {6 * GiB, 3 * GiB})
+    {
+      total = 1;
+      const Size parts = taken.databaseParts(part, host, host, index_memory, &total);
+      TEST_EQUAL(total, 0)
+      TEST_EQUAL(parts, taken.databaseParts(part, host, host, index_memory))
+      TEST_EQUAL(parts > 2, true)
+    }
+    // an open search is never decided by the total memory
+    {
+      Param open = p;
+      open.setValue("precursor:mass_tolerance_unit", "Da");
+      open.setValue("precursor:mass_tolerance_lower", 150.0);
+      open.setValue("precursor:mass_tolerance_upper", 500.0);
+      FragmentIndex wide;
+      wide.setParameters(open);
+      total = 1;
+      wide.databaseParts(part, 100 * GiB, 100 * GiB, index_memory, &total);
+      TEST_EQUAL(total, 0)
+    }
+
+    // build() after such a decision (startGPUContext() with one_part_by_total), on a device whose free memory holds no
+    // index (the reserve alone): GPUMemoryTaken, once, instead of the error of 'always' or the index on the CPU
+    FragmentIndex_test::hooks().free_peptides = 0;
+    p.setValue("gpu", "always");
+    {
+      FragmentIndex replan;
+      replan.startGPUContext(p, true);
+      TEST_EXCEPTION(FragmentIndex::GPUMemoryTaken, replan.build(db))
+      TEST_EQUAL(replan.isWithoutFragments(), false)
+      TEST_EXCEPTION(Exception::InvalidParameter, replan.build(db)) // (the decision counts for one build)
+    }
+    {
+      FragmentIndex as_before; // without the decision by the total memory: with the context thread and without it
+      as_before.startGPUContext(p);
+      TEST_EXCEPTION(Exception::InvalidParameter, as_before.build(db))
+      FragmentIndex no_thread;
+      no_thread.setParameters(p);
+      TEST_EXCEPTION(Exception::InvalidParameter, no_thread.build(db))
+    }
+    {
+      // 'auto' with too few fragments for the device stays on the CPU before the device is asked
+      p.setValue("gpu", "auto");
+      FragmentIndex few;
+      few.startGPUContext(p, true);
+      few.build(db);
+      TEST_EQUAL(few.isWithoutFragments(), false)
+      TEST_EQUAL(few.getNumFragments() > 0, true)
+    }
+    // a device with the memory for the peptides, but not for the fragment index that the decision counted on
+    FragmentIndex_test::hooks().free_peptides = std::numeric_limits<size_t>::max();
+    p.setValue("gpu", "always");
+    {
+      FragmentIndex no_index;
+      no_index.startGPUContext(p, size_t(1) << 50);
+      TEST_EXCEPTION(FragmentIndex::GPUMemoryTaken, no_index.build(db))
+    }
+    // a device with the memory: the decision by the total memory changes nothing
+    {
+      FragmentIndex fits;
+      fits.startGPUContext(p, true);
+      fits.build(db);
+      TEST_EQUAL(fits.isWithoutFragments(), true)
+    }
+    FragmentIndex_test::resetHooks();
+
+    // A device that takes its memory from the host's (Metal) and builds a fragment index: the parts are planned so that the
+    // main memory holds that index as well (ProSEResources::databaseParts(), gpu_index_in_memory). A device with memory of
+    // its own (CUDA) has to hold it itself. Not where the device builds no index: the hook of this test, c and z ions, or
+    // a tolerance that no index takes.
+    {
+      const bool shared = R::GPU_SHARES_MEMORY;
+      FragmentIndex_test::hooks().total_memory = 64 * GiB; // (decided by a quarter of it, if it is one part)
+      FragmentIndex planned;
+      planned.setParameters(p);
+      // 8.9 GiB of peptides on the host and 10.4 GiB of index on the device: not in 19 GiB, whole in 20 GiB. Two parts
+      // leave 8 GiB free, and a reserve of 1 GiB makes them three
+      TEST_EQUAL(planned.databaseParts(part, 19 * GiB, 19 * GiB, index_memory, &total), 1)
+      FragmentIndex_test::hooks().device_index = -1; // (the index that ProSEResources decides)
+      TEST_EQUAL(planned.databaseParts(part, 19 * GiB, 19 * GiB, index_memory, &total), shared ? 2 : 1)
+      TEST_EQUAL(total > 0, !shared)
+      TEST_EQUAL(planned.databaseParts(part, 19 * GiB, 19 * GiB, index_memory, &total, GiB), shared ? 3 : 1)
+      TEST_EQUAL(planned.databaseParts(part, 20 * GiB, 20 * GiB, index_memory, &total, GiB), 1)
+      p.setValue("ions:add_c_ions", "true");
+      planned.setParameters(p);
+      TEST_EQUAL(planned.databaseParts(part, 19 * GiB, 19 * GiB, index_memory, &total), 1)
+      p.setValue("ions:add_c_ions", "false");
+      Param wide = p;
+      wide.setValue("fragment:mass_tolerance", 0.5);
+      wide.setValue("fragment:mass_tolerance_unit", "Da");
+      planned.setParameters(wide);
+      TEST_EQUAL(planned.databaseParts(part, 19 * GiB, 19 * GiB, index_memory, &total), 1)
+      planned.setParameters(p);
+      FragmentIndex_test::resetHooks();
+
+      // The Mac Studio on 26 Dec (the numbers: ProSEAlgorithm_test, ProSEResources::databaseParts()): 84.6 GiB next to
+      // the spectra, 'gpu' 'always'. (a) a quarter of the ocean database, one part, killed at 222 GiB: two parts.
+      // (b) the whole database, four parts, each searched without the index: ten that keep it.
+      // On a device that holds the peptides of these parts (20.8 GiB free).
+      p.setValue("gpu", "always");
+      planned.setParameters(p);
+      const size_t memory = 212 * GiB - 8 * size_t(17100312414);
+      const R::SearchSize quarter{808912611, 20294394627, 3330000000}, ocean{2625000000, 66930000000, 13300000000};
+      const auto quarter_part = [&quarter](const Size n) { return R::SearchSize{quarter.peptides / n, quarter.fragments / n, quarter.residues / n}; };
+      const double sharing = std::log(4.0 * 878882106 / double(ocean.peptides)) / std::log(4.0); // (the largest of four parts)
+      const auto ocean_part = [&](const Size n)
+      {
+        const double share = std::pow(double(n), sharing) / double(n);
+        return R::SearchSize{size_t(double(ocean.peptides) * share), size_t(double(ocean.fragments) * share), ocean.residues / n};
+      };
+      const bool holds = planned.databaseParts(quarter_part, memory, memory, index_memory) == 1
+                         && planned.databaseParts(ocean_part, memory, memory, index_memory) == 4; // (no index: as planned before)
+      FragmentIndex_test::hooks().device_index = -1;
+      if (holds)
+      {
+        const Size quarter_parts = planned.databaseParts(quarter_part, memory, memory, index_memory);
+        const Size ocean_parts = planned.databaseParts(ocean_part, memory, memory, index_memory);
+        if (shared)
+        {
+          // (a GPU that builds the index builds it for up to 344 million peptides)
+          TEST_EQUAL(quarter_parts, R::indexOnGPU() ? 3 : 2)
+          TEST_EQUAL(ocean_parts, R::indexOnGPU() ? 15 : 10)
+          TEST_EQUAL(planned.databaseParts(ocean_part, memory, memory, index_memory, nullptr, 212 * GiB / 10), 15) // (the reserve of parts)
+        }
+        else // 88 and 317 GiB of index on a device with at least 20.8 GiB free (an A30 would need more parts for the second)
+        {
+          TEST_TRUE(quarter_parts >= 1 && quarter_parts <= R::GPU_MAX_INDEXED_PARTS)
+          TEST_TRUE(ocean_parts >= 4 && ocean_parts <= R::GPU_MAX_INDEXED_PARTS)
+        }
+        // No more parts for the sake of the index of the device: as without it, but where it takes the main memory
+        TEST_EQUAL(planned.databaseParts(quarter_part, memory, memory, index_memory, nullptr, 0, false), shared ? 2 : 1)
+        TEST_EQUAL(planned.databaseParts(ocean_part, memory, memory, index_memory, nullptr, 0, false), shared ? 10 : 4)
+      }
+    }
+    FragmentIndex_test::resetHooks();
+    FragmentIndex::releaseGPUs();
+  }
+  else SKIPPED_WITHOUT_GPU
+}
+END_SECTION
+
+START_SECTION(([EXTRA] build() without fragments sets the device up: with 'gpu' 'always', a setup that fails fails build()))
+{
+  const std::vector<FASTAFile::FASTAEntry> db{
+    {"P1", "", "MKACDEFMGNRHILNPQSTVWYAKMLDENQRT"},
+    {"P2", "", "GSAMTNPEDLRKVEACDEFMGNRHYSQLKDWM"}};
+  Param p = FragmentIndex().getParameters();
+  p.setValue("gpu", "always"); // (leaves out the fragments with a GPU backend and a device, else build() fails)
+  p.setValue("peptide:enzyme_specificity", "none");
+  p.setValue("peptide:min_size", 7);
+  p.setValue("peptide:max_size", 25);
+  FragmentIndex plain;
+  plain.setParameters(p);
+  bool device = true;
+  try { plain.build(db); }
+  catch (const Exception::InvalidParameter&) { device = false; }
+  if (device && plain.isWithoutFragments())
+  {
+    FragmentIndex_test::hooks().setup_fault = true;
+    FragmentIndex faulty;
+    faulty.setParameters(p);
+    TEST_EXCEPTION(Exception::InvalidParameter, faulty.build(db))
+    TEST_EQUAL(faulty.isBuild(), false)
+    FragmentIndex_test::resetHooks();
+  }
+  else SKIPPED_WITHOUT_GPU
+}
+END_SECTION
+
+START_SECTION(([EXTRA] build() with 'gpu' 'auto', a device whose setup fails and a host that cannot hold the fragments: the GPU context is given up, and a rebuild tries a device again))
+{
+  const std::vector<FASTAFile::FASTAEntry> db{
+    {"P1", "", "MKACDEFMGNRHILNPQSTVWYAKMLDENQRT"},
+    {"P2", "", "GSAMTNPEDLRKVEACDEFMGNRHYSQLKDWM"}};
+  Param p = FragmentIndex().getParameters();
+  p.setValue("peptide:enzyme_specificity", "none");
+  p.setValue("peptide:min_size", 7);
+  p.setValue("peptide:max_size", 25);
+  p.setValue("fragment:min_matched_ions", 2);
+  p.setValue("gpu", "always"); // (leaves out the fragments with a GPU backend and a device, else build() fails)
+  MSExperiment spectra;
+  bool device = true;
+  {
+    FragmentIndex plain;
+    plain.setParameters(p);
+    try { plain.build(db); }
+    catch (const Exception::InvalidParameter&) { device = false; }
+    device = device && plain.isWithoutFragments();
+    TheoreticalSpectrumGenerator tsg;
+    for (Size i = 0; device && i < 20; ++i)
+    {
+      const AASequence sequence = plain.reconstructModifiedSequence(plain.getPeptides()[(i * 7919) % plain.getPeptides().size()], db);
+      PeakSpectrum theo;
+      tsg.getSpectrum(theo, sequence, 1, 1);
+      MSSpectrum spectrum(theo);
+      Precursor precursor;
+      precursor.setMZ(sequence.getMZ(2));
+      precursor.setCharge(2);
+      spectrum.setPrecursors({precursor});
+      spectrum.setMSLevel(2);
+      spectra.addSpectrum(spectrum);
+    }
+  } // (no index is on a device from here on: the GPU contexts are released below)
+  if (device)
+  {
+    p.setValue("gpu", "auto");
+    // CUDA gives up the context of a device that a search does not use after all; Metal has none
+    const bool gives_up = contextGivenUp(p, db) == 1;
+    const std::vector<char> electron_ions(spectra.size(), 0);
+    std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+    std::vector<char> done;
+
+    FragmentIndex::releaseGPUs();
+    FragmentIndex_test::hooks().small_auto = true;    // 'auto' leaves out the fragments of this small database
+    FragmentIndex_test::hooks().no_host_index = true; // the host cannot hold them
+    FragmentIndex_test::hooks().setup_fault = true;
+    std::ostringstream log; // of all threads
+    getGlobalLogDebug().insert(log);
+    FragmentIndex index;
+    index.setParameters(p);
+    index.startGPUContext(p);
+    index.build(db);
+    getGlobalLogDebug().remove(log);
+    // searched on the CPU without a fragment index: no device, and the context that the thread made is gone
+    TEST_EQUAL(index.isWithoutFragments(), true)
+    TEST_EQUAL(index.getNumFragments(), 0)
+    TEST_EQUAL(index.querySpectraOnGPU(spectra, db, electron_ions, sms, done), 0)
+    if (gives_up) { TEST_EQUAL(log.str().find("GPU context of device") != std::string::npos, true) }
+    // A rebuild (ProSE: for the ions of electron-activated spectra) asks for a device again, whose setup works now: the
+    // fragments are not indexed on the CPU, which holds them no better than before
+    FragmentIndex_test::hooks().setup_fault = false;
+    index.clear();
+    index.build(db);
+    TEST_EQUAL(index.isWithoutFragments(), true)
+    TEST_EQUAL(index.getNumFragments(), 0)
+    TEST_EQUAL(index.querySpectraOnGPU(spectra, db, electron_ions, sms, done), spectra.size())
+    FragmentIndex_test::resetHooks();
+  }
+  else SKIPPED_WITHOUT_GPU
+}
+END_SECTION
+
+START_SECTION((void indexFragmentsOnHost(const std::vector<FASTAFile::FASTAEntry>& fasta_entries, const std::function<bool(Size)>& fits)))
+{
+  // Only with a GPU backend and a device that has no fragment index ('gpu' 'auto'): the fragments indexed on the host beside
+  // it give querySpectrum() the hits of the index of a search on the CPU, the cores share a query with the device (Shared),
+  // and an abandoned build leaves the search to the device. 16 proteins, of which the last 8 repeat half of the first 8:
+  // more peptides than a portion of the build takes, and repeated peptidoforms for peptide:deduplicate.
+  std::vector<FASTAFile::FASTAEntry> db;
+  uint32_t random = 12345;
+  for (Size protein = 0; protein < 16; ++protein)
+  {
+    std::string sequence;
+    for (Size i = 0; i < 60; ++i)
+    {
+      random = random * 1664525u + 1013904223u;
+      sequence += "ACDEFGHIKLMNPQRSTVWY"[(random >> 16) % 20];
+    }
+    if (protein >= 8) sequence.replace(0, 30, db[protein - 8].sequence, 15, 30);
+    db.push_back({"P" + std::to_string(protein), "", sequence});
+  }
+  Param p = FragmentIndex().getParameters();
+  p.setValue("peptide:enzyme_specificity", "none");
+  p.setValue("peptide:min_size", 7);
+  p.setValue("peptide:max_size", 25);
+  p.setValue("precursor:min_charge", 1);
+  p.setValue("precursor:max_charge", 4);
+  p.setValue("precursor:isotope_error_min", -1);
+  p.setValue("precursor:isotope_error_max", 2);
+  p.setValue("fragment:min_matched_ions", 2);
+  p.setValue("modifications:fixed", std::vector<std::string>{"Carbamidomethyl (C)"});
+  p.setValue("modifications:variable", std::vector<std::string>{"Oxidation (M)"});
+  using Hooks = FragmentIndex_test::Hooks;
+  using Hits = std::vector<std::tuple<uint32_t, uint16_t, int16_t, Size>>;
+  const auto hits = [](const FragmentIndex::SpectrumMatchesTopN& sms)
+  {
+    Hits result;
+    for (const auto& hit : sms.hits_) result.emplace_back(hit.num_matched_, hit.precursor_charge_, hit.isotope_error_, hit.peptide_idx_);
+    return result;
+  };
+  for (const bool deduplicate : {false, true})
+  {
+    p.setValue("peptide:deduplicate", deduplicate ? "true" : "false");
+    Param off = p, automatic = p;
+    off.setValue("gpu", "off");
+    automatic.setValue("gpu", "auto");
+    FragmentIndex cpu; // the index of a search on the CPU
+    cpu.setParameters(off);
+    cpu.build(db);
+    // A new index of @p parameters, built with the hooks @p set: 'auto' leaves out the fragments of this small database,
+    // the device builds no fragment index (resetHooks()), and the host indexes the fragments beside it if @p fits says so
+    const std::function<bool(Size)> yes = [](Size) { return true; };
+    const auto build = [&](const Param& parameters, const std::function<void(Hooks&)>& set = {}, const std::function<bool(Size)>& fits = {})
+    {
+      FragmentIndex_test::hooks().small_auto = true;
+      if (set) set(FragmentIndex_test::hooks());
+      auto index = std::make_unique<FragmentIndex>();
+      index->setParameters(parameters);
+      index->build(db);
+      index->indexFragmentsOnHost(db, fits ? fits : yes);
+      FragmentIndex_test::resetHooks();
+      return index;
+    };
+    FragmentIndex_test::hooks().small_auto = true;
+    const auto beside = std::make_unique<FragmentIndex>();
+    beside->setParameters(automatic);
+    beside->build(db);
+    FragmentIndex_test::resetHooks();
+    if (!beside->isWithoutFragments()) // (no GPU backend, or no device: the fragments are indexed for the CPU)
+    {
+      TEST_EQUAL(beside->hostFragmentsBeside(), 0)
+      SKIPPED_WITHOUT_GPU
+      break;
+    }
+    TEST_EQUAL(beside->hostBegun() || beside->hostReady(), false)
+    TEST_EQUAL(beside->hostFragmentsBeside() >= cpu.getNumFragments(), true) // (an upper bound)
+    // asked once whether the memory holds them, with their number, when the device can be searched and none is indexed yet
+    std::vector<Size> counted;
+    beside->indexFragmentsOnHost(db, [&](const Size fragments)
+    {
+      counted.push_back(fragments);
+      return beside->isBuild() && beside->hostBegun() && !beside->hostReady() && beside->getNumFragments() == 0;
+    });
+    TEST_EQUAL(counted.size(), 1)
+    TEST_EQUAL(counted.empty() ? 0 : counted[0], cpu.getNumFragments())
+    TEST_EQUAL(beside->hostBegun(), true)
+    TEST_EQUAL(beside->hostReady(), true)
+    TEST_EQUAL(beside->getNumGPUFragments(), 0)
+    TEST_EQUAL(beside->getNumFragments(), cpu.getNumFragments())
+    TEST_EQUAL(beside->getPeptides().size(), cpu.getPeptides().size())
+    TEST_EQUAL(cpu.getPeptides().size() > 10000, true) // (several portions of 7,748 peptides)
+
+    MSExperiment spectra;
+    TheoreticalSpectrumGenerator tsg;
+    const Size num_spectra = 500;
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      const AASequence sequence = cpu.reconstructModifiedSequence(cpu.getPeptides()[(i * 7919) % cpu.getPeptides().size()], db);
+      PeakSpectrum theo;
+      tsg.getSpectrum(theo, sequence, 1, 2);
+      MSSpectrum spectrum;
+      for (Size k = 0; k < theo.size(); ++k) { if ((k + i) % 3 != 0) spectrum.push_back(theo[k]); }
+      Precursor precursor;
+      precursor.setMZ(sequence.getMZ(2 + i % 3));
+      precursor.setCharge(i % 4 == 0 ? 2 + i % 3 : 0);
+      spectrum.setPrecursors({precursor});
+      spectrum.setMSLevel(2);
+      spectra.addSpectrum(spectrum);
+    }
+    Param narrow_parameters = p; // the tolerances of a query (as of a file with a mass calibration)
+    narrow_parameters.setValue("precursor:mass_tolerance_lower", 2.0);
+    narrow_parameters.setValue("precursor:mass_tolerance_upper", 3.0);
+    narrow_parameters.setValue("fragment:mass_tolerance", 1.0);
+    FragmentIndex narrow_index;
+    narrow_index.setParameters(narrow_parameters);
+    const FragmentIndex::Tolerances narrow = narrow_index.getTolerances();
+    // the hits of every spectrum from the index of the search on the CPU
+    std::vector<Hits> expected(num_spectra), expected_narrow(num_spectra);
+    Size with_hits = 0;
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      FragmentIndex::SpectrumMatchesTopN sms, sms_narrow;
+      cpu.querySpectrum(spectra[i], db, sms, false);
+      cpu.querySpectrum(spectra[i], db, sms_narrow, false, &narrow);
+      expected[i] = hits(sms);
+      expected_narrow[i] = hits(sms_narrow);
+      with_hits += !expected[i].empty();
+    }
+    TEST_EQUAL(with_hits, num_spectra)
+    TEST_EQUAL(expected_narrow != expected, true)
+    // The spectra whose hits querySpectrum() of @p index has otherwise (the first @p n)
+    const auto differ = [&](FragmentIndex& index, const Size n)
+    {
+      Size count = 0;
+      for (Size i = 0; i < n; ++i)
+      {
+        FragmentIndex::SpectrumMatchesTopN sms, sms_narrow;
+        index.querySpectrum(spectra[i], db, sms, false);
+        index.querySpectrum(spectra[i], db, sms_narrow, false, &narrow);
+        count += hits(sms) != expected[i] || hits(sms_narrow) != expected_narrow[i];
+      }
+      return count;
+    };
+    TEST_EQUAL(differ(*beside, num_spectra), 0)
+    {
+      // and they come from the host index, which needs no FASTA entries (the query without fragments reads the residues there)
+      FragmentIndex::SpectrumMatchesTopN sms;
+      beside->querySpectrum(spectra[0], {}, sms, false);
+      TEST_EQUAL(hits(sms) == expected[0], true)
+    }
+    // the device searches them as before, and a copy of the index has the host index as well
+    const std::vector<char> electron_ions(num_spectra, 0);
+    std::vector<FragmentIndex::SpectrumMatchesTopN> device_sms;
+    std::vector<char> done;
+    TEST_EQUAL(beside->querySpectraOnGPU(spectra, db, electron_ions, device_sms, done), num_spectra)
+    Size device_differ = 0;
+    for (Size i = 0; i < num_spectra; ++i) device_differ += hits(device_sms[i]) != expected[i];
+    TEST_EQUAL(device_differ, 0)
+    {
+      FragmentIndex copy(*beside);
+      TEST_EQUAL(copy.hostReady(), true)
+      TEST_EQUAL(differ(copy, 50), 0)
+    }
+
+    // Shared: the cores of the caller search spectra of a query as well, with the host index, in blocks from the end of
+    // the order, while the device takes its batches from the front. Six batches of the device:
+    MSExperiment many;
+    for (Size i = 0; i < 24 * num_spectra; ++i) many.addSpectrum(spectra[i % num_spectra]);
+    const std::vector<char> no_electron_ions(many.size(), 0);
+    std::vector<SignedSize> order(many.size());
+    std::iota(order.begin(), order.end(), 0);
+    struct Sides { Size device = 0, cores = 0, left = 0, free = 0, wrong = 0, starts = 0, beside = 0, waits = 0; };
+    // A query of @p index (@p with: shared; @p pause: the cores take so many ms more each time): the spectra each side
+    // searched, those left to the caller (free: taken by neither side), those with other hits than the index of the CPU
+    // gives or not searched once, whether the query got a device (starts), and how often the cores searched beside the
+    // staging of a batch (beside) and instead of a wait for a batch on the device (waits)
+    const auto share = [&](FragmentIndex& index, const bool with = true, const int pause = 0)
+    {
+      std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+      std::vector<char> done;
+      std::vector<Hits> by_cores(many.size());
+      std::vector<std::atomic<int>> searched(many.size());
+      Sides sides;
+      Size rounds = 0; // without work, once the query has a device
+      FragmentIndex::Shared* self = nullptr; // (the callback asks it)
+      FragmentIndex::Shared shared(order, [&](const std::function<void()>& work)
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(pause));
+        sides.beside += static_cast<bool>(work);
+        rounds += !work && sides.starts > 0;
+        std::atomic<bool> staged {false};
+#pragma omp parallel num_threads(8)
+        {
+          int thread = 0;
+#ifdef _OPENMP
+          thread = omp_get_thread_num();
+#endif
+          if (work && thread == 0)
+          {
+            work();
+            staged = true;
+          }
+          else
+          {
+            do // whole blocks
+            {
+              SignedSize first = 0, last = 0;
+              self->block(first, last);
+              if (first == last) break;
+              while (last > first)
+              {
+                if (!self->claim(--last)) continue;
+                FragmentIndex::SpectrumMatchesTopN one;
+                index.querySpectrum(many[order[last]], db, one, false);
+                by_cores[order[last]] = hits(one);
+                ++searched[order[last]];
+              }
+            } while (work && !staged);
+          }
+        }
+      });
+      self = &shared;
+      const Size handled = index.querySpectraOnGPU(many, db, no_electron_ions, sms, done, [&](Size begin, Size end)
+      {
+        sides.starts += begin == end;
+        if (begin != end) sides.waits = rounds; // (those after the last batch: nothing is left for the device)
+      }, nullptr, nullptr, with ? &shared : nullptr);
+      for (Size i = 0; i < many.size(); ++i)
+      {
+        const bool cores = shared.taken[i] == FragmentIndex::Shared::CORES;
+        sides.device += done[i] != 0;
+        sides.cores += cores;
+        sides.left += !done[i] && !cores;
+        sides.free += shared.taken[i] == FragmentIndex::Shared::FREE;
+        const Hits found = done[i] ? hits(sms[i]) : cores ? by_cores[i] : Hits();
+        sides.wrong += searched[i] != (cores ? 1 : 0) || (done[i] && cores) || (!done[i] && !sms[i].hits_.empty())
+                       || found != (done[i] || cores ? expected[i % num_spectra] : Hits());
+      }
+      TEST_EQUAL(handled, sides.device)
+      return sides;
+    };
+    // No timing (hook): the cores take none, all or every second of their blocks of 64 before the device takes the rest
+    for (const int every : {0, 1, 2})
+    {
+      FragmentIndex_test::hooks().cpu_block_every = every;
+      const Sides sides = share(*beside);
+      FragmentIndex_test::resetHooks();
+      TEST_EQUAL(sides.cores, every == 0 ? 0 : every == 1 ? many.size() : many.size() / 128 * 64 + 64) // (12,000 = 187 * 64 + 32)
+      TEST_EQUAL(sides.device, many.size() - sides.cores)
+      TEST_EQUAL(sides.wrong, 0)
+    }
+    if (deduplicate) // (the rest of them once)
+    {
+      // By timing, with 8 threads and a slow device (a batch takes 300 ms): the device has its first batches, and the
+      // cores search what is left meanwhile. Every spectrum is searched once.
+      Sides slow;
+      for (int attempt = 0; attempt < 5 && slow.waits == 0; ++attempt) // (a loaded machine: the cores may take all beside the staging)
+      {
+        FragmentIndex_test::hooks().batch_delay = 300;
+        slow = share(*beside);
+        FragmentIndex_test::resetHooks();
+        TEST_EQUAL(slow.device >= 2048 && slow.cores > 0, true)
+        TEST_EQUAL(slow.beside > 0, true) // (while the thread of the query staged a batch)
+        TEST_EQUAL(slow.device + slow.cores, many.size())
+        TEST_EQUAL(slow.wrong, 0)
+        TEST_EQUAL(slow.starts, 1)
+      }
+      TEST_EQUAL(slow.waits > 0, true) // (and where it would have waited for one)
+      // A query that waits for its first slot while another one holds the device (one lane: a query at a time; that one
+      // stays until this one has ended) ends on the cores, without a device; the next one enters behind the one that gave way
+      {
+        FragmentIndex_test::hooks().lanes = 1;
+        std::promise<void> entered, returned;
+        const std::shared_future<void> share_returned = returned.get_future().share();
+        std::atomic<bool> ended {false};
+        Size other_done = 0, other_wrong = 0;
+        std::thread other([&]()
+        {
+          std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+          std::vector<char> done;
+          Size starts = 0;
+          other_done = beside->querySpectraOnGPU(many, db, no_electron_ions, sms, done, [&](Size begin, Size end)
+          {
+            if (begin != end) share_returned.wait_for(std::chrono::seconds(60)); // (holds its slot)
+            else if (starts++ == 0) entered.set_value();
+          });
+          ended = true;
+          for (Size i = 0; i < many.size(); ++i) other_wrong += hits(sms[i]) != expected[i % num_spectra];
+        });
+        entered.get_future().wait();
+        const Sides waiting = share(*beside);
+        const bool before = !ended;
+        returned.set_value();
+        other.join();
+        FragmentIndex_test::resetHooks();
+        TEST_EQUAL(before, true)
+        TEST_EQUAL(waiting.starts, 0)
+        TEST_EQUAL(waiting.cores, many.size())
+        TEST_EQUAL(waiting.wrong, 0)
+        TEST_EQUAL(other_done, many.size())
+        TEST_EQUAL(other_wrong, 0)
+        TEST_EQUAL(share(*beside, false).device, many.size())
+      }
+      // Failed batches: of every third batch the first attempt fails, of every sixth the second one too. Its spectra are
+      // left to the caller, as those of a query that is not shared; the others are searched once.
+      Size left = 0;
+      for (int query = 0; query < 4; ++query)
+      {
+        FragmentIndex_test::hooks().batch_fault_every = 3;
+        FragmentIndex_test::hooks().cpu_block_every = 2; // (three batches or more for the device)
+        const Sides faults = share(*beside);
+        FragmentIndex_test::resetHooks();
+        TEST_EQUAL(faults.cores, many.size() / 128 * 64 + 64)
+        TEST_EQUAL(faults.device + faults.cores + faults.left, many.size())
+        TEST_EQUAL(faults.wrong, 0)
+        left += faults.left;
+      }
+      TEST_EQUAL(left > 0, true)
+      // Every attempt fails, and the device is given up after three batches in a row: the cores, here slower than the
+      // device, take all that no batch has taken
+      FragmentIndex_test::hooks().batch_fault_every = 1;
+      const Sides given_up = share(*beside, true, 20);
+      FragmentIndex_test::resetHooks();
+      TEST_EQUAL(given_up.device, 0)
+      TEST_EQUAL(given_up.free, 0)
+      TEST_EQUAL(given_up.left > 0 && given_up.left <= 4 * 2048, true) // (three batches, and at most the one on its way then)
+      TEST_EQUAL(given_up.cores, many.size() - given_up.left)
+      TEST_EQUAL(given_up.wrong, 0)
+    }
+    beside->clear();
+    TEST_EQUAL(beside->hostReady(), false)
+    TEST_EQUAL(beside->hostBegun(), false)
+    if (!deduplicate) continue; // (the rest once)
+
+    // If the memory does not hold the fragments, the host has none, and querySpectrum() generates those of the candidates: the same hits
+    const std::unique_ptr<FragmentIndex> alone = build(automatic, {}, [](Size) { return false; });
+    TEST_EQUAL(alone->isWithoutFragments(), true)
+    TEST_EQUAL(alone->hostBegun() || alone->hostReady(), false)
+    TEST_EQUAL(alone->getNumFragments(), 0)
+    TEST_EQUAL(differ(*alone, num_spectra), 0)
+    // Not beside a device that holds a fragment index, nor with 'gpu' 'always'
+    const auto not_built = [](const FragmentIndex& index) { return index.isWithoutFragments() && !index.hostReady() && index.getNumFragments() == 0; };
+    const std::unique_ptr<FragmentIndex> held = build(automatic, [](Hooks& h) { h.device_index = 1; });
+    TEST_EQUAL(held->hostReady(), held->getNumGPUFragments() == 0)
+    Param always = p;
+    always.setValue("gpu", "always");
+    TEST_EQUAL(not_built(*build(always)), true)
+    // The host index does not depend on what a device can index: a search that no device index suits (a window that can span
+    // 64 m/z bins; c and z ions; those of electron-activated spectra), also if the device was to have one, gets the hits of
+    // the search on the CPU from both sides
+    Param wide = p, c_and_z = p, electron = p;
+    wide.setValue("fragment:mass_tolerance", 0.5);
+    wide.setValue("fragment:mass_tolerance_unit", "Da");
+    c_and_z.setValue("ions:add_c_ions", "true");
+    c_and_z.setValue("ions:add_z_ions", "true");
+    electron.setValue("ions:electron_ions", "true");
+    for (Param unsuited : {wide, c_and_z, electron})
+    {
+      unsuited.setValue("gpu", "off");
+      FragmentIndex on_cpu;
+      on_cpu.setParameters(unsuited);
+      on_cpu.build(db);
+      TEST_EQUAL(on_cpu.plan(), "on the CPU ('gpu' is 'off').")
+      unsuited.setValue("gpu", "auto");
+      const std::unique_ptr<FragmentIndex> both = build(unsuited, [](Hooks& h) { h.device_index = 1; });
+      TEST_EQUAL(both->isWithoutFragments() && both->hostReady(), true)
+      TEST_EQUAL(both->getNumGPUFragments(), 0)
+      TEST_EQUAL(both->getNumFragments(), on_cpu.getNumFragments())
+      TEST_EQUAL(both->plan().find("on the GPU (") == 0 && both->plan().find("GPU fragment index not used: ") != std::string::npos, true)
+      std::vector<char> with_electron_ions(num_spectra, 0), done_there;
+      for (Size i = 0; i < num_spectra; i += 2) with_electron_ions[i] = unsuited.getValue("ions:electron_ions").toBool();
+      std::vector<FragmentIndex::SpectrumMatchesTopN> there;
+      TEST_EQUAL(both->querySpectraOnGPU(spectra, db, with_electron_ions, there, done_there), num_spectra)
+      Size wrong_on_cores = 0, wrong_there = 0;
+      for (Size i = 0; i < num_spectra; ++i)
+      {
+        FragmentIndex::SpectrumMatchesTopN reference, on_cores;
+        on_cpu.querySpectrum(spectra[i], db, reference, with_electron_ions[i]);
+        both->querySpectrum(spectra[i], {}, on_cores, with_electron_ions[i]); // (without the FASTA entries: from the host index)
+        wrong_on_cores += hits(on_cores) != hits(reference) || reference.hits_.empty();
+        wrong_there += hits(there[i]) != hits(reference);
+      }
+      TEST_EQUAL(wrong_on_cores, 0)
+      TEST_EQUAL(wrong_there, 0)
+    }
+    // Abandoned while the fragments are counted, written or sorted or the bucket directories are built: the fragments are
+    // freed and the device searches alone, with the same hits. Abandoned later, the index is ready.
+    for (int step = 1; step <= 5; ++step)
+    {
+      const std::unique_ptr<FragmentIndex> abandoned = build(automatic, [step](Hooks& h) { h.host_abandon = step; });
+      TEST_EQUAL(abandoned->isWithoutFragments(), true)
+      TEST_EQUAL(abandoned->hostReady(), step == 5)
+      TEST_EQUAL(abandoned->hostBegun(), step == 5)
+      TEST_EQUAL(abandoned->getNumFragments(), step == 5 ? cpu.getNumFragments() : 0)
+      TEST_EQUAL(differ(*abandoned, 50), 0)
+      if (step == 1) // a shared query stays on the device, and the next build of the index starts anew
+      {
+        std::vector<SignedSize> order(num_spectra);
+        std::iota(order.begin(), order.end(), 0);
+        FragmentIndex::Shared shared(order, [](const std::function<void()>& work) { if (work) work(); });
+        std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+        std::vector<char> done;
+        TEST_EQUAL(abandoned->querySpectraOnGPU(spectra, db, std::vector<char>(num_spectra, 0), sms, done, {}, nullptr, nullptr, &shared), num_spectra)
+        FragmentIndex_test::hooks().small_auto = true;
+        abandoned->build(db);
+        abandoned->indexFragmentsOnHost(db, yes);
+        FragmentIndex_test::resetHooks();
+        TEST_EQUAL(abandoned->hostReady(), true)
+        TEST_EQUAL(differ(*abandoned, 50), 0)
+      }
+    }
+    // The sort of that build begins no further m/z bin once the search has ended: it does not wait for the whole sort
+    {
+      FragmentIndex_test sorted;
+      sorted.setParameters(off);
+      sorted.build(db);
+      const std::atomic<bool> ended {true}, goes_on {false};
+      TEST_EQUAL(sorted.sortsAgain(nullptr), true)
+      TEST_EQUAL(sorted.sortsAgain(&goes_on), true)
+      TEST_EQUAL(sorted.sortsAgain(&ended), false)
+    }
+    // A host index that fails leaves nothing begun on the host: the device searches alone
+    {
+      FragmentIndex failed;
+      failed.setParameters(automatic);
+      FragmentIndex_test::hooks().small_auto = true;
+      failed.build(db);
+      TEST_EXCEPTION(std::runtime_error, failed.indexFragmentsOnHost(db, [](Size) -> bool { throw std::runtime_error("no memory"); }))
+      FragmentIndex_test::resetHooks();
+      TEST_EQUAL(failed.isWithoutFragments(), true)
+      TEST_EQUAL(failed.hostBegun(), false)
+      TEST_EQUAL(differ(failed, 50), 0)
+    }
+  }
+}
+END_SECTION
+
+START_SECTION(([EXTRA] databaseParts() asks the GPU for its memory without choosing a device: the GPU context of a search that then stays on the CPU is still given up))
+{
+  using R = ProSEResources;
+  const std::vector<FASTAFile::FASTAEntry> db{
+    {"P1", "", "MKACDEFMGNRHILNPQSTVWYAKMLDENQRT"},
+    {"P2", "", "GSAMTNPEDLRKVEACDEFMGNRHYSQLKDWM"}};
+  Param p = FragmentIndex().getParameters();
+  p.setValue("peptide:enzyme_specificity", "none");
+  p.setValue("peptide:min_size", 7);
+  p.setValue("peptide:max_size", 25);
+  p.setValue("gpu", "auto"); // (a database this small stays on the CPU)
+  // Only where the context thread makes a context and gives it up (CUDA with a device: Metal has no context to release)
+  if (contextGivenUp(p, db) == 1)
+  {
+    // contextGivenUp() after databaseParts() was asked for a search of @p size, as the first plan of a search asks (the
+    // total memory may answer: @p by_total, no context then) or, with @p again, as the plan after GPUMemoryTaken does
+    // (the free memory)
+    const auto given_up_after = [&](const R::SearchSize& size, size_t& by_total, const bool again = false)
+    {
+      return contextGivenUp(p, db, [&]()
+      {
+        FragmentIndex index;
+        index.setParameters(p);
+        size_t index_memory = 0;
+        index.databaseParts([&size](const Size n) { return R::SearchSize{size.peptides / n, size.fragments / n, size.residues / n}; },
+                            size_t(1) << 42, size_t(1) << 42, index_memory, again ? nullptr : &by_total);
+      });
+    };
+    size_t by_total = 0;
+    // A closed search that needs 3.4 GiB on the device: one with four times as much answers from its total memory, and
+    // makes no context; a smaller one is asked for its free memory, like every device for the search after this one
+    const R::SearchSize fits{20000000, 2000000000, 100000000};
+    TEST_EQUAL(given_up_after(fits, by_total), 1)
+    STATUS("the search of 3.4 GiB was answered " << (by_total > 0 ? "from the total memory of the device" : "from its free memory"))
+    // The same search planned again after GPUMemoryTaken is answered from the free memory, and a search that no device
+    // holds is at once: the context made for the answer is not a chosen one (it was, and then stayed through the search
+    // on the CPU)
+    TEST_EQUAL(given_up_after(fits, by_total, true), 1)
+    const R::SearchSize large{3000000000, 300000000000, 3000000000};
+    TEST_EQUAL(given_up_after(large, by_total), 1)
+    TEST_EQUAL(by_total, 0)
+  }
+}
+END_SECTION
+
+START_SECTION(([EXTRA] querySpectraOnGPU() without fragments, with the fragment index on the device: the hits of querySpectrum(), also after failed batches and at a tolerance the index does not suit))
+{
+  // The counter (and with it the index) is made by build(), so each case builds its own. The
+  // index holds every peptide; whatever fails falls back to the counting kernel or the CPU, so only the hits can be
+  // compared here (the gates check from the log that the index counted).
+  const std::vector<FASTAFile::FASTAEntry> db{
+    {"P1", "", "MKACDEFMGNRHILNPQSTVWYAKMLDENQRT"},
+    {"P2", "", "GSAMTNPEDLRKVEACDEFMGNRHYSQLKDWM"},
+    {"P3", "", "MSTTQNDLKEEAMRLAGVHCDFNPRSTWYQME"}};
+  Param p = FragmentIndex().getParameters();
+  p.setValue("gpu", "always");
+  p.setValue("peptide:enzyme_specificity", "none");
+  p.setValue("peptide:min_size", 7);
+  p.setValue("peptide:max_size", 25);
+  p.setValue("precursor:min_charge", 1);
+  p.setValue("precursor:max_charge", 8);
+  p.setValue("precursor:isotope_error_min", -5);
+  p.setValue("precursor:isotope_error_max", 5);
+  p.setValue("fragment:min_matched_ions", 2);
+  p.setValue("modifications:fixed", std::vector<std::string>{"Carbamidomethyl (C)"});
+  p.setValue("modifications:variable", std::vector<std::string>{"Oxidation (M)"});
+  Param wide = p; // 0.5 Da: a window can span 64 m/z bins, which the index does not take
+  wide.setValue("fragment:mass_tolerance", 0.5);
+  wide.setValue("fragment:mass_tolerance_unit", "Da");
+  FragmentIndex reference;
+  reference.setParameters(p);
+  bool device = true;
+  try { reference.build(db); }
+  catch (const Exception::InvalidParameter&) { device = false; }
+  if (device && reference.isWithoutFragments())
+  {
+    MSExperiment spectra; // as above: several batches, each ended by its queries
+    TheoreticalSpectrumGenerator tsg;
+    const Size num_spectra = 3000;
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      const AASequence sequence = reference.reconstructModifiedSequence(reference.getPeptides()[(i * 7919) % reference.getPeptides().size()], db);
+      PeakSpectrum theo;
+      tsg.getSpectrum(theo, sequence, 1, 2);
+      MSSpectrum spectrum;
+      const double inf = std::numeric_limits<double>::infinity();
+      if (i % 5 == 0) for (int k = 0; k < 2; ++k) spectrum.push_back(Peak1D(-inf, 1.0f)); // (malformed: they match nothing)
+      for (Size k = 0; k < theo.size(); ++k) { if ((k + i) % 3 != 0) spectrum.push_back(theo[k]); }
+      if (i % 1000 == 500) // three spectra with more windows than fit the shared memory of a CUDA block: the index counts them, and
+      {                    // the counting kernel where it stands in (a failed batch, the index dropped, a tolerance it does not suit)
+        for (Size k = 0; k < 20000; ++k) spectrum.emplace_back(150.0 + 0.09 * double(k), 1.0f);
+        spectrum.sortByPosition();
+      }
+      if (i % 10 == 0) spectrum.push_back(Peak1D(inf, 1.0f));
+      Precursor precursor;
+      precursor.setMZ(sequence.getMZ(2 + i % 3));
+      precursor.setCharge(i % 4 == 0 ? 2 + i % 3 : 0);
+      spectrum.setPrecursors({precursor});
+      spectrum.setMSLevel(2);
+      spectra.addSpectrum(spectrum);
+    }
+    using Hits = std::vector<std::tuple<uint32_t, uint16_t, int16_t, Size>>;
+    const auto hits = [](const FragmentIndex::SpectrumMatchesTopN& sms)
+    {
+      Hits result;
+      for (const auto& hit : sms.hits_) result.emplace_back(hit.num_matched_, hit.precursor_charge_, hit.isotope_error_, hit.peptide_idx_);
+      return result;
+    };
+    // the hits of querySpectrum() at the narrow and at the wide tolerance (the peptides are the same in every build)
+    std::vector<Hits> expected(num_spectra), expected_wide(num_spectra), expected_narrow(num_spectra);
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      FragmentIndex::SpectrumMatchesTopN sms;
+      reference.querySpectrum(spectra[i], db, sms, false);
+      expected[i] = hits(sms);
+    }
+    reference.setParameters(wide);
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      FragmentIndex::SpectrumMatchesTopN sms;
+      reference.querySpectrum(spectra[i], db, sms, false);
+      expected_wide[i] = hits(sms);
+    }
+    // and at the tolerances of a query (Tolerances), those of the parameters being others
+    Param narrow_parameters = p;
+    narrow_parameters.setValue("precursor:mass_tolerance_lower", 2.0);
+    narrow_parameters.setValue("precursor:mass_tolerance_upper", 3.0);
+    narrow_parameters.setValue("fragment:mass_tolerance", 1.0);
+    reference.setParameters(narrow_parameters);
+    const FragmentIndex::Tolerances narrow = reference.getTolerances();
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      FragmentIndex::SpectrumMatchesTopN sms;
+      reference.querySpectrum(spectra[i], db, sms, false);
+      expected_narrow[i] = hits(sms);
+    }
+    TEST_EQUAL(expected_narrow != expected, true)
+    reference.setParameters(p);
+    Size differ_narrow = 0;
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      FragmentIndex::SpectrumMatchesTopN sms;
+      reference.querySpectrum(spectra[i], db, sms, false, &narrow);
+      differ_narrow += hits(sms) != expected_narrow[i];
+    }
+    TEST_EQUAL(differ_narrow, 0)
+    const std::vector<char> electron_ions(num_spectra, 0);
+    // A new FragmentIndex with the fragment index on the device and the hooks @p set while it searches (and @p then_wide: a
+    // second query at the wide tolerance): the number of spectra the device did, each with the hits of querySpectrum(),
+    // the others with none
+    using Hooks = FragmentIndex_test::Hooks;
+    const auto run = [&](const std::function<void(Hooks&)>& set, bool then_wide)
+    {
+      FragmentIndex_test::hooks().device_index = 1;
+      if (set) set(FragmentIndex_test::hooks());
+      FragmentIndex fi;
+      fi.setParameters(p);
+      fi.build(db);
+      Param lenient = p; // ('always': a batch that fails twice is an error)
+      lenient.setValue("gpu", "auto");
+      fi.setParameters(lenient);
+      Size num_done = 0;
+      for (int query = 0; query < (then_wide ? 2 : 1); ++query)
+      {
+        if (query == 1) fi.setParameters(wide);
+        std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+        std::vector<char> done;
+#ifdef _OPENMP
+        const int threads = omp_get_max_threads(); // (a query may get more threads once it has the device)
+        omp_set_num_threads(1);
+        const auto batch_done = [threads](Size, Size) { omp_set_num_threads(threads); };
+#else
+        const auto batch_done = [](Size, Size) {};
+#endif
+        const Size handled = fi.querySpectraOnGPU(spectra, db, electron_ions, sms, done, batch_done);
+        Size differ = 0;
+        for (Size i = 0; i < num_spectra; ++i)
+        {
+          num_done += done[i];
+          differ += hits(sms[i]) != (done[i] ? (query == 0 ? expected : expected_wide)[i] : Hits());
+        }
+        TEST_EQUAL(differ, 0)
+        TEST_EQUAL(handled, Size(std::count(done.begin(), done.end(), 1)))
+      }
+      FragmentIndex_test::resetHooks();
+      return num_done;
+    };
+    const auto streamed = [](Hooks& h) { h.index_streamed = true; };
+    TEST_EQUAL(run({}, false), num_spectra)
+    // without the peptide records on the device (streamed records)
+    TEST_EQUAL(run(streamed, false), num_spectra)
+    // the batches of a query spread over two devices (here: two counters on one)
+    const auto two = [](Hooks& h) { h.devices = 2; };
+    TEST_EQUAL(run(two, true), 2 * num_spectra)
+    // failed batches: of every second batch the first attempt fails, of every fourth the second one too (left to the
+    // caller); the retries run on the counting kernel (resident records) or the index (streamed records)
+    TEST_EQUAL(run([](Hooks& h) { h.batch_fault_every = 2; }, false) < num_spectra, true)
+    TEST_EQUAL(run([](Hooks& h) { h.batch_fault_every = 2; h.index_streamed = true; }, false) < num_spectra, true)
+    // index failures: retried on the counting kernel, the index given up after three in a row (resident records); dropped at the
+    // first, the records uploaded (streamed records); the index freed if a batch gets no memory (CUDA) or after a failed smoke test; not built if its kernels fail to load
+    TEST_EQUAL(run([](Hooks& h) { h.index_fault = "1"; }, false), num_spectra)
+    TEST_EQUAL(run([](Hooks& h) { h.index_fault = "1"; h.index_streamed = true; }, false), num_spectra)
+    TEST_EQUAL(run([](Hooks& h) { h.index_fault = "memory"; }, false), num_spectra)
+    TEST_EQUAL(run([](Hooks& h) { h.index_fault = "memory"; h.index_streamed = true; }, false), num_spectra)
+    TEST_EQUAL(run([](Hooks& h) { h.index_fault = "smoke"; }, false), num_spectra)
+    TEST_EQUAL(run([](Hooks& h) { h.index_fault = "load"; }, false), num_spectra)
+    // a later query at a tolerance the index does not suit: counted without it (resident records), or the index dropped (streamed records)
+    TEST_EQUAL(run({}, true), 2 * num_spectra)
+    TEST_EQUAL(run(streamed, true), 2 * num_spectra)
+    // Queries of several threads at once, two of them at a tolerance the index does not suit and two at tolerances of their own
+    // (as files with a mass calibration): each has the hits of its spectra, also if batches fail
+    const auto together = [&](const std::function<void(Hooks&)>& set)
+    {
+      FragmentIndex_test::hooks().device_index = 1;
+      if (set) set(FragmentIndex_test::hooks());
+      FragmentIndex fi;
+      fi.setParameters(p);
+      fi.build(db);
+      Param lenient = p, lenient_wide = wide;
+      lenient.setValue("gpu", "auto");
+      lenient_wide.setValue("gpu", "auto");
+      fi.setParameters(lenient);
+      std::vector<FragmentIndex::SpectrumMatchesTopN> first;
+      std::vector<char> first_done;
+      fi.querySpectraOnGPU(spectra, db, electron_ions, first, first_done, [](Size, Size) {}); // (the counter, which the copy shares)
+      FragmentIndex fi_wide(fi);
+      fi_wide.setParameters(lenient_wide);
+      std::atomic<Size> num_done {0}, differ {0};
+      std::vector<std::thread> threads;
+      for (int t = 0; t < 8; ++t)
+      {
+        threads.emplace_back([&, t]()
+        {
+#ifdef _OPENMP
+          omp_set_num_threads(2);
+#endif
+          const bool other = t % 4 == 1, own = t % 4 == 2;
+          for (int repeat = 0; repeat < 3; ++repeat)
+          {
+            std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+            std::vector<char> done;
+            (other ? fi_wide : fi).querySpectraOnGPU(spectra, db, electron_ions, sms, done, [](Size, Size) {}, nullptr, own ? &narrow : nullptr);
+            for (Size i = 0; i < num_spectra; ++i)
+            {
+              num_done += done[i];
+              differ += hits(sms[i]) != (done[i] ? (other ? expected_wide : own ? expected_narrow : expected)[i] : Hits());
+            }
+          }
+        });
+      }
+      for (std::thread& thread : threads) thread.join();
+      FragmentIndex_test::resetHooks();
+      TEST_EQUAL(differ, 0)
+      return Size(num_done);
+    };
+    TEST_EQUAL(together({}), 24 * num_spectra)
+    TEST_EQUAL(together(streamed), 24 * num_spectra)
+    TEST_EQUAL(together(two), 24 * num_spectra)
+    TEST_EQUAL(together([](Hooks& h) { h.devices = 2; h.index_streamed = true; }), 24 * num_spectra)
+    TEST_EQUAL(together([](Hooks& h) { h.devices = 2; h.batch_fault_every = 3; }) < 24 * num_spectra, true)
+    TEST_EQUAL(together([](Hooks& h) { h.batch_fault_every = 3; }) < 24 * num_spectra, true)
+    TEST_EQUAL(together([](Hooks& h) { h.index_fault = "1"; }), 24 * num_spectra)
+    TEST_EQUAL(together([](Hooks& h) { h.index_fault = "memory"; h.index_streamed = true; }), 24 * num_spectra)
+    // A copy shares the counter of the index it was copied from and outlives it: its query at the wide tolerance drops the
+    // index (streamed records) and uploads the peptide records, its own and not the freed ones of the original
+    {
+      FragmentIndex_test::hooks().device_index = 1;
+      FragmentIndex_test::hooks().index_streamed = true;
+      auto original = std::make_unique<FragmentIndex>();
+      original->setParameters(p);
+      original->build(db);
+      std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+      std::vector<char> done;
+      TEST_EQUAL(original->querySpectraOnGPU(spectra, db, electron_ions, sms, done, [](Size, Size) {}), num_spectra) // (the counter)
+      FragmentIndex copy(*original);
+      original.reset();
+      copy.setParameters(wide);
+      TEST_EQUAL(copy.querySpectraOnGPU(spectra, db, electron_ions, sms, done, [](Size, Size) {}), num_spectra)
+      Size differ = 0;
+      for (Size i = 0; i < num_spectra; ++i) differ += hits(sms[i]) != expected_wide[i];
+      TEST_EQUAL(differ, 0)
+      FragmentIndex_test::resetHooks();
+    }
+    // The slots of the device are shared by the batches of all queries. What a query gives: the hits, the spectra done
+    // and its batches (the ranges of batch_done)
+    struct Queried
+    {
+      std::vector<Hits> hits;
+      std::vector<char> done;
+      std::vector<std::pair<Size, Size>> ranges;
+      bool operator==(const Queried&) const = default;
+    };
+    // @p batch: called with every range of batch_done, also with the empty one of the first batch on the device
+    const auto queried = [&](FragmentIndex& fi, const FragmentIndex::Tolerances* tolerances, const std::function<void(Size, Size)>& batch)
+    {
+      Queried q;
+      std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+      fi.querySpectraOnGPU(spectra, db, electron_ions, sms, q.done, [&](Size begin, Size end)
+      {
+        if (begin < end) q.ranges.emplace_back(begin, end);
+        if (batch) batch(begin, end);
+      }, nullptr, tolerances);
+      for (const FragmentIndex::SpectrumMatchesTopN& of_spectrum : sms) q.hits.push_back(hits(of_spectrum));
+      return q;
+    };
+    FragmentIndex_test::hooks().device_index = 1;
+    FragmentIndex fi;
+    fi.setParameters(p);
+    fi.build(db);
+    const Queried alone = queried(fi, nullptr, {});
+    TEST_EQUAL(alone.hits == expected, true)
+    TEST_EQUAL(Size(std::count(alone.done.begin(), alone.done.end(), 1)), num_spectra)
+    TEST_EQUAL(alone.ranges.size(), 4)
+    TEST_EQUAL(queried(fi, nullptr, {}) == alone, true)
+    // Two queries at a time are two queries one after the other. Each goes on from its first batch when the other has
+    // its first batch on the device as well.
+    {
+      std::mutex m;
+      std::condition_variable changed;
+      int on_device = 0;
+      bool both = true;
+      Queried of_thread[2];
+      std::vector<std::thread> threads;
+      for (int t = 0; t < 2; ++t)
+      {
+        threads.emplace_back([&, t]()
+        {
+          of_thread[t] = queried(fi, nullptr, [&](Size begin, Size end)
+          {
+            if (begin < end) return;
+            std::unique_lock<std::mutex> lock(m);
+            ++on_device;
+            changed.notify_all();
+            if (!changed.wait_for(lock, std::chrono::seconds(10), [&]() { return on_device == 2; })) both = false;
+          });
+        });
+      }
+      for (std::thread& thread : threads) thread.join();
+      TEST_EQUAL(both, true)
+      TEST_EQUAL(of_thread[0] == alone, true)
+      TEST_EQUAL(of_thread[1] == alone, true)
+    }
+    // At most one query per two slots is on the devices at a time, and the queries enter in the order they ask. Here
+    // with two slots (one lane): a query is held at its first batch while five more ask, one after the other. None of
+    // them has a slot before it goes on; they get theirs in the order they asked, the first of them when the last batch
+    // of the query before is unpacked (which is held there until then), not when that query returns.
+    {
+      FragmentIndex_test::hooks().lanes = 1;
+      std::mutex m;
+      std::condition_variable changed;
+      std::vector<int> on_device; // the queries, in the order of their first batches
+      bool go = false, left_at_last_batch = false;
+      std::vector<std::thread> threads;
+      for (int t = 0; t < 6; ++t)
+      {
+        threads.emplace_back([&, t]()
+        {
+          queried(fi, nullptr, [&, t](Size begin, Size end)
+          {
+            std::unique_lock<std::mutex> lock(m);
+            if (begin == end)
+            {
+              on_device.push_back(t);
+              changed.notify_all();
+              if (t == 0) changed.wait(lock, [&]() { return go; });
+            }
+            else if (t == 0 && end == num_spectra)
+            {
+              left_at_last_batch = changed.wait_for(lock, std::chrono::seconds(10), [&]() { return on_device.size() > 1; });
+            }
+          });
+        });
+        if (t > 0) std::this_thread::sleep_for(std::chrono::milliseconds(200)); // (so that it has asked before the next one)
+        std::unique_lock<std::mutex> lock(m);
+        changed.wait(lock, [&]() { return !on_device.empty(); });
+      }
+      {
+        const std::lock_guard<std::mutex> lock(m);
+        TEST_EQUAL(on_device.size(), 1)
+        go = true;
+      }
+      changed.notify_all();
+      for (std::thread& thread : threads) thread.join();
+      TEST_EQUAL(left_at_last_batch, true)
+      TEST_TRUE(on_device == std::vector<int>({0, 1, 2, 3, 4, 5}))
+      FragmentIndex_test::hooks().lanes = FragmentIndex_test::Hooks().lanes;
+    }
+    // Two queries whose tolerances differ in whether the fragment index suits them do not share the devices. The second
+    // one asks for its first slot while the first one has batches there: when it gets it, the first one has been given
+    // all its batches but the last (whose slot is free by then).
+    {
+      FragmentIndex::Tolerances unsuited = fi.getTolerances();
+      unsuited.fragment = 900.0f; // ppm: a window can span 64 m/z bins
+      std::atomic<Size> given {0}, given_before {0};
+      Queried suited_query, unsuited_query;
+      std::thread other;
+      suited_query = queried(fi, nullptr, [&](Size begin, Size end)
+      {
+        if (begin < end)
+        {
+          ++given;
+          return;
+        }
+        other = std::thread([&]()
+        {
+          unsuited_query = queried(fi, &unsuited, [&](Size first, Size last) { if (first == last) given_before = given.load(); });
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200)); // (so that it asks meanwhile)
+      });
+      other.join();
+      TEST_EQUAL(suited_query == alone, true)
+      TEST_EQUAL(given_before + 1 >= alone.ranges.size(), true)
+      Size differ = 0;
+      for (Size i = 0; i < num_spectra; ++i)
+      {
+        FragmentIndex::SpectrumMatchesTopN sms;
+        if (unsuited_query.done[i]) reference.querySpectrum(spectra[i], db, sms, false, &unsuited);
+        differ += unsuited_query.hits[i] != hits(sms);
+      }
+      TEST_EQUAL(differ, 0)
+      TEST_EQUAL(Size(std::count(unsuited_query.done.begin(), unsuited_query.done.end(), 1)) > num_spectra / 2, true)
+    }
+    FragmentIndex_test::resetHooks();
+  }
+  else SKIPPED_WITHOUT_GPU
+}
+END_SECTION
+
+START_SECTION(([EXTRA] querySpectraOnGPU() without fragments: a job with more candidates at the cut than it has room for is counted again, an index whose entries do not fit beside the records is built again, and a search for more candidates than the device selects is refused))
+{
+  // Only with a GPU backend and a device. The CUDA counter gives a job room for the keys of 2 n candidates (n:
+  // scoring:max_candidates_per_spectrum). That is enough unless the n-th best count of the job is 255 or more: the last bin of
+  // its count histogram holds all such counts, so all of them are candidates. The batch is counted again then, with room for
+  // every peptide. Here: 34 peptides of one mass, of which a spectrum with a peak every 0.08 Da matches every fragment five or six
+  // times at 0.21 Da, and n is 2.
+  struct Captured // what the search logs: the backend, the batches counted again and a repeated build of the index
+  {
+    std::ostringstream text;
+    Captured() { for (Logger::LogStream* s : {&getGlobalLogInfo(), &getGlobalLogDebug(), &getGlobalLogWarn()}) s->insert(text); }
+    ~Captured() { for (Logger::LogStream* s : {&getGlobalLogInfo(), &getGlobalLogDebug(), &getGlobalLogWarn()}) s->remove(text); }
+    Size count(const std::string& what) const
+    {
+      const std::string all = text.str();
+      Size n = 0;
+      for (Size at = all.find(what); at != std::string::npos; at = all.find(what, at + 1)) ++n;
+      return n;
+    }
+  };
+  const std::string residues = "GAGGSGAGGGAGGGPGGAGGGTGAGGGLGGAGGK";
+  std::vector<FASTAFile::FASTAEntry> db;
+  for (Size i = 0; i < residues.size(); ++i) db.push_back({"P" + std::to_string(i), "", residues.substr(i) + residues.substr(0, i)});
+  Param p = FragmentIndex().getParameters();
+  p.setValue("gpu", "always");
+  p.setValue("peptide:enzyme_specificity", "none");
+  p.setValue("peptide:min_size", 34);
+  p.setValue("peptide:max_size", 34);
+  p.setValue("precursor:min_charge", 1);
+  p.setValue("fragment:mass_tolerance", 0.21);
+  p.setValue("fragment:mass_tolerance_unit", "Da");
+  p.setValue("scoring:max_candidates_per_spectrum", 2);
+  Param p_all = p, p_many = p;
+  p_all.setValue("scoring:max_candidates_per_spectrum", 50);
+  p_many.setValue("scoring:max_candidates_per_spectrum", 100000);
+  FragmentIndex reference;
+  reference.setParameters(p);
+  bool device = true;
+  Captured log;
+  try { reference.build(db); }
+  catch (const Exception::InvalidParameter&) { device = false; }
+  if (device && reference.isWithoutFragments())
+  {
+    const bool cuda = log.count(" on CUDA device ") > 0;
+    TEST_EQUAL(reference.getPeptides().size(), residues.size())
+    MSExperiment spectra; // every second one dense, the others the fragments of a peptide
+    TheoreticalSpectrumGenerator tsg;
+    const Size num_spectra = 8;
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      const AASequence sequence = reference.reconstructModifiedSequence(reference.getPeptides()[i], db);
+      MSSpectrum spectrum;
+      if (i % 2 == 0)
+      {
+        for (Size k = 0; k < 22500; ++k) spectrum.emplace_back(150.0 + 0.08 * double(k), 1.0f);
+      }
+      else
+      {
+        PeakSpectrum theo;
+        tsg.getSpectrum(theo, sequence, 1, 1);
+        for (const Peak1D& peak : theo) spectrum.push_back(peak);
+      }
+      Precursor precursor;
+      precursor.setMZ(sequence.getMZ(1));
+      precursor.setCharge(1);
+      spectrum.setPrecursors({precursor});
+      spectrum.setMSLevel(2);
+      spectra.addSpectrum(spectrum);
+    }
+    using Hits = std::vector<std::tuple<uint32_t, uint16_t, int16_t, Size>>;
+    const auto hits = [](const FragmentIndex::SpectrumMatchesTopN& sms)
+    {
+      Hits result;
+      for (const auto& hit : sms.hits_) result.emplace_back(hit.num_matched_, hit.precursor_charge_, hit.isotope_error_, hit.peptide_idx_);
+      return result;
+    };
+    const auto query = [&](FragmentIndex& fi)
+    {
+      std::vector<Hits> result(num_spectra);
+      for (Size i = 0; i < num_spectra; ++i)
+      {
+        FragmentIndex::SpectrumMatchesTopN sms;
+        fi.querySpectrum(spectra[i], db, sms, false);
+        result[i] = hits(sms);
+      }
+      return result;
+    };
+    // the dense spectra have more than 2 n peptides with 255 matches or more, the others none
+    reference.setParameters(p_all);
+    const std::vector<Hits> all = query(reference);
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      const Size last_bin = std::count_if(all[i].begin(), all[i].end(), [](const auto& hit) { return std::get<0>(hit) >= 255; });
+      TEST_EQUAL(last_bin, i % 2 == 0 ? residues.size() : 0)
+    }
+    reference.setParameters(p);
+    const std::vector<Hits> expected = query(reference);
+    const std::vector<char> electron_ions(num_spectra, 0);
+    // The spectra the device did, each with the hits of querySpectrum(): without the fragment index (the counting kernel), with it,
+    // and with it without the peptide records on the device (the index counts the second attempt too)
+    using Hooks = FragmentIndex_test::Hooks;
+    const auto run = [&](const std::function<void(Hooks&)>& set, const Param& parameters, const std::vector<Hits>& expected_hits)
+    {
+      set(FragmentIndex_test::hooks());
+      FragmentIndex fi;
+      fi.setParameters(parameters);
+      fi.build(db);
+      std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+      std::vector<char> done;
+      const Size handled = fi.querySpectraOnGPU(spectra, db, electron_ions, sms, done, [](Size, Size) {});
+      getThreadLocalLogWarn().rdbuf()->clearCache(); // (the query warns on this thread: the same line again would only be counted as a repeat)
+      Size differ = 0;
+      for (Size i = 0; i < num_spectra; ++i) differ += hits(sms[i]) != (done[i] ? expected_hits[i] : Hits());
+      TEST_EQUAL(differ, 0)
+      FragmentIndex_test::resetHooks();
+      return handled;
+    };
+    const char* const again = "GPU candidate buffer overflow";
+    Size counted_again = log.count(again);
+    TEST_EQUAL(counted_again, 0)
+    for (int kind = 0; kind < 3; ++kind)
+    {
+      TEST_EQUAL(run([kind](Hooks& h) { h.device_index = kind > 0; h.index_streamed = kind == 2; }, p, expected), num_spectra)
+      // (one batch; Metal selects on the CPU and has no such limit)
+      if (cuda) { TEST_EQUAL(log.count(again), counted_again + 1) }
+      counted_again = log.count(again);
+    }
+    // The build of the index put the peptide records in their place and then has no room for the entries beside them: it builds
+    // once more, with the records through buffers (CUDA)
+    TEST_EQUAL(run([](Hooks& h) { h.device_index = 1; h.index_fault = "room"; }, p, expected), num_spectra)
+    if (cuda) { TEST_EQUAL(log.count("Built a second time"), 1) }
+    // The index built in ranges of m/z bins, as on a device with less shared memory per block (CUDA)
+    const Size in_ranges = log.count(" ranges of m/z bins");
+    TEST_EQUAL(run([](Hooks& h) { h.device_index = 1; h.index_fault = "shared"; }, p, expected), num_spectra)
+    if (cuda) { TEST_EQUAL(log.count(" ranges of m/z bins"), in_ranges + 1) }
+    // More candidates than the selection of the device holds in the shared memory of a block: no counter is made (with 'gpu' =
+    // 'always' an error; 'auto' searches on the CPU), rather than one that fails with every batch
+    reference.setParameters(p_many);
+    const std::vector<Hits> expected_many = query(reference);
+    bool refused = false;
+    try { TEST_EQUAL(run([](Hooks& h) { h.device_index = 1; }, p_many, expected_many), num_spectra) }
+    catch (const Exception::InvalidParameter&) { refused = true; }
+    FragmentIndex_test::resetHooks();
+    TEST_EQUAL(refused, cuda)
+  }
+  else SKIPPED_WITHOUT_GPU
+  FragmentIndex_test::resetHooks();
+}
+END_SECTION
+
+START_SECTION(([EXTRA] querySpectraOnGPU() without fragments: the best candidates of a query whose peptides are counted by several jobs))
+{
+  // Only with a GPU backend and a device. A job of the CUDA counter counts 16384 peptides and leaves the keys of its best
+  // candidates (fewer than n above its cut and at most n at it, n: scoring:max_candidates_per_spectrum); a warp per
+  // query then selects the n best of all jobs (selectKernel): it holds at most 2 n keys, and once it has ranked them it
+  // takes no key that is not better than the n-th best so far. That cut-off works only for a query with more than 2 n
+  // keys, i.e. one with several jobs. Here: 70,000 peptides of one mass (permutations of 20 residues, a protein each),
+  // so that every query has five jobs, and spectra with the fragments of one of them. The other peptides match as many
+  // peaks as they share masses of prefixes and suffixes with it: many equal counts, and candidates in every job.
+  const Size num_peptides = 70000, job = 16384;
+  std::vector<FASTAFile::FASTAEntry> db;
+  db.reserve(num_peptides);
+  {
+    std::mt19937 rng(20261225);
+    std::string residues = "GGGAAASSSPPVVVTTLLKK";
+    for (Size i = 0; i < num_peptides; ++i)
+    {
+      for (Size k = residues.size() - 1; k > 0; --k) std::swap(residues[k], residues[rng() % (k + 1)]); // (the same on every platform)
+      db.push_back({"P" + std::to_string(i), "", residues});
+    }
+  }
+  Param p = FragmentIndex().getParameters();
+  p.setValue("gpu", "always");
+  p.setValue("peptide:enzyme_specificity", "none");
+  p.setValue("peptide:min_size", 20);
+  p.setValue("peptide:max_size", 20);
+  p.setValue("fragment:min_matched_ions", 3);
+  FragmentIndex reference;
+  reference.setParameters(p);
+  bool device = true;
+  try { reference.build(db); }
+  catch (const Exception::InvalidParameter&) { device = false; }
+  if (device && reference.isWithoutFragments())
+  {
+    TEST_EQUAL(reference.getPeptides().size(), num_peptides)
+    MSExperiment spectra;
+    TheoreticalSpectrumGenerator tsg;
+    // (the peptide of a spectrum, which matches all its peaks, in the first job, in the last one and in between)
+    const std::vector<Size> sources{3, job - 1, job + 11, 2 * job + 7, 3 * job + 1, 4 * job + 13, num_peptides - 2};
+    for (const Size source : sources)
+    {
+      const AASequence sequence = reference.reconstructModifiedSequence(reference.getPeptides()[source], db);
+      PeakSpectrum theo;
+      tsg.getSpectrum(theo, sequence, 1, 1);
+      MSSpectrum spectrum;
+      for (const Peak1D& peak : theo) spectrum.push_back(peak);
+      Precursor precursor;
+      precursor.setMZ(sequence.getMZ(2));
+      precursor.setCharge(2);
+      spectrum.setPrecursors({precursor});
+      spectrum.setMSLevel(2);
+      spectra.addSpectrum(spectrum);
+    }
+    const Size num_spectra = spectra.size();
+    using Hits = std::vector<std::tuple<uint32_t, uint16_t, int16_t, Size>>;
+    const auto hits = [](const FragmentIndex::SpectrumMatchesTopN& sms)
+    {
+      Hits result;
+      for (const auto& hit : sms.hits_) result.emplace_back(hit.num_matched_, hit.precursor_charge_, hit.isotope_error_, hit.peptide_idx_);
+      return result;
+    };
+    const std::vector<char> electron_ions(num_spectra, 0);
+    for (const int top_n : {2, 5, 50})
+    {
+      p.setValue("scoring:max_candidates_per_spectrum", top_n);
+      reference.setParameters(p);
+      std::vector<Hits> expected(num_spectra);
+      Size late = 0; // spectra with a candidate that is not their best in the fourth or fifth job
+      for (Size i = 0; i < num_spectra; ++i)
+      {
+        FragmentIndex::SpectrumMatchesTopN sms;
+        reference.querySpectrum(spectra[i], db, sms, false);
+        expected[i] = hits(sms);
+        TEST_EQUAL(expected[i].size(), Size(top_n))
+        late += std::any_of(expected[i].begin() + (expected[i].empty() ? 0 : 1), expected[i].end(),
+                            [job](const auto& hit) { return std::get<3>(hit) >= 3 * job; });
+      }
+      if (top_n == 50) { TEST_EQUAL(late, num_spectra) } // (what a cut-off at the best key instead of the n-th would lose)
+      // without the fragment index (the counting kernel), with it, and with it without the peptide records on the device
+      for (int kind = 0; kind < 3; ++kind)
+      {
+        FragmentIndex_test::hooks().device_index = kind > 0;
+        FragmentIndex_test::hooks().index_streamed = kind == 2;
+        FragmentIndex fi;
+        fi.setParameters(p);
+        fi.build(db);
+        std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+        std::vector<char> done;
+        TEST_EQUAL(fi.querySpectraOnGPU(spectra, db, electron_ions, sms, done, [](Size, Size) {}), num_spectra)
+        Size differ = 0;
+        for (Size i = 0; i < num_spectra; ++i) differ += !done[i] || hits(sms[i]) != expected[i];
+        TEST_EQUAL(differ, 0)
+        FragmentIndex_test::resetHooks();
+      }
+    }
+  }
+  else SKIPPED_WITHOUT_GPU
+  FragmentIndex_test::resetHooks();
+}
+END_SECTION
+
+START_SECTION(([EXTRA] querySpectraOnGPU() that scores the candidates: the best ones and the pool of HyperScore::computeMassAccuracy()))
+{
+  // Only with CUDA and a device (else the candidates come unscored, as compared above)
+  const std::vector<FASTAFile::FASTAEntry> db{
+    {"P1", "", "MKACDEFMGNRHILNPQSTVWYAKMLDENQRT"},
+    {"P2", "", "GSAMTNPEDLRKVEACDEFMGNRHYSQLKDWM"},
+    {"P3", "", "MSTTQNDLKEEAMRLAGVHCDFNPRSTWYQME"}};
+  Param p = FragmentIndex().getParameters();
+  p.setValue("gpu", "always");
+  p.setValue("peptide:enzyme_specificity", "none");
+  p.setValue("peptide:min_size", 7);
+  p.setValue("peptide:max_size", 25);
+  p.setValue("precursor:min_charge", 1);
+  p.setValue("precursor:max_charge", 8);
+  p.setValue("precursor:isotope_error_min", -5);
+  p.setValue("precursor:isotope_error_max", 5);
+  p.setValue("fragment:min_matched_ions", 2);
+  p.setValue("modifications:fixed", std::vector<std::string>{"Carbamidomethyl (C)"});
+  p.setValue("modifications:variable", std::vector<std::string>{"Oxidation (M)", "Phospho (S)", "Acetyl (Protein N-term)", "Gln->pyro-Glu (N-term Q)"});
+  p.setValue("ions:electron_ions", "true");
+  FragmentIndex fi;
+  fi.setParameters(p);
+  bool device = true;
+  try { fi.build(db); }
+  catch (const Exception::InvalidParameter&) { device = false; }
+  if (device && fi.isWithoutFragments())
+  {
+    using Internal::GPU::ScoreModel;
+    auto model = std::make_shared<ScoreModel>();
+    model->series[0][0] = {Residue::getInternalToBIon().getMonoWeight(), 1.0f, 1};
+    model->series[0][1] = {Residue::getInternalToYIon().getMonoWeight(), 1.0f, 0};
+    model->num_series[0] = 2;
+    std::copy_n(model->series[0], 2, model->series[1]); // every other spectrum: electron-activated
+    model->series[1][2] = {Residue::getInternalToCIon().getMonoWeight(), 1.0f, 1};
+    model->series[1][3] = {Residue::getInternalToZp1Ion().getMonoWeight(), 1.0f, 0};
+    model->num_series[1] = 4;
+    for (int charge = 0; charge <= 8; ++charge) model->protons[charge] = Constants::PROTON_MASS_U * charge;
+    model->mass_error_sd = 7.0;
+    model->tolerance = 20.0f / 1e6f;
+    model->ppm = 1;
+    model->min_matched_ions = 4;
+    model->keep = 2;
+    for (int charge = 0; charge < 256; ++charge) model->max_ion_charge[charge] = uint8_t(std::clamp(charge - 1, 1, 3));
+
+    MSExperiment spectra;
+    TheoreticalSpectrumGenerator generators[2];
+    Param ions = generators[1].getParameters();
+    ions.setValue("add_c_ions", "true");
+    ions.setValue("add_zp1_ions", "true");
+    generators[1].setParameters(ions);
+    const Size num_spectra = 3000;
+    std::vector<char> electron(num_spectra);
+    for (Size i = 0; i < num_spectra; ++i) electron[i] = i % 2;
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      const AASequence sequence = fi.reconstructModifiedSequence(fi.getPeptides()[(i * 7919) % fi.getPeptides().size()], db);
+      PeakSpectrum theo;
+      generators[i % 2].getSpectrum(theo, sequence, 1, 2);
+      MSSpectrum spectrum;
+      for (Size k = 0; k < theo.size(); ++k)
+      {
+        if ((k + i) % 3 != 0) spectrum.emplace_back(theo[k].getMZ() * (1.0 + double((k * i) % 17) * 1e-6), 1.0f + float((k * 31 + i) % 97));
+      }
+      spectrum.sortByPosition();
+      if (i % 500 == 1) std::swap(spectrum[0], spectrum[1]); // (not in order: left to the CPU)
+      Precursor precursor;
+      precursor.setMZ(sequence.getMZ(2 + i % 3));
+      precursor.setCharge(i % 4 == 0 ? 2 + i % 3 : 0);
+      spectrum.setPrecursors({precursor});
+      spectrum.setMSLevel(2);
+      spectra.addSpectrum(spectrum);
+    }
+    FragmentIndex::CandidateScoring scoring;
+    scoring.spectra = &spectra;
+    scoring.model = model;
+    // The spectra scored there: SCORED, or with @p every (as for a part of the database) those whose candidates all have a score
+    const auto run = [&](Size least, bool every = false)
+    {
+      scoring.every = every;
+      std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+      std::vector<char> done;
+      const Size handled = fi.querySpectraOnGPU(spectra, db, electron, sms, done, {}, &scoring);
+      TEST_EQUAL(handled >= least, true)
+      Size scored = 0, differ = 0, unsorted = 0;
+      for (Size i = 0; i < num_spectra; ++i)
+      {
+        if (!done[i]) continue;
+        FragmentIndex::SpectrumMatchesTopN expected;
+        fi.querySpectrum(spectra[i], db, expected, electron[i]);
+        const auto same = [](const FragmentIndex::SpectrumMatch& a, const FragmentIndex::SpectrumMatch& b)
+        {
+          return a.num_matched_ == b.num_matched_ && a.precursor_charge_ == b.precursor_charge_ && a.isotope_error_ == b.isotope_error_ && a.peptide_idx_ == b.peptide_idx_;
+        };
+        HyperScore::PSMDetail detail;
+        const auto score = [&](const FragmentIndex::SpectrumMatch& hit)
+        {
+          PeakSpectrum theo;
+          std::vector<uint8_t> series;
+          const AASequence sequence = fi.reconstructModifiedSequence(fi.getPeptides()[hit.peptide_idx_], db);
+          generators[i % 2].getIonSeriesSpectrum(theo, series, sequence, 1, model->max_ion_charge[hit.precursor_charge_]);
+          return HyperScore::computeMassAccuracy(20.0, true, spectra[i], theo, series, 7.0, detail);
+        };
+        if (done[i] != FragmentIndex::CandidateScoring::SCORED)
+        {
+          differ += !std::equal(expected.hits_.begin(), expected.hits_.end(), sms[i].hits_.begin(), sms[i].hits_.end(), same);
+          if (!every || scoring.scores[i].empty()) continue;
+          differ += scoring.scores[i].size() != expected.hits_.size();
+          bool all = true;
+          for (Size k = 0; k < std::min(scoring.scores[i].size(), expected.hits_.size()); ++k)
+          {
+            const auto& given = scoring.scores[i][k];
+            all = all && !std::isnan(given.score);
+            if (std::isnan(given.score)) continue;
+            const double own = score(expected.hits_[k]);
+            differ += given.ions != UInt32(detail.matched_prefix_ions + detail.matched_suffix_ions)
+                      || !(std::fabs(given.score - own) <= Internal::GPU::IonScorer::error(own, given.ions));
+          }
+          scored += all;
+          unsorted += all && i % 500 == 1;
+          continue;
+        }
+        differ += every;
+        ++scored;
+        unsorted += i % 500 == 1;
+        double sum = 0.0, sumsq = 0.0;
+        std::vector<double> reported, scores;
+        std::vector<char> can_report;
+        for (const auto& hit : expected.hits_)
+        {
+          scores.push_back(score(hit));
+          can_report.push_back(detail.matched_prefix_ions + detail.matched_suffix_ions >= int(model->min_matched_ions));
+          if (can_report.back()) reported.push_back(scores.back());
+          sum += scores.back();
+          sumsq += scores.back() * scores.back();
+        }
+        const auto& pool = scoring.pools[i];
+        differ += pool.count != expected.hits_.size() || std::fabs(pool.sum - sum) > 1e-10 * sum || std::fabs(pool.sumsq - sumsq) > 1e-10 * sumsq;
+        std::sort(reported.rbegin(), reported.rend());
+        const double last = reported.empty() ? 0.0 : reported[std::min<Size>(reported.size(), 2) - 1];
+        Size taken = 0;
+        for (Size k = 0; k < scores.size(); ++k)
+        {
+          if (!can_report[k] || scores[k] < last) continue;
+          while (taken < sms[i].hits_.size() && !same(sms[i].hits_[taken], expected.hits_[k])) ++taken; // (in their order)
+          differ += taken == sms[i].hits_.size();
+        }
+      }
+      TEST_EQUAL(differ, 0)
+      TEST_EQUAL(unsorted, 0)
+      return scored;
+    };
+    FragmentIndex::CandidateScoring without_model = scoring;
+    without_model.model.reset();
+    std::vector<FragmentIndex::SpectrumMatchesTopN> none;
+    std::vector<char> none_done;
+    TEST_EXCEPTION(Exception::InvalidParameter, fi.querySpectraOnGPU(spectra, db, electron, none, none_done, {}, &without_model))
+    Size scored = run(num_spectra);
+    STATUS("scored on the device: " << scored << " of " << num_spectra)
+#ifndef __APPLE__
+    TEST_EQUAL(scored > num_spectra / 2, true)
+    TEST_EQUAL(run(num_spectra, true) > num_spectra / 2, true)
+#endif
+    // Batches that fail, once or twice: scored with the second attempt, or left to the caller
+    p.setValue("gpu", "auto");
+    fi.setParameters(p);
+    FragmentIndex_test::hooks().batch_fault_every = 2;
+    run(1);
+    run(1, true);
+    FragmentIndex_test::resetHooks();
+    // Without the peptide records on the device: not scored
+    FragmentIndex_test::hooks().device_index = 1;
+    FragmentIndex_test::hooks().index_streamed = true;
+    fi.build(db);
+    if (fi.isWithoutFragments()) { TEST_EQUAL(run(num_spectra), 0) }
+  }
+  else SKIPPED_WITHOUT_GPU
+  FragmentIndex_test::resetHooks();
+}
+END_SECTION
+
+START_SECTION(([EXTRA] querySpectraOnGPU() in an open search: the hits of querySpectrum()))
+{
+  const std::vector<FASTAFile::FASTAEntry> db{
+    {"P1", "", "MKACDEFMGNRHILNPQSTVWYAKMLDENQRT"},
+    {"P2", "", "GSAMTNPEDLRKVEACDEFMGNRHYSQLKDWM"},
+    {"P3", "", "MSTTQNDLKEEAMRLAGVHCDFNPRSTWYQME"}};
+  Param p = FragmentIndex().getParameters();
+  p.setValue("gpu", "always");
+  p.setValue("peptide:enzyme_specificity", "none");
+  p.setValue("peptide:min_size", 7);
+  p.setValue("peptide:max_size", 25);
+  p.setValue("precursor:min_charge", 1);
+  p.setValue("precursor:max_charge", 4);
+  p.setValue("precursor:mass_tolerance_lower", 150.0);
+  p.setValue("precursor:mass_tolerance_upper", 500.0);
+  p.setValue("precursor:mass_tolerance_unit", "Da");
+  p.setValue("fragment:min_matched_ions", 2);
+  p.setValue("modifications:fixed", std::vector<std::string>{"Carbamidomethyl (C)"});
+  p.setValue("modifications:variable", std::vector<std::string>{"Oxidation (M)"});
+  FragmentIndex fi;
+  fi.setParameters(p);
+  bool device = true;
+  try { fi.build(db); }
+  catch (const Exception::InvalidParameter&) { device = false; } // no GPU backend
+  MSExperiment spectra; // more than one batch (2048 spectra); the precursor is shifted as by an unknown modification
+  TheoreticalSpectrumGenerator tsg;
+  const Size num_spectra = device ? 2500 : 0;
+  for (Size i = 0; i < num_spectra; ++i)
+  {
+    const AASequence sequence = fi.reconstructModifiedSequence(fi.getPeptides()[(i * 7919) % fi.getPeptides().size()], db);
+    PeakSpectrum theo;
+    tsg.getSpectrum(theo, sequence, 1, 2);
+    MSSpectrum spectrum;
+    for (Size k = 0; k < theo.size(); ++k) { if ((k + i) % 3 != 0) spectrum.push_back(theo[k]); }
+    const int charge = 2 + i % 3;
+    Precursor precursor;
+    precursor.setMZ(sequence.getMZ(charge) + (double(i % 5) * 40.0 - 40.0) / charge);
+    precursor.setCharge(i % 4 == 0 ? charge : 0);
+    spectrum.setPrecursors({precursor});
+    spectrum.setMSLevel(2);
+    spectra.addSpectrum(spectrum);
+  }
+  std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+  std::vector<char> done;
+  Size handled = 0;
+  try { handled = fi.querySpectraOnGPU(spectra, db, std::vector<char>(num_spectra, 0), sms, done); }
+  catch (const Exception::InvalidParameter&) { device = false; } // no device
+  if (device)
+  {
+    TEST_EQUAL(fi.searchesOnGPU(), true)
+    TEST_EQUAL(handled, num_spectra)
+    Size differ = 0, num_hits = 0;
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      FragmentIndex::SpectrumMatchesTopN expected;
+      fi.querySpectrum(spectra[i], db, expected, false);
+      num_hits += expected.hits_.size();
+      differ += !std::equal(expected.hits_.begin(), expected.hits_.end(), sms[i].hits_.begin(), sms[i].hits_.end(), [](const auto& a, const auto& b)
+      {
+        return std::tie(a.num_matched_, a.precursor_charge_, a.isotope_error_, a.peptide_idx_)
+               == std::tie(b.num_matched_, b.precursor_charge_, b.isotope_error_, b.peptide_idx_);
+      });
+    }
+    TEST_EQUAL(differ, 0)
+    TEST_EQUAL(num_hits > num_spectra, true)
+  }
+  else
+  {
+    // no device for it: with 'auto', the search is one on the CPU from the start
+    p.setValue("gpu", "auto");
+    FragmentIndex on_cpu;
+    on_cpu.setParameters(p);
+    on_cpu.build(db);
+    TEST_EQUAL(on_cpu.searchesOnGPU(), false)
+    TEST_EQUAL(on_cpu.querySpectraOnGPU(spectra, db, std::vector<char>(num_spectra, 0), sms, done), 0)
+    SKIPPED_WITHOUT_GPU
+  }
+}
+END_SECTION
+
+START_SECTION((ProSEResources::SearchSize estimateSize(const std::vector<FASTAFile::FASTAEntry>& db)))
+{
+  // 30,000 different proteins of 200 residues, each twice: estimated from about every 48th sequence
+  std::vector<FASTAFile::FASTAEntry> db;
+  const std::string residues = "ACDEFGHIKLMNPQRSTVWY";
+  uint32_t random = 1;
+  for (int p = 0; p < 30000; ++p)
+  {
+    std::string sequence;
+    for (int i = 0; i < 200; ++i) { random = random * 1664525u + 1013904223u; sequence += residues[(random >> 16) % 20]; }
+    db.emplace_back("P" + StringUtils::toStr(p), "", sequence);
+    db.emplace_back("Q" + StringUtils::toStr(p), "", sequence);
+  }
+  FragmentIndex index;
+  Param param = index.getParameters();
+  param.setValue("modifications:variable", std::vector<std::string>{"Oxidation (M)", "Phospho (S)"});
+  param.setValue("gpu", "off");
+  index.setParameters(param);
+  const auto size = index.estimateSize(db);
+  TEST_EQUAL(size.residues, 12000000)
+  TEST_EQUAL(index.isBuild(), false)
+  index.build(db);
+  const double peptides = double(index.getPeptides().size());
+  TOLERANCE_RELATIVE(1.1)
+  TEST_REAL_SIMILAR(double(size.peptides), peptides)
+  TEST_REAL_SIMILAR(double(size.fragments), double(index.getNumFragments()))
+  // the estimate leaves nothing behind: a database without peptides
+  TEST_EQUAL(index.estimateSize({}).peptides, 0)
 }
 END_SECTION
 

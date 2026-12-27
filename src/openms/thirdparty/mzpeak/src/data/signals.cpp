@@ -10,15 +10,18 @@ top-level directory of this repository.
 
 #include <chrono>
 
+#include <algorithm>
 #include <arrow/record_batch.h>
 #include <bit>
 #include <memory>
+#include <mutex>
 #include <parquet/arrow/reader.h>
 #include <parquet/statistics.h>
 
 #include "mzpeak/data/array_index.h"
 #include "mzpeak/schema/entity_type.h"
 #include "mzpeak/util/executor.h"
+#include "mzpeak/util/key_runs.h"
 #include "mzpeak/util/planner.h"
 #include "mzpeak/util/projection.h"
 
@@ -36,6 +39,19 @@ struct Signals::Impl {
 
   std::unique_ptr<Util::Parquet> parquet_;
   std::shared_ptr<ArrayIndex> array_index_;
+
+  // peak_dimensions()
+  std::once_flag dims_once_;
+  std::shared_ptr<const std::vector<ArrayIndex::Dimension>> dims_;
+
+  // points(): whether the file allows it, the struct column of the points
+  // and its m/z and intensity children, the leaf of the index column, and
+  // that column's first and last value in every row group.
+  std::once_flag points_once_;
+  bool points_ = false;
+  std::size_t top_ = 0, mz_ = 0, intensity_ = 0;
+  int32_t leaf_ = -1;
+  std::vector<uint64_t> first_, last_;
 };
 
 /******************************************************************************/
@@ -78,6 +94,148 @@ Signals::~Signals() = default;
 const std::shared_ptr<ArrayIndex>& Signals::array_index() const
 {
   return impl_->array_index_;
+}
+
+/******************************************************************************/
+const std::shared_ptr<const std::vector<ArrayIndex::Dimension>>&
+Signals::peak_dimensions() const
+{
+  std::call_once(impl_->dims_once_, [this] {
+    auto dims = std::make_shared<std::vector<ArrayIndex::Dimension>>();
+    for (auto& d : impl_->array_index_->dimensions()) {
+      // Mobility must be selected here too, or the column is never
+      // projected and ion_mobility_array() comes back empty however well the
+      // decoder handles it.  ims-compact keeps m/z in a non-standard `tof`
+      // column; without selecting it the spectrum has no coordinate at all.
+      if (d.array_type == Schema::PSI::ArrayType::Mz ||
+          d.array_type == Schema::PSI::ArrayType::Intensity ||
+          Schema::PSI::is_ion_mobility(d.array_type) ||
+          d.name.find("mobility") != std::string::npos ||
+          d.name.find("tof") != std::string::npos) {
+        dims->push_back(std::move(d));
+      }
+    }
+    impl_->dims_ = std::move(dims);
+  });
+  return impl_->dims_;
+}
+
+/******************************************************************************/
+bool Signals::points(uint64_t index,
+                     std::vector<double>& mz,
+                     std::vector<float>& intensity) const
+{
+  // Whether the file allows it, decided once.  An error here leaves the
+  // answer at "no": select() then reports it as it always did.
+  std::call_once(impl_->points_once_, [this] {
+    try {
+      Impl& s = *impl_;
+      const auto& dims = *peak_dimensions();
+      if (s.array_index_->layout() != ArrayIndex::Layout::Point || dims.size() != 2) {
+        return;
+      }
+      std::optional<Schema::Column> columns[2]; // m/z, intensity
+      for (const auto& d : dims) {
+        if (d.entries.size() != 1 ||
+            d.entries[0].buffer_format != Schema::BufferFormat::Point) {
+          return;
+        }
+        const bool is_mz = d.array_type == Schema::PSI::ArrayType::Mz;
+        if (!is_mz && d.array_type != Schema::PSI::ArrayType::Intensity) return;
+        // The types Spectrum decodes into, so that no value is converted.
+        if (d.type_or_throw() != (is_mz ? Util::Type::Float64 : Util::Type::Float32)) {
+          return;
+        }
+        columns[is_mz ? 0 : 1] = column(d.entries[0]);
+      }
+      const auto key = column(s.array_index_->entity_type().index_column_name());
+      if (!columns[0] || !columns[1] || !key || columns[0]->first->is_root() ||
+          columns[1]->first->is_root() ||
+          columns[0]->first->index() != columns[1]->first->index()) {
+        return;
+      }
+      s.top_ = static_cast<std::size_t>(columns[0]->first->index());
+      s.mz_ = static_cast<std::size_t>(columns[0]->second->relative_index());
+      s.intensity_ = static_cast<std::size_t>(columns[1]->second->relative_index());
+      s.leaf_ = key->second->absolute_index();
+
+      // The row groups an index can be in come from the statistics, as the
+      // planner takes them: sorted within every group, and no group starting
+      // before the one in front of it ends.
+      std::vector<uint64_t> first, last;
+      const auto fmd = s.parquet_->file_metadata();
+      for (int g = 0; g < fmd->num_row_groups(); ++g) {
+        const auto chunk = fmd->RowGroup(g)->ColumnChunk(s.leaf_);
+        if (!s.parquet_->sorted_ascending(g, s.leaf_) || !chunk->is_stats_set()) return;
+        const auto stats = chunk->statistics();
+        if (!stats || !stats->HasMinMax() ||
+            stats->physical_type() != parquet::Type::INT64) {
+          return;
+        }
+        const auto typed = std::static_pointer_cast<parquet::Int64Statistics>(stats);
+        if (typed->min() < 0 || typed->max() < typed->min() ||
+            (g > 0 && static_cast<uint64_t>(typed->min()) < last.back())) {
+          return;
+        }
+        first.push_back(static_cast<uint64_t>(typed->min()));
+        last.push_back(static_cast<uint64_t>(typed->max()));
+      }
+      s.first_ = std::move(first);
+      s.last_ = std::move(last);
+      s.points_ = true;
+    } catch (...) {
+    }
+  });
+
+  const Impl& s = *impl_;
+  if (!s.points_) return false;
+
+  const std::size_t had_mz = mz.size(), had_intensity = intensity.size();
+  const auto undo = [&] {
+    mz.resize(had_mz);
+    intensity.resize(had_intensity);
+    return false;
+  };
+
+  // Every group that can hold the index, in file order (an entity may go on
+  // in the next group), and in each the batches of its run of rows: the walk
+  // of Executor::execute() for a group held as key runs.
+  for (auto g = static_cast<std::size_t>(
+           std::lower_bound(s.last_.begin(), s.last_.end(), index) - s.last_.begin());
+       g < s.first_.size() && s.first_[g] <= index; ++g) {
+    const auto group = s.parquet_->row_group(static_cast<int32_t>(g));
+    const Util::KeyRuns* runs = group->key_runs.get();
+    if (runs == nullptr || runs->leaf != s.leaf_) return undo();
+    // (index <= last_[g], which is not negative as int64)
+    const auto rows = runs->is_unsigned ? runs->rows(index)
+                                        : runs->rows(static_cast<int64_t>(index));
+    if (!rows) return undo();
+    const auto [first, last] = *rows;
+
+    const auto& offsets = group->row_offset;
+    auto b = static_cast<std::size_t>(
+        std::upper_bound(offsets.begin(), offsets.end(), first) - offsets.begin());
+    for (b = b > 0 ? b - 1 : 0; b < group->batches.size() && offsets[b] < last; ++b) {
+      const arrow::RecordBatch& batch = *group->batches[b];
+      const int64_t lo = std::max<int64_t>(first - offsets[b], 0);
+      const int64_t hi = std::min(last - offsets[b], batch.num_rows());
+      if (hi <= lo) continue;
+      const arrow::ArrayData& top = *batch.column_data()[s.top_];
+      if (top.type->id() != arrow::Type::STRUCT || top.GetNullCount() != 0) return undo();
+      const arrow::ArrayData& m = *top.child_data[s.mz_];
+      const arrow::ArrayData& i = *top.child_data[s.intensity_];
+      if (m.type->id() != arrow::Type::DOUBLE || i.type->id() != arrow::Type::FLOAT ||
+          m.GetNullCount() != 0 || i.GetNullCount() != 0) {
+        return undo();
+      }
+      // (a struct's window is not applied to its children: Executor::Impl::array())
+      const double* mv = m.GetValues<double>(1) + top.offset;
+      const float* iv = i.GetValues<float>(1) + top.offset;
+      mz.insert(mz.end(), mv + lo, mv + hi);
+      intensity.insert(intensity.end(), iv + lo, iv + hi);
+    }
+  }
+  return true;
 }
 
 /******************************************************************************/

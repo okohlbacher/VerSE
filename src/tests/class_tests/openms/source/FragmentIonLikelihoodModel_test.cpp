@@ -117,6 +117,31 @@ static Size basic_context_(Size series, Size bucket, Size charge, Size position)
   return ((series * Model::PRECURSOR_BUCKETS + bucket) * Model::FRAGMENT_CHARGES + charge) * Model::POSITION_BINS + position;
 }
 
+// The peaks of a list with these intensities whose rank bin is not the bin of their place in a stable sort by descending
+// intensity. A peak whose intensity is not a number has the first bin and no place in the order.
+static Size wrongRankBins_(const std::vector<float>& intensities)
+{
+  MSSpectrum spectrum;
+  for (Size i = 0; i < intensities.size(); ++i) spectrum.emplace_back(100.0 + 0.25 * static_cast<double>(i), intensities[i]);
+  Model::PeakLists lists;
+  lists.reset(1);
+  lists.assign(0, spectrum);
+  if (lists.peaks(0) != intensities.size()) return intensities.size() + 1;
+  Size wrong = 0;
+  std::vector<Size> order;
+  for (Size i = 0; i < intensities.size(); ++i)
+  {
+    if (!std::isnan(intensities[i])) order.push_back(i);
+    else if (lists.rankBin(0, i) != 0) ++wrong;
+  }
+  std::stable_sort(order.begin(), order.end(), [&intensities](Size a, Size b) { return intensities[a] > intensities[b]; });
+  for (Size rank = 0; rank < order.size(); ++rank)
+  {
+    if (lists.rankBin(0, order[rank]) != Model::rankBin(rank + 1)) ++wrong;
+  }
+  return wrong;
+}
+
 START_TEST(FragmentIonLikelihoodModel, "$Id$")
 
 /////////////////////////////////////////////////////////////
@@ -290,7 +315,8 @@ START_SECTION((PeakLists: void reset(Size spectra), void clear(), Size size() co
   TEST_EQUAL(lists.rankBin(1, 2), 1) // rank 3
   TEST_EQUAL(lists.rankBin(1, 0), 1) // rank 4
   TEST_EQUAL(lists.totalPeaks(), 4)
-  TEST_TRUE(lists.memoryUsage() >= 4 * (sizeof(float) + 1))
+  // five bytes per peak, m/z and rank bin (kept for all spectra of a run: no intensity, no unused storage), and the lists
+  TEST_EQUAL(lists.memoryUsage(), 4 * (sizeof(float) + 1) + 3 * (sizeof(std::vector<float>) + sizeof(std::vector<std::uint8_t>)))
 
   // The rank bins of a large spectrum equal those of a full stable sort by intensity, ties by peak order.
   std::mt19937 rng(7);
@@ -310,6 +336,251 @@ START_SECTION((PeakLists: void reset(Size spectra), void clear(), Size size() co
   }
   TEST_EQUAL(mismatches, 0)
   TEST_EQUAL(lists.totalPeaks(), 504)
+  TEST_EQUAL(lists.memoryUsage(), 504 * (sizeof(float) + 1) + 3 * (sizeof(std::vector<float>) + sizeof(std::vector<std::uint8_t>)))
+
+  // The rank bins of lists of every length around the ends of the bins (ranks 2, 5, 10, 20, 40 and 80) and around 160
+  // and 240 peaks, with equal intensities throughout, with many and with few of them, with zeros of both signs, negative
+  // and infinite intensities, and with intensities that rise or fall along the list: every peak has the bin of its place
+  // in a full stable sort. (Lists of up to 160 peaks are counted whole, longer ones above a threshold, and those with
+  // many equal intensities take the selection; the lists further down aim at each of these paths.)
+  {
+    std::mt19937 tie_rng(3);
+    Size asked = 0, wrong = 0;
+    for (Size n = 1; n <= 330; n += (n < 250 ? 1 : 79))
+    {
+      for (const int levels : {1, 3, 1000, -1, -2})
+      {
+        MSSpectrum spectrum;
+        for (Size i = 0; i < n; ++i)
+        {
+          float intensity = levels == -1 ? static_cast<float>(i / 3) : levels == -2 ? static_cast<float>((n - i) / 3)
+                            : static_cast<float>(std::uniform_int_distribution<int>(1, levels)(tie_rng));
+          switch (levels == 1 ? 9 : std::uniform_int_distribution<int>(0, 19)(tie_rng))
+          {
+            case 0: intensity = 0.0f; break;
+            case 1: intensity = -0.0f; break;
+            case 2: intensity = std::numeric_limits<float>::infinity(); break;
+            case 3: intensity = -1.0f; break;
+            default: break;
+          }
+          spectrum.emplace_back(100.0 + static_cast<double>(i), intensity);
+        }
+        Model::PeakLists counted;
+        counted.reset(2);
+        counted.assign(1, spectrum);
+        std::vector<Size> sorted(n);
+        std::iota(sorted.begin(), sorted.end(), Size(0));
+        std::stable_sort(sorted.begin(), sorted.end(),
+                         [&spectrum](Size a, Size b) { return spectrum[a].getIntensity() > spectrum[b].getIntensity(); });
+        for (Size rank = 0; rank < n; ++rank)
+        {
+          ++asked;
+          if (counted.rankBin(1, sorted[rank]) != Model::rankBin(rank + 1)) ++wrong;
+        }
+      }
+    }
+    TEST_EQUAL(asked, 5 * (250 * 251 / 2 + 329))
+    TEST_EQUAL(wrong, 0)
+
+    // An intensity that is not a number is neither above nor below another one: the other peaks have the ranks they
+    // have without it, and it has the first rank itself.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    {
+      // (in a list long enough to drop peaks: the ranks of the other peaks are those of the list without these peaks)
+      MSSpectrum spectrum, others;
+      for (Size i = 0; i < 400; ++i)
+      {
+        const bool no_number = i % 7 == 3;
+        spectrum.emplace_back(100.0 + static_cast<double>(i), no_number ? nan : static_cast<float>(std::uniform_int_distribution<int>(1, 150)(tie_rng)));
+        if (!no_number) others.push_back(spectrum.back());
+      }
+      Model::PeakLists with, without;
+      with.reset(1);
+      with.assign(0, spectrum);
+      without.reset(1);
+      without.assign(0, others);
+      Size different = 0, other = 0;
+      for (Size i = 0; i < 400; ++i)
+      {
+        if (with.rankBin(0, i) != (i % 7 == 3 ? Size(0) : without.rankBin(0, other++))) ++different;
+      }
+      TEST_EQUAL(other, others.size())
+      TEST_EQUAL(different, 0)
+    }
+    const MSSpectrum with_nan{{100.0, 6.0f}, {200.0, nan}, {300.0, 5.0f}, {400.0, 4.0f}, {500.0, 3.0f}, {600.0, 2.0f}, {700.0, 1.0f}, {800.0, nan}};
+    Model::PeakLists counted;
+    counted.reset(1);
+    counted.assign(0, with_nan);
+    TEST_EQUAL(counted.rankBin(0, 0), 0) // rank 1
+    TEST_EQUAL(counted.rankBin(0, 2), 0) // rank 2
+    TEST_EQUAL(counted.rankBin(0, 3), 1) // rank 3
+    TEST_EQUAL(counted.rankBin(0, 5), 1) // rank 5 (rank 6 or 7, bin 2, if the two were counted)
+    TEST_EQUAL(counted.rankBin(0, 6), 2) // rank 6
+    TEST_EQUAL(counted.rankBin(0, 1), 0)
+    TEST_EQUAL(counted.rankBin(0, 7), 0)
+  }
+
+  // Lists of more than 160 peaks. The 80 first ranks are counted among the peaks above one of 64 sampled peaks (those
+  // at k * n / 64) that 80 to 256 peaks of the list lie above; a list without such a sampled peak takes a selection.
+  // Either way every peak has the bin of its place in a full stable sort.
+  {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    std::mt19937 list_rng(5);
+    const auto below = [&list_rng](Size end) { return static_cast<Size>(list_rng() % end); };
+
+    // Lengths up to 20,000 (the longer a list, the more often no sampled peak splits it). Intensities with few intense
+    // peaks and no ties, with few ties, with many (three levels: no list of more than about 770 peaks is split), all
+    // equal, rising and falling with and without ties; each alone and with zeros of both signs, negative, infinite and
+    // not-a-number intensities among them.
+    {
+      Size checked = 0, wrong = 0;
+      for (const Size n : {161, 162, 255, 256, 257, 320, 403, 640, 1023, 2548, 4000, 7169, 20000})
+      {
+        for (int kind = 0; kind < 9; ++kind)
+        {
+          for (const bool special : {false, true})
+          {
+            std::vector<float> intensities(n);
+            for (Size i = 0; i < n; ++i)
+            {
+              const float u = static_cast<float>(list_rng() >> 8) / 16777216.0f;
+              float intensity = kind == 0 ? 1.0e6f * u * u * u : kind == 1 ? static_cast<float>(1 + below(1000))
+                                : kind == 2 ? static_cast<float>(1 + below(50)) : kind == 3 ? static_cast<float>(1 + below(3))
+                                : kind == 4 ? 7.0f : kind == 5 ? static_cast<float>(i) : kind == 6 ? static_cast<float>(n - i)
+                                : kind == 7 ? static_cast<float>(i / 3) : static_cast<float>((n - i) / 3);
+              switch (special ? below(40) : 39)
+              {
+                case 0: intensity = 0.0f; break;
+                case 1: intensity = -0.0f; break;
+                case 2: intensity = inf; break;
+                case 3: intensity = -inf; break;
+                case 4: intensity = -1.0f; break;
+                case 5: intensity = nan; break;
+                default: break;
+              }
+              intensities[i] = intensity;
+            }
+            ++checked;
+            wrong += wrongRankBins_(intensities);
+          }
+        }
+      }
+      TEST_EQUAL(checked, 13 * 9 * 2)
+      TEST_EQUAL(wrong, 0)
+    }
+
+    // The sampled peaks are not a number (they stand for the least: with 161 to 320 peaks the other peaks are the
+    // candidates, 256 of them with 320 peaks; 321 peaks and more are selected), infinite (nothing lies above them: a
+    // selection, with them as the first 64), infinitely negative, mixtures of these and zeros, the most intense peaks
+    // of the list (fewer than 80 lie above each: a selection) or the least intense ones.
+    {
+      Size checked = 0, wrong = 0;
+      for (const Size n : {161, 200, 300, 320, 321, 403, 1000, 4000})
+      {
+        for (int kind = 0; kind < 8; ++kind)
+        {
+          std::vector<float> intensities(n);
+          for (Size i = 0; i < n; ++i) intensities[i] = static_cast<float>(1000 + below(100000));
+          for (Size k = 0; k < 64; ++k)
+          {
+            float& intensity = intensities[k * n / 64];
+            switch (kind)
+            {
+              case 0: intensity = nan; break;
+              case 1: intensity = inf; break;
+              case 2: intensity = -inf; break;
+              case 3: if (k % 2) intensity = nan; break;
+              case 4: intensity = k % 4 == 0 ? nan : k % 4 == 1 ? inf : k % 4 == 2 ? -inf : k % 8 == 3 ? 0.0f : -0.0f; break;
+              case 5: intensity = static_cast<float>(200000 + below(32)); break;
+              case 6: intensity = static_cast<float>(below(32)); break;
+              default: if (k < 10) intensity = k < 5 ? inf : nan; break;
+            }
+          }
+          ++checked;
+          wrong += wrongRankBins_(intensities);
+        }
+      }
+      TEST_EQUAL(checked, 8 * 8)
+      TEST_EQUAL(wrong, 0)
+    }
+
+    // 79, 80 and 81 peaks that are numbers (around the 80 ranked ones) and 159, 160 and 161 (up to 160 peaks all are
+    // candidates), alone and among peaks that are not numbers, in lists of up to 160 peaks and longer ones: spread over
+    // the list, at its start and at its end; without ties, with ties, all equal.
+    {
+      Size checked = 0, wrong = 0;
+      for (const Size numbers : {79, 80, 81, 159, 160, 161})
+      {
+        for (const Size longer : {0, 160, 161, 403, 3000})
+        {
+          const Size n = std::max<Size>(numbers, longer);
+          if (longer != 0 && n == numbers) continue; // (the list of only numbers is made once)
+          for (int place = 0; place < 3; ++place)
+          {
+            for (const Size levels : {100000, 20, 1})
+            {
+              std::vector<float> intensities(n, nan);
+              for (Size i = 0; i < numbers; ++i)
+              {
+                intensities[place == 0 ? i * n / numbers : place == 1 ? i : n - 1 - i] = static_cast<float>(1 + below(levels));
+              }
+              ++checked;
+              wrong += wrongRankBins_(intensities);
+            }
+          }
+        }
+      }
+      TEST_EQUAL(checked, (5 + 5 + 5 + 5 + 4 + 3) * 3 * 3)
+      TEST_EQUAL(wrong, 0)
+    }
+
+    // Exactly 79, 80, 81, 255, 256 and 257 peaks lie above the sampled peaks, which are all equal: 80 to 256 are the
+    // candidates, 79 and 257 leave no sampled peak that splits the list (with 79, rank 80 is the first of the equal
+    // peaks). The peaks above without and with ties; the other peaks equal to the sampled ones, or equal and below.
+    // Then eight of the sampled peaks are higher: so many peaks lie above them, and 300 above the other 56.
+    {
+      Size checked = 0, wrong = 0;
+      for (const Size n : {321, 403, 1000, 5000})
+      {
+        std::vector<bool> sampled(n, false);
+        for (Size k = 0; k < 64; ++k) sampled[k * n / 64] = true;
+        for (const Size above : {79, 80, 81, 255, 256, 257})
+        {
+          for (int kind = 0; kind < 6; ++kind)
+          {
+            if (kind >= 4 && n < 403) continue; // (300 peaks beside the sampled ones)
+            std::vector<Size> others; // the peaks that are not sampled, in random order
+            for (Size i = 0; i < n; ++i)
+            {
+              if (!sampled[i]) others.push_back(i);
+            }
+            for (Size j = others.size(); j > 1; --j) std::swap(others[j - 1], others[below(j)]);
+            std::vector<float> intensities(n, 1.0f);
+            for (Size j = 0; j < others.size(); ++j)
+            {
+              float& intensity = intensities[others[j]];
+              if (j < above) intensity = 4.0f + static_cast<float>(below(kind % 2 == 0 ? 100000 : 4));
+              else if (kind >= 4 && j < 300 - 8) intensity = 2.0f + 0.5f * static_cast<float>(below(3)); // 2 to 3
+              else if (kind >= 2) intensity = 0.5f * static_cast<float>(below(3)); // 0 to 1
+            }
+            if (kind >= 4)
+            {
+              for (Size k = 0; k < 64; k += 8) intensities[k * n / 64] = 3.0f;
+            }
+            ++checked;
+            wrong += wrongRankBins_(intensities);
+          }
+        }
+      }
+      TEST_EQUAL(checked, (4 + 6 + 6 + 6) * 6)
+      TEST_EQUAL(wrong, 0)
+    }
+
+    // A short list after long ones (the scratch of the thread is kept)
+    const std::vector<float> few{3.0f, nan, 1.0f, 3.0f, -inf, inf, 0.0f, -0.0f, 2.0f};
+    TEST_EQUAL(wrongRankBins_(few), 0)
+  }
 
   // reassigning replaces the list
   lists.assign(1, MSSpectrum());

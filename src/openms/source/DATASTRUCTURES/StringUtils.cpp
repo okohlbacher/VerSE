@@ -195,10 +195,18 @@ namespace OpenMS
     inline double strtodC(const char* s, char** end) { return _strtod_l(s, end, cLocale()); }
     inline float strtofC(const char* s, char** end) { return _strtof_l(s, end, cLocale()); }
   #else
+    // A "C" locale per thread: strtod_l() calls localeconv_l(), which locks the locale (macOS: an os_unfair_lock), so
+    // parallel parsers would contend for one shared locale.
+    struct ThreadLocale
+    {
+      locale_t loc = newlocale(LC_ALL_MASK, "C", (locale_t)0);
+      ~ThreadLocale() { if (loc != (locale_t)0) freelocale(loc); }
+    };
     inline locale_t cLocale()
     {
       static const locale_t c_loc = newlocale(LC_ALL_MASK, "C", (locale_t)0);
-      return c_loc;
+      thread_local const ThreadLocale own;
+      return own.loc != (locale_t)0 ? own.loc : c_loc;
     }
     inline double strtodC(const char* s, char** end) { return strtod_l(s, end, cLocale()); }
     inline float strtofC(const char* s, char** end) { return strtof_l(s, end, cLocale()); }

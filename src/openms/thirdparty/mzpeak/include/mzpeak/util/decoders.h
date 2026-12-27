@@ -239,6 +239,19 @@ public:
       null_decoder_.chunk(casted);
     }
 
+    // A chunk without nulls into a vector of the array's own value type: the
+    // values as one block (OpenMS local change).  The loop below would push
+    // the same values one by one, and never call the null decoder.
+    if constexpr (std::is_same_v<C, std::vector<V>> && requires {
+                    { casted->raw_values() } -> std::same_as<const V*>;
+                  }) {
+      if (casted->null_count() == 0) {
+        dst.insert(dst.end(), casted->raw_values(),
+                   casted->raw_values() + casted->length());
+        return;
+      }
+    }
+
     for (int64_t i : std::views::iota(0, casted->length())) {
       if (casted->IsNull(i)) {
         std::optional<V> value = std::invoke(null_decoder_, i);

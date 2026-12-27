@@ -4767,7 +4767,7 @@ namespace OpenMS
     };
 
     // Config::rt_selects_spectra: keep the precursors whose spectra lie in the retention time range, with all of their
-    // frames. A precursor spectrum gets the mean time of its frames, summed in the same order as emit_precursor does.
+    // frames. A precursor spectrum gets the mean time of its frames, summed in the same order as build_precursor does.
     // Config::im_min/im_max: leave out the precursors whose ion mobility (precursorIonMobility()) lies outside the ion
     // mobility range. A precursor without a position in the Precursors table gets the mean ion mobility of its fragment
     // peaks, which lies in its isolated scans: it is left out if they all lie outside the range.
@@ -4885,10 +4885,62 @@ namespace OpenMS
       }
     };
 
-    // Extract data for needed frames (lazy, on demand per precursor group)
-    // We cache extracted frame data to avoid re-extraction when multiple
-    // precursors share the same frame. A frame leaves the cache with the last
-    // precursor entry that needs it, so the cache holds a few frames, not the run.
+    // Threads that decode the frames and build the spectra, each with its own decompression context and buffer. The
+    // converters of the Bruker SDK are called by one thread at a time, so with them more threads do not help.
+    int n_threads = 1;
+#ifdef _OPENMP
+    if (!omp_in_parallel()
+        && dynamic_cast< ::BrukerTof2MzConverter*>(handle.tof2mz_converter.get()) == nullptr
+        && dynamic_cast< ::BrukerScan2InvIonMobilityConverter*>(handle.scan2inv_ion_mobility_converter.get()) == nullptr)
+    {
+      n_threads = std::max(1, omp_get_max_threads());
+    }
+#endif
+    struct FreeContext
+    {
+      void operator()(ZSTD_DCtx* context) const { ZSTD_freeDCtx(context); }
+    };
+    struct DecodeSlot
+    {
+      std::unique_ptr<ZSTD_DCtx, FreeContext> context;
+      std::vector<char> buffer;
+    };
+    std::vector<DecodeSlot> slots(static_cast<size_t>(n_threads));
+
+    // Calls body(i, slot) for every i in [0, n) on the threads. Exceptions must not leave the parallel region: of
+    // several, the one of the lowest index is rethrown, as a serial loop would report it.
+    const auto parallelFor = [&slots, n_threads](size_t n, const auto& body)
+    {
+      std::exception_ptr error = nullptr;
+      SignedSize error_index = static_cast<SignedSize>(n);
+#pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads) if (n_threads > 1)
+      for (SignedSize i = 0; i < static_cast<SignedSize>(n); ++i)
+      {
+        try
+        {
+          int thread = 0;
+#ifdef _OPENMP
+          if (n_threads > 1) thread = omp_get_thread_num();
+#endif
+          body(static_cast<size_t>(i), slots[static_cast<size_t>(thread)]);
+        }
+        catch (...)
+        {
+#pragma omp critical (BrukerTimsFile_DDADecode)
+          {
+            if (!error || i < error_index)
+            {
+              error = std::current_exception();
+              error_index = i;
+            }
+          }
+        }
+      }
+      if (error) std::rethrow_exception(error);
+    };
+
+    // Extracted frame data are cached, as several precursors share a frame. A frame leaves the cache with
+    // the last precursor entry that needs it, so the cache holds a few frames, not the run.
     std::unordered_map<uint32_t, FrameData> frame_cache;
     std::unordered_map<uint32_t, uint32_t> frame_uses; // precursor entries that still need the frame
     for (const auto& entry : precursor_entries)
@@ -4896,13 +4948,11 @@ namespace OpenMS
       if (handle.has_frame(entry.frame_id)) ++frame_uses[entry.frame_id];
     }
 
-    auto getFrameData = [&](uint32_t frame_id) -> const FrameData&
+    const bool hill_based = effectiveMS2Algo(config, /*emit_warnings=*/false) == BrukerTimsFile::Config::CentroidAlgo::HILL_BASED;
+    const bool need_peak_mz = hill_based || config.calibrate; // otherwise only the centroids are converted to m/z
+    const auto extractFrame = [&handle, need_peak_mz](uint32_t frame_id, FrameData& fd, DecodeSlot& slot)
     {
-      auto it = frame_cache.find(frame_id);
-      if (it != frame_cache.end()) return it->second;
-
-      TimsFrame& frame = handle.get_frame(frame_id);
-      FrameData fd;
+      const TimsFrame& frame = handle.get_frame(frame_id);
       fd.rt = frame.time;
 
       if (frame.num_peaks > 0)
@@ -4910,12 +4960,19 @@ namespace OpenMS
         fd.scan_ids.resize(frame.num_peaks);
         fd.tofs.resize(frame.num_peaks);
         fd.intensities.resize(frame.num_peaks);
-        fd.mzs.resize(frame.num_peaks);
+        if (need_peak_mz) fd.mzs.resize(frame.num_peaks);
         fd.inv_ion_mobilities.resize(frame.num_peaks);
 
+        if (!slot.context)
+        {
+          slot.context.reset(ZSTD_createDCtx());
+          if (!slot.context) throw std::bad_alloc();
+          slot.buffer.resize(handle.get_decomp_buffer_size());
+        }
+        // the const overload, which uses only the given buffer and context
         frame.save_to_buffs(nullptr, fd.scan_ids.data(), fd.tofs.data(),
-                            fd.intensities.data(), fd.mzs.data(),
-                            fd.inv_ion_mobilities.data(), nullptr);
+                            fd.intensities.data(), need_peak_mz ? fd.mzs.data() : nullptr,
+                            fd.inv_ion_mobilities.data(), nullptr, slot.buffer.data(), slot.context.get());
 
         // Build scan_offsets for O(1) scan-range lookups.
         // Peaks are ordered by scan (opentims fills scan_ids monotonically).
@@ -4936,9 +4993,6 @@ namespace OpenMS
           fd.scan_offsets[s] = frame.num_peaks;
         }
       }
-
-      auto result = frame_cache.emplace(frame_id, std::move(fd));
-      return result.first->second;
     };
 
     // OLS recalibration for DDA (when config.calibrate == true)
@@ -4963,7 +5017,9 @@ namespace OpenMS
         const bool last_use = (--fit_uses[entry.frame_id] == 0);
         if (!(std::isnan(entry.monoisotopic_mz) || entry.monoisotopic_mz <= 0.0))
         {
-          const FrameData& fd = getFrameData(entry.frame_id);
+          const auto [it, is_new] = frame_cache.try_emplace(entry.frame_id);
+          FrameData& fd = it->second;
+          if (is_new) extractFrame(entry.frame_id, fd, slots[0]);
 
           // Find the highest-intensity peak in the scan range [scan_begin, scan_end)
           auto [p_begin, p_end] = fd.peakRangeForScans(entry.scan_begin, entry.scan_end);
@@ -5040,7 +5096,7 @@ namespace OpenMS
     constexpr uint32_t CENTROID_WINDOW = 1;
 
     // The native ID of the spectrum of precursor @p prec_id, whose first entry is @p first_entry (see the comment in
-    // emit_precursor)
+    // build_precursor)
     const auto setSpectrumID = [](MSSpectrum& spec, const DDAPrecursorInfo& first_entry, const int prec_id)
     {
       const std::string frame_scan = "frame=" + StringUtils::toStr(first_entry.frame_id)
@@ -5070,8 +5126,9 @@ namespace OpenMS
       if (fragmentation_mode) prec.setActivationMethods({*fragmentation_mode});
     };
 
-    // Builds the MS2 spectrum of one precursor and emits it; nothing is emitted if no peak is left
-    const auto emit_precursor = [&](const int prec_id, const std::vector<const DDAPrecursorInfo*>& entries)
+    // Builds the MS2 spectrum of one precursor, whose frames are in frame_cache; @p spec stays empty if no peak is left.
+    // Called by several threads at a time.
+    const auto build_precursor = [&](const int prec_id, const std::vector<const DDAPrecursorInfo*>& entries, MSSpectrum& spec)
     {
       // Collect raw peaks (TOF space) from all frames for this precursor
       std::vector<uint32_t> all_tofs;
@@ -5089,7 +5146,7 @@ namespace OpenMS
         if (!handle.has_frame(entry->frame_id)) continue;
         if (ref_frame_id == 0) ref_frame_id = entry->frame_id;
 
-        const FrameData& fd = getFrameData(entry->frame_id);
+        const FrameData& fd = frame_cache.at(entry->frame_id);
         rt_sum += fd.rt;
 
         // Extract peaks in the scan range [scan_begin, scan_end) via precomputed offsets
@@ -5099,9 +5156,8 @@ namespace OpenMS
           all_tofs.push_back(fd.tofs[p]);
           all_intensities.push_back(static_cast<uint64_t>(fd.intensities[p]));
           all_im.push_back(fd.inv_ion_mobilities[p]);
-          all_frame_mz.push_back(fd.mzs[p]);
+          if (hill_based) all_frame_mz.push_back(fd.mzs[p]);
         }
-        if (--frame_uses[entry->frame_id] == 0) frame_cache.erase(entry->frame_id); // fd is gone
       }
 
       if (all_tofs.empty())
@@ -5118,8 +5174,7 @@ namespace OpenMS
       // by the linker (it chains across IM-sorted scans by m/z proximity, not
       // IM proximity). Greedy/Off paths fall through to the existing TOF
       // pipeline below.
-      const auto dda_ms2_algo = effectiveMS2Algo(config, /*emit_warnings=*/false);
-      if (dda_ms2_algo == BrukerTimsFile::Config::CentroidAlgo::HILL_BASED)
+      if (hill_based)
       {
         std::vector<double> hb_mz = std::move(all_frame_mz);
         std::vector<double> hb_int(all_tofs.size());
@@ -5171,7 +5226,6 @@ namespace OpenMS
         const double precursor_im = precursorIonMobility(*first_entry, scalar_im);
         const double precursor_mz = first_entry->selectedMZ();
 
-        MSSpectrum spec;
         spec.setRT(avg_rt);
         spec.setMSLevel(2);
         spec.setDriftTime(precursor_im);
@@ -5206,7 +5260,6 @@ namespace OpenMS
         precursors.push_back(std::move(prec));
         spec.setPrecursors(std::move(precursors));
 
-        sink(spec);
         return;
       }
 
@@ -5316,7 +5369,6 @@ namespace OpenMS
       const double precursor_im = precursorIonMobility(*first_entry, scalar_im);
       const double precursor_mz = first_entry->selectedMZ();
 
-      MSSpectrum spec;
       spec.setRT(avg_rt);
       spec.setMSLevel(2);
       spec.setDriftTime(precursor_im);
@@ -5391,17 +5443,56 @@ namespace OpenMS
       std::vector<Precursor> precursors;
       precursors.push_back(std::move(prec));
       spec.setPrecursors(std::move(precursors));
+    };
 
-      sink(spec);
+    // The precursors in the order of their spectra. The next ones are decoded and built in parallel, a batch at a time.
+    std::vector<std::pair<int, const std::vector<const DDAPrecursorInfo*>*>> precursor_order;
+    precursor_order.reserve(precursor_groups.size());
+    std::vector<MSSpectrum> batch;
+    size_t batch_begin = 0; // of the batch, in precursor_order
+    const auto build_batch = [&]()
+    {
+      batch_begin += batch.size();
+      batch.clear();
+      batch.resize(std::min(32 * slots.size(), precursor_order.size() - batch_begin));
+      std::vector<std::pair<uint32_t, FrameData*>> new_frames;
+      for (size_t i = 0; i < batch.size(); ++i)
+      {
+        for (const DDAPrecursorInfo* entry : *precursor_order[batch_begin + i].second)
+        {
+          if (!handle.has_frame(entry->frame_id)) continue;
+          const auto [it, is_new] = frame_cache.try_emplace(entry->frame_id);
+          if (is_new) new_frames.emplace_back(entry->frame_id, &it->second); // (stays valid when the map grows)
+        }
+      }
+      parallelFor(new_frames.size(), [&](size_t i, DecodeSlot& slot) { extractFrame(new_frames[i].first, *new_frames[i].second, slot); });
+      parallelFor(batch.size(), [&](size_t i, DecodeSlot&)
+      {
+        const auto& [prec_id, entries] = precursor_order[batch_begin + i];
+        build_precursor(prec_id, *entries, batch[i]);
+      });
+      for (size_t i = 0; i < batch.size(); ++i)
+      {
+        for (const DDAPrecursorInfo* entry : *precursor_order[batch_begin + i].second)
+        {
+          if (handle.has_frame(entry->frame_id) && --frame_uses[entry->frame_id] == 0) frame_cache.erase(entry->frame_id);
+        }
+      }
+    };
+    // Emits the spectrum of the next precursor of precursor_order; nothing if it has no peak
+    size_t next_precursor = 0;
+    const auto emit_next_precursor = [&]()
+    {
+      if (next_precursor == batch_begin + batch.size()) build_batch();
+      MSSpectrum& spec = batch[next_precursor++ - batch_begin];
+      if (!spec.empty()) sink(spec);
+      setProgress(++progress_count);
     };
 
     if (!in_rt_order)
     {
-      for (const auto& [prec_id, entries] : precursor_groups)
-      {
-        emit_precursor(prec_id, entries);
-        setProgress(++progress_count);
-      }
+      for (const auto& [prec_id, entries] : precursor_groups) precursor_order.emplace_back(prec_id, &entries);
+      for (size_t i = 0; i < precursor_order.size(); ++i) emit_next_precursor();
     }
     else
     {
@@ -5436,6 +5527,7 @@ namespace OpenMS
       for (const Event& event : events)
       {
         if (event.entries == nullptr) ms1_order.push_back(event.ms1_index);
+        else precursor_order.emplace_back(event.prec_id, event.entries);
       }
       ms1_reader.readInOrder(ms1_order);
       for (const Event& event : events)
@@ -5446,8 +5538,7 @@ namespace OpenMS
         }
         else
         {
-          emit_precursor(event.prec_id, *event.entries);
-          setProgress(++progress_count);
+          emit_next_precursor();
         }
       }
     }

@@ -133,7 +133,7 @@ protected:
   /// cached spectra_metadata map (may be null when no metadata file).
   Spectrum(uint64_t index,
            std::shared_ptr<Data::Signals>,
-           std::vector<Data::ArrayIndex::Dimension>,
+           std::shared_ptr<const std::vector<Data::ArrayIndex::Dimension>>,
            std::shared_ptr<const Util::IndexMap<SpectrumMetadata>> md_map,
            ImsCalibration ims = {},
            std::shared_ptr<const SpectrumMetadata> md_own = nullptr);
@@ -166,7 +166,8 @@ private:
 
   // Ingredients retained for the lazy peak read + decode.
   std::shared_ptr<Data::Signals> signals_;
-  std::vector<Data::ArrayIndex::Dimension> dims_;
+  /// Signals::peak_dimensions(), shared by the spectra of a data file.
+  std::shared_ptr<const std::vector<Data::ArrayIndex::Dimension>> dims_;
 
   // TOF -> m/z calibration; only used by the ims-compact layout, which stores
   // no m/z array at all.

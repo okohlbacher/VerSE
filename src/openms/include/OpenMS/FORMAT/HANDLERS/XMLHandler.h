@@ -149,6 +149,15 @@ public:
       }
 
       /**
+        @brief Appends @p to_escape to @p target escaped as writeXMLEscape() escapes it, without its copies
+
+        The same characters: writeXMLEscape() replaces & first and the other four after it, and no replacement holds a
+        character that a later one replaces, so it maps each character on its own, as this does in one pass.
+        @p to_escape must not view into @p target (appending may reallocate it).
+      */
+      static void appendXMLEscape(std::string& target, std::string_view to_escape);
+
+      /**
         @brief Escapes a string like writeXMLEscape(), and writes non-ASCII characters as numeric character references
 
         For documents that declare encoding="ISO-8859-1", as OpenMS writes mzML, featureXML, consensusXML, mzXML,
@@ -296,6 +305,18 @@ protected:
       */
       static void writeUserParamValue_(std::ostream & os, const std::string & tag_start, const std::string & name, const DataValue & value,
                                        bool ascii_only = false);
+
+      /**
+        @brief Appends to @p target the characters that writeUserParamValue_() (ascii_only false) writes
+
+        A string, an integer or a double is appended directly, with the conversions writeUserParamValue_() uses
+        (StringUtils::appendToStr() is what StringUtils::toStr() appends to an empty string: "NaN", "inf", "-inf").
+        Any other value (the lists, an empty value) is written by writeUserParamValue_() into a stream of its own, so it
+        throws the same exceptions. Does not access the MetaInfoRegistry.
+
+        UTF-8 documents (idXML) only; the ISO-8859-1 ones (ascii_only) keep writeUserParamValue_()
+      */
+      static void appendUserParamValue_(std::string & target, const std::string & tag_start, const std::string & name, const DataValue & value);
 
       //@}
 

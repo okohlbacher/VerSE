@@ -1227,6 +1227,45 @@ namespace OpenMS
     IDScoreGetterSetter::setPeptideScoresFromMap_(seq_to_score_labels, ids, score_type, add_decoy_peptides);
   }
 
+  void FalseDiscoveryRate::applyBasicPeptideLevel(std::vector<PeptideRow>& rows, bool higher_score_better) const
+  {
+    if (rows.empty()) return;
+
+    const bool q_value = !param_.getValue("no_qvalues").toBool();
+    // The map of the function above (IDScoreGetterSetter::fillPeptideScoreMap_()), filled in the same order: per
+    // peptide the best score, with a target label if a target has it. Each row keeps a pointer to its peptide's entry
+    // (they stay valid when the map rehashes), so that no sequence is converted or looked up again. The rule for the
+    // best row is addToPeptideScoreMap_()'s (IDScoreGetterSetter.cpp): keep the two in step.
+    unordered_map<std::string, ScoreToTgtDecLabelPair> seq_to_score_labels;
+    std::vector<ScoreToTgtDecLabelPair*> entry_of_row(rows.size());
+    for (Size i = 0; i < rows.size(); ++i)
+    {
+      const PeptideRow& row = rows[i];
+      auto [it, inserted] = seq_to_score_labels.try_emplace(row.sequence, row.score, row.target);
+      const bool better = higher_score_better ? row.score > it->second.first : row.score < it->second.first;
+      if (!inserted && (better || (row.score == it->second.first && row.target && !it->second.second)))
+      {
+        it->second.first = row.score;
+        it->second.second = row.target;
+      }
+      entry_of_row[i] = &it->second;
+    }
+
+    ScoreToTgtDecLabelPairs pairs;
+    for (auto const & seq_to_score_label : seq_to_score_labels)
+    {
+      pairs.push_back(seq_to_score_label.second);
+    }
+    map<double,double> score_to_fdr;
+    calculateFDRBasic_(score_to_fdr, pairs, q_value, higher_score_better);
+    for (auto & seq_to_score_label : seq_to_score_labels)
+    {
+      seq_to_score_label.second.first = fdrOfScore(score_to_fdr, seq_to_score_label.second.first, higher_score_better);
+    }
+    // (setPeptideScoresFromMap_(): each hit the value of its peptide)
+    for (Size i = 0; i < rows.size(); ++i) { rows[i].score = entry_of_row[i]->first; }
+  }
+
   // TODO why again do we need higher_score_better here?
   void FalseDiscoveryRate::applyBasic(PeptideIdentificationList & ids, bool higher_score_better, int charge, std::string identifier, bool only_best_per_pep)
   {

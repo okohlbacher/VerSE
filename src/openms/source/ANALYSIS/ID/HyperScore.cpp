@@ -15,12 +15,45 @@
 #include <OpenMS/MATH/MathFunctions.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
 
 using std::vector;
 
 namespace OpenMS
 {
+
+  namespace
+  {
+    // std::lgamma(k) of the integers k below size, made with the same calls as logfactorial_() makes (and checked bit
+    // for bit against a second call each), so a lookup returns the very value of the call: logfactorial_() runs several
+    // times per scored candidate.
+    struct LogGammaTable
+    {
+      static constexpr int size = 1024;
+      bool on = true;
+      std::array<double, size> values{};
+
+      LogGammaTable()
+      {
+        for (int k = 0; k < size; ++k)
+        {
+          // (through volatile: a call the compiler cannot evaluate itself, as the calls with the ion counts)
+          volatile int arg = k;
+          values[k] = std::lgamma(double(arg));
+          const double again = std::lgamma(double(arg));
+          on = on && std::memcmp(&values[k], &again, sizeof again) == 0;
+        }
+      }
+    };
+
+    const LogGammaTable& logGammaTable()
+    {
+      static const LogGammaTable table;
+      return table;
+    }
+  }
 
   inline double HyperScore::logfactorial_(int x, int base)
   {
@@ -29,6 +62,12 @@ namespace OpenMS
       if (x < base - 1) 
           return 0.0;
 
+      // the same values from the table; 2 <= base <= x + 1
+      const LogGammaTable& table = logGammaTable();
+      if (table.on && x + 1 < LogGammaTable::size)
+      {
+        return table.values[x + 1] - table.values[base];
+      }
       // log(x!)     = lgamma(x+1)
       // log((base-1)!) = lgamma(base)
       return std::lgamma(double(x + 1)) 

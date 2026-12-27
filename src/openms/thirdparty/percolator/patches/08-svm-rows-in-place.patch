@@ -1,0 +1,37 @@
+diff --git a/src/openms/thirdparty/percolator/CrossValidation.h b/src/openms/thirdparty/percolator/CrossValidation.h
+index 19a74a5b9d19b1b5b5fac1b07a5ae4fa4c2be2d8..a5c1c56d15470b41959d0af1c9089e865093010d 100644
+--- a/src/openms/thirdparty/percolator/CrossValidation.h
++++ b/src/openms/thirdparty/percolator/CrossValidation.h
+@@ -134,6 +134,10 @@ class CrossValidation {
+   // AlgIn), which needs rows that end with the intercept 1.0, as those of a
+   // FeatureMemoryPool for which canTrainInPlace(numFeatures) holds; set
+   // before preIterationSetup
++  // OpenMS: the solvers of ssl.h and newton_svm.h read the n - 1 features of a
++  // row and supply the 1.0 themselves, so any feature rows will do (OpenMS'
++  // Percolator trains with TRON on the pool's rows of n - 1 values);
++  // a solver that read value n - 1 of a row would read past it
+   void inline setSvmRowsInPlace(bool on) { svmRowsInPlace_ = on; }
+   // The number of folds whose training sets are held as copies of the
+   // feature rows at once (see AlgIn): the SVMs of these folds are trained
+diff --git a/src/openms/thirdparty/percolator/Scores.cpp b/src/openms/thirdparty/percolator/Scores.cpp
+index 9729074e60fb81eca5e58a8ba280a80b1985f2d5..1134db81d9b4bc13cc8945767e5d9db3ce7d6620 100644
+--- a/src/openms/thirdparty/percolator/Scores.cpp
++++ b/src/openms/thirdparty/percolator/Scores.cpp
+@@ -1306,6 +1306,8 @@ int appendTrainingRows(const std::vector<ScoreHolder>& scores, AlgIn& data,
+   // requested ahead, and the rows are then copied, requested ahead likewise.
+   const int kBlock = 256;
+   const int numValues = data.n - 1;
++  // OpenMS: rows in place are not read here (AlgIn keeps their pointers): no prefetch of them
++  const bool copyRows = !data.rowsInPlace();
+   auto copyChunk = [&](int c) {
+     const long begin = numScores / numChunks * c;
+     const long end =
+@@ -1324,7 +1326,7 @@ int appendTrainingRows(const std::vector<ScoreHolder>& scores, AlgIn& data,
+         if (select(sh)) rows[filled++] = sh.pPSM->features;
+       }
+       for (int k = 0; k < filled; ++k) {
+-        if (k + 8 < filled) prefetchRow(rows[k + 8], numValues);
++        if (copyRows && k + 8 < filled) prefetchRow(rows[k + 8], numValues);
+         data.set(next++, rows[k], label);
+       }
+     }

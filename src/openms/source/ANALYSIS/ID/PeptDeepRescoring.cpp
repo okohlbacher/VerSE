@@ -407,7 +407,25 @@ namespace OpenMS
                                    PeptideIdentificationList& peptide_ids)
   {
     if (!startCall_(peptide_ids, {ms2_model_, rt_model_}, "PeptDeepRescoring needs both 'ms2_model' and 'rt_model' to be set.")) { return; }
+    annotate_(spectra, protein_ids, peptide_ids, nullptr, nullptr);
+  }
 
+  void PeptDeepRescoring::annotate(const PeakMap& spectra,
+                                   std::vector<ProteinIdentification>& protein_ids,
+                                   PeptideIdentificationList& peptide_ids,
+                                   PeptDeepMS2Inference& ms2_inference,
+                                   PeptDeepRTInference& rt_inference)
+  {
+    if (!startCall_(peptide_ids, {}, "")) { return; }
+    annotate_(spectra, protein_ids, peptide_ids, &ms2_inference, &rt_inference);
+  }
+
+  void PeptDeepRescoring::annotate_(const PeakMap& spectra,
+                                    std::vector<ProteinIdentification>& protein_ids,
+                                    PeptideIdentificationList& peptide_ids,
+                                    PeptDeepMS2Inference* ms2_inference,
+                                    PeptDeepRTInference* rt_inference)
+  {
     const PSMRows psms = gatherPSMs_(peptide_ids);
     if (psms.rows.empty()) { return; }
     const std::vector<Row>& rows = psms.rows;
@@ -415,9 +433,21 @@ namespace OpenMS
     const std::map<std::string, double> collision_energies = collisionEnergies_(spectra);
 
     // Loading a model is expensive, so both sessions are created once and reused by
-    // every run.
-    PeptDeepMS2Inference ms2(ms2_model_, threads_, batch_size_);
-    PeptDeepRTInference rt(rt_model_, threads_, batch_size_);
+    // every run -- or the caller's are used, which it loaded once for all its calls.
+    std::unique_ptr<PeptDeepMS2Inference> own_ms2;
+    std::unique_ptr<PeptDeepRTInference> own_rt;
+    if (ms2_inference == nullptr)
+    {
+      own_ms2 = std::make_unique<PeptDeepMS2Inference>(ms2_model_, threads_, batch_size_);
+      ms2_inference = own_ms2.get();
+    }
+    if (rt_inference == nullptr)
+    {
+      own_rt = std::make_unique<PeptDeepRTInference>(rt_model_, threads_, batch_size_);
+      rt_inference = own_rt.get();
+    }
+    PeptDeepMS2Inference& ms2 = *ms2_inference;
+    PeptDeepRTInference& rt = *rt_inference;
 
     if (rows_by_run.size() > 1)
     {
@@ -614,19 +644,28 @@ namespace OpenMS
     double best_median = -1.0;
     nce = centre;
     startProgress(0, grid.size(), "Selecting collision energy...");
-    Size done = 0;
+    // The sample at all candidate energies in one call (candidate c at c * s_seq.size()): its model runs share one
+    // team of threads, which a call per candidate, with the few batches of a sample, started and left idle each time.
+    // A prediction does not depend on the other peptides of its batch.
+    std::vector<std::string> g_seq;
+    std::vector<float> g_charge, g_nce;
+    g_seq.reserve(grid.size() * s_seq.size()); g_charge.reserve(g_seq.capacity()); g_nce.reserve(g_seq.capacity());
     for (double cand : grid)
     {
-      const std::vector<float> s_nce(s_seq.size(), static_cast<float>(cand));
-      const std::vector<int64_t> s_inst(s_seq.size(), instrument);
-      const std::vector<std::vector<float>> pred = ms2.predictMS2(s_seq, s_charge, s_nce, s_inst);
-
+      g_seq.insert(g_seq.end(), s_seq.begin(), s_seq.end());
+      g_charge.insert(g_charge.end(), s_charge.begin(), s_charge.end());
+      g_nce.insert(g_nce.end(), s_seq.size(), static_cast<float>(cand));
+    }
+    const std::vector<std::vector<float>> pred = ms2.predictMS2(g_seq, g_charge, g_nce, std::vector<int64_t>(g_seq.size(), instrument));
+    for (Size c = 0; c < grid.size(); ++c)
+    {
+      const double cand = grid[c];
       std::vector<double> cosines;
       cosines.reserve(sample.size());
       for (Size k = 0; k < sample.size(); ++k)
       {
         const Row& r = rows[sample[k]];
-        const std::vector<float>& p = pred[s_pred[k]];
+        const std::vector<float>& p = pred[c * s_seq.size() + s_pred[k]];
         cosines.push_back(similarity_(predictedIons_(p, r.len, ionChannels_(p, r.len), static_cast<int>(s_charge[s_pred[k]])),
                                       s_obs[k], ms2_min_ordinal_, r.len, ms2_strong_fraction_).cosine);
       }
@@ -634,7 +673,7 @@ namespace OpenMS
       const double med = cosines[cosines.size() / 2];
       OPENMS_LOG_DEBUG << "[PeptDeepRescoring] NCE " << cand << " -> median cosine " << med << '\n';
       if (med > best_median) { best_median = med; nce = cand; }
-      setProgress(++done);
+      setProgress(c + 1);
     }
     endProgress();
     median_cosine = best_median;

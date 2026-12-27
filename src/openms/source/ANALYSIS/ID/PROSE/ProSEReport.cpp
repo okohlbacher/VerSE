@@ -242,7 +242,7 @@ namespace OpenMS
       };
       std::vector<Part> parts(num_parts);
       std::vector<std::exception_ptr> errors(num_parts); // an exception must not leave the parallel region
-#pragma omp parallel for schedule(static, 1) num_threads(num_parts)
+#pragma omp parallel for schedule(static, 1)
       for (int part = 0; part < num_parts; ++part)
       try
       {
@@ -356,7 +356,7 @@ namespace OpenMS
       // each range freed by a thread of the team
       std::vector<Size> unique_peptides(num_buckets, 0), unique_proteins(num_buckets, 0);
       std::vector<std::exception_ptr> bucket_errors(num_buckets);
-#pragma omp parallel num_threads(num_parts)
+#pragma omp parallel
       {
         std::vector<std::string_view> strings;
 #pragma omp for schedule(dynamic, 1)
@@ -563,14 +563,6 @@ namespace OpenMS
     stats.achieved_psm_fdr = fdr_applied ? maxRetainedScore_(peptide_ids) : -1.0;
   }
 
-  void ProSEAlgorithm::releaseInParallel(SearchResult& result)
-  {
-    for (auto& protein_id : result.protein_ids) { freeInParallel(protein_id.getHits()); }
-    std::vector<ProteinIdentification>().swap(result.protein_ids);
-    freeInParallel(result.peptide_ids);
-    freeInParallel(result.pre_fdr_peptide_ids);
-  }
-
   // =====================================================================
   // Helper: maximum top-hit score among retained PSMs (== achieved FDR after
   // q-value filtering). Returns -1.0 for an empty set.
@@ -646,17 +638,44 @@ namespace OpenMS
                       << "spectra as they are, which identifies few peptides, if any. Centroid them first (e.g. with "
                       << "PeakPickerHiRes, or peak picking when converting the raw files)." << std::endl;
     }
+    std::function<bool(const MSSpectrum&)> is_searched;
     if (counts.charge_out_of_range > 0)
     {
       OPENMS_LOG_WARN << "[ProSE] Warning: " << counts.charge_out_of_range << " of " << counts.ms2
                       << " MS2 spectra" << of << " have a precursor charge outside of precursor:min_charge.."
                       << "max_charge (" << precursor_min_charge_ << ".." << precursor_max_charge_
                       << ") and are not searched." << std::endl;
+      // Their peaks are dropped before the preprocessing, which is then free. With a calibration, which picks its spectra by
+      // their peaks, only no copies are made of them. Not in a chimeric search, which gives spectra further precursors.
+      if (!chimericSearch_())
+      {
+        is_searched = [this, search_outside = param_.getValue("precursor:recorded_charge_outside_range").toString() == "search"](const MSSpectrum& spectrum)
+        {
+          thread_local std::vector<uint16_t> searched;
+          if (spectrum.getMSLevel() != 2 || spectrum.getPrecursors().empty()) return true;
+          FragmentIndex::precursorCharges(spectrum.getPrecursors()[0], static_cast<int>(precursor_min_charge_),
+                                          static_cast<int>(precursor_max_charge_), searched, search_outside);
+          return !searched.empty();
+        };
+      }
+      if (is_searched && !calibration_enabled_)
+      {
+#pragma omp parallel for schedule(static)
+        for (SignedSize i = 0; i < static_cast<SignedSize>(spectra.size()); ++i)
+        {
+          // (with their storage, which clear() keeps: in a class II run these spectra hold as many peaks as the searched ones)
+          if (!is_searched(spectra[i]))
+          {
+            spectra[i].clear(false);
+            spectra[i].shrink_to_fit();
+          }
+        }
+      }
     }
     preprocessSpectra_(spectra, fragment_mass_tolerance_, fragment_mass_tolerance_unit_ == "ppm", deisotope_requested_,
                        peaks_keep_n_, peaks_window_top_, peaks_window_type_, deisotoping_,
                        self_trained_ion_priors_ ? &ion_evidence : nullptr, ion_prior_scored_peaks_, evidence_spectra,
-                       query_spectra, charges);
+                       query_spectra, charges, is_searched);
   }
 
   void ProSEAlgorithm::collectRunStatistics_(
@@ -896,7 +915,8 @@ namespace OpenMS
       const PeakMap* query_spectra,
       const std::string& decoy_string,
       bool decoy_is_prefix,
-      const PeakCharges_* charges) const
+      const PeakCharges_* charges,
+      const CalibrationPart_* part) const
   {
     CalibrationResult_ result;
 
@@ -904,8 +924,7 @@ namespace OpenMS
     const bool precursor_ppm = (precursor_mass_tolerance_unit_ == "ppm");
 
     // The pass searches with windows wide enough to measure the error (calibrationPassWindow_(); the windows of the main
-    // search are derived from the measurement below and never exceed the configured ones). Query-time parameters of the
-    // index only, restored on exit.
+    // search are derived from the measurement below and never exceed the configured ones).
     const double pass_lower = calibrationPassWindow_(precursor_mass_tolerance_lower_, precursor_ppm);
     const double pass_upper = calibrationPassWindow_(precursor_mass_tolerance_upper_, precursor_ppm);
     const double pass_fragment = calibrationPassWindow_(fragment_mass_tolerance_, fragment_mass_tolerance_unit_ppm);
@@ -918,19 +937,7 @@ namespace OpenMS
                          "(fragment:query_spectrum raw); a line in m/z is fitted instead." << std::endl;
     }
     const double collect_fragment = curve ? std::max(pass_fragment, 150.0) : pass_fragment;
-    const Param fi_params_saved = fragment_index.getParameters();
-    {
-      Param p = fi_params_saved;
-      p.setValue("precursor:mass_tolerance_lower", pass_lower);
-      p.setValue("precursor:mass_tolerance_upper", pass_upper);
-      p.setValue("fragment:mass_tolerance", pass_fragment);
-      fragment_index.setParameters(p);
-    }
-    const OnScopeExit restore_fi([&fragment_index, &fi_params_saved]()
-    {
-      try { fragment_index.setParameters(fi_params_saved); }
-      catch (...) {} // only after another exception: the caller restores the parameters of its index
-    });
+    const FragmentIndex::Tolerances tolerances{pass_lower, pass_upper, static_cast<float>(pass_fragment)};
 
     // The subset: the spectra of the highest TIC (the best-measured ones), taken per tenth of the run (the spectra are in
     // acquisition order) so that a mass offset that changes over the run is represented in the sample
@@ -974,8 +981,19 @@ namespace OpenMS
       }
     }
 
-    OPENMS_LOG_INFO << "[ProSE] Calibration: scoring " << subset_size << " / " << spectra.size()
-                    << " spectra (top TIC per tenth of the run)..." << std::endl;
+    std::optional<FragmentIndex::ChunkMerger> merger; // (a database in parts)
+    if (part != nullptr)
+    {
+      merger.emplace(fragment_index, part->full_db, part->offset);
+      part->candidates.resize(subset_size);
+    }
+    const std::vector<FASTAFile::FASTAEntry>& candidate_db = merger ? part->full_db : db;
+
+    if (part == nullptr || part->last)
+    {
+      OPENMS_LOG_INFO << "[ProSE] Calibration: scoring " << subset_size << " / " << spectra.size()
+                      << " spectra (top TIC per tenth of the run)..." << std::endl;
+    }
 
     // Score subset and collect errors from the best hit per spectrum, with the ion series
     // the fragment index was built from (e.g. c/z+1 for ETD, where b/y would match nothing)
@@ -1013,6 +1031,56 @@ namespace OpenMS
       // after the loop
       vector<CalHit> slots(subset_size);
       std::vector<unsigned char> filled(subset_size, 0);
+      // The searched spectrum @p spec and the peaks as measured @p query of spectrum @p scan_idx as this pass searches them:
+      // corrected copies in a later pass
+      const auto correct = [&](const Size scan_idx, MSSpectrum& spec, MSSpectrum& query)
+      {
+        const MzRecalibration_::AtRT model = correcting.at(spectra[scan_idx].getRT());
+        correctAtMeasuredMZ(spec, model, charges->searched[scan_idx]);
+        correctAtMeasuredMZ(query, model, {});
+      };
+      const auto in_pass = [&](const Size oi) // (order[oi] is in the sample of the first pass)
+      {
+        return pass_sample == 0 || order[oi] * pass_sample / subset_size != (order[oi] + 1) * pass_sample / subset_size;
+      };
+
+      // In a search on the GPU, whose index has no fragments here, the device finds and scores the candidates as in the
+      // main search (scoreSpectraAgainstIndex_()), from copies of the spectra; this thread scores the best ones again
+      std::vector<FragmentIndex::SpectrumMatchesTopN> gpu_candidates;
+      std::vector<char> on_gpu;
+      if (fragment_index.isWithoutFragments() && fragment_index.searchesOnGPU())
+      {
+        PeakMap scored, measured;
+        scored.resize(subset_size);
+        if (query_spectra != nullptr) measured.resize(subset_size);
+        std::vector<char> electron_ions(subset_size, 0);
+        FirstError error; // (an allocation failure)
+#pragma omp parallel for schedule(dynamic, 64)
+        for (SignedSize oi = 0; oi < (SignedSize)subset_size; ++oi)
+        {
+          if (!in_pass(oi)) continue;
+          try
+          {
+            const Size si = order[oi], scan_idx = subset[si];
+            scored[si] = spectra[scan_idx];
+            if (query_spectra != nullptr) measured[si] = (*query_spectra)[scan_idx];
+            if (correcting.active()) correct(scan_idx, scored[si], measured[si]);
+            electron_ions[si] = generators.electronIons(scored[si]);
+          }
+          catch (...) { error.set(oi); }
+        }
+        error.rethrow();
+        FragmentIndex::CandidateScoring scoring;
+        scoring.spectra = &scored;
+        if (!merger) { scoring.model = deviceScoreModel_(generators, pass_fragment, fragment_mass_tolerance_unit_ppm); }
+        std::exception_ptr query_error;
+        feederThread([&]()
+        {
+          fragment_index.querySpectraOnGPU(query_spectra != nullptr ? measured : scored, db, electron_ions, gpu_candidates, on_gpu, {},
+                                           scoring.model ? &scoring : nullptr, &tolerances);
+        }, query_error).join();
+        if (query_error) { std::rethrow_exception(query_error); }
+      }
 
       // Parallelize over the calibration subset, mirroring the main scoring loop
       // (scoreSpectraAgainstIndex_). Each iteration is independent: querySpectrum and
@@ -1040,7 +1108,7 @@ namespace OpenMS
       for (SignedSize oi = 0; oi < (SignedSize)subset_size; ++oi)
       {
         if (calibration_failed.load(std::memory_order_relaxed)) continue;
-        if (pass_sample > 0 && order[oi] * pass_sample / subset_size == (order[oi] + 1) * pass_sample / subset_size) continue;
+        if (!in_pass(oi)) continue;
         try
         {
         const Size si = order[oi];
@@ -1050,11 +1118,9 @@ namespace OpenMS
         thread_local MSSpectrum corrected_spectrum, corrected_query; // (a later pass: this thread's copies, reused)
         if (correcting.active())
         {
-          const MzRecalibration_::AtRT model = correcting.at(spectra[scan_idx].getRT());
           corrected_spectrum = spectra[scan_idx];
-          correctAtMeasuredMZ(corrected_spectrum, model, charges->searched[scan_idx]);
           corrected_query = measured;
-          correctAtMeasuredMZ(corrected_query, model, {});
+          correct(scan_idx, corrected_spectrum, corrected_query);
         }
         const MSSpectrum& spec = correcting.active() ? corrected_spectrum : spectra[scan_idx];
         const MSSpectrum& query = correcting.active() ? corrected_query : measured;
@@ -1065,7 +1131,18 @@ namespace OpenMS
         ScoringScratch_& scratch = scoringScratch_();
         FragmentIndex::SpectrumMatchesTopN& top_sms = scratch.top_sms;
         top_sms.clear();
-        fragment_index.querySpectrum(query, db, top_sms, generators.electronIons(spec));
+        if (!on_gpu.empty() && on_gpu[si]) { std::swap(top_sms, gpu_candidates[si]); }
+        else
+        {
+          if (merger) { top_sms.match_floor = merger->floor(part->candidates[si]); }
+          fragment_index.querySpectrum(query, db, top_sms, generators.electronIons(spec), &tolerances);
+        }
+        if (merger) // (as the main search: the candidates of all parts are scored after the last one)
+        {
+          merger->merge(top_sms, part->candidates[si]);
+          if (!part->last) continue;
+          FragmentIndex::ChunkMerger::toHits(part->candidates[si], top_sms);
+        }
 
         // Find the best-scoring hit for this spectrum
         double best_score = 0;
@@ -1079,10 +1156,10 @@ namespace OpenMS
 
         for (const auto& sms : top_sms.hits_)
         {
-          const FragmentIndex::Peptide& peptide = fragment_index.getPeptides()[sms.peptide_idx_];
+          const FragmentIndex::Peptide& peptide = merger ? part->candidates[si][sms.peptide_idx_].peptide : fragment_index.getPeptides()[sms.peptide_idx_];
           AASequence seq = fragment_index.isPeptideMassMode()
             ? fragment_index.reconstructRealizedSubSequence(peptide, db, sms.realized_length_, sms.subset_bitmask_)
-            : fragment_index.reconstructModifiedSequence(peptide, db);
+            : fragment_index.reconstructModifiedSequence(peptide, candidate_db);
 
           // The calibration PSMs are selected with the search's own score (upstream 825c33bb). The mass-accuracy score
           // favours PSMs with small fragment errors, so it narrows the fragment tolerance estimated from them below
@@ -1154,9 +1231,9 @@ namespace OpenMS
         // at hand (a deisotoped peak has the m/z of the singly charged ion)
         matchedFragmentErrors(curve ? measured : spec, theo, collect_fragment, fragment_mass_tolerance_unit_ppm, frag_errors, &frag_mzs, curve);
 
-        const bool decoy = !decoy_string.empty() && best_protein < db.size()
-          && (decoy_is_prefix ? StringUtils::hasPrefix(db[best_protein].identifier, decoy_string)
-                              : StringUtils::hasSuffix(db[best_protein].identifier, decoy_string));
+        const bool decoy = !decoy_string.empty() && best_protein < candidate_db.size()
+          && (decoy_is_prefix ? StringUtils::hasPrefix(candidate_db[best_protein].identifier, decoy_string)
+                              : StringUtils::hasSuffix(candidate_db[best_protein].identifier, decoy_string));
         slots[si] = CalHit{best_score, prec_err, std::move(frag_errors), spec.getRT(), theo_mz, std::move(frag_mzs), decoy};
         filled[si] = 1;
         }
@@ -1170,6 +1247,7 @@ namespace OpenMS
         }
       }
       if (calibration_error) std::rethrow_exception(calibration_error);
+      if (part != nullptr && !part->last) return result;
       vector<CalHit> cal_hits;
       cal_hits.reserve(static_cast<Size>(std::count(filled.begin(), filled.end(), 1)));
       for (Size k = 0; k < subset_size; ++k) { if (filled[k]) cal_hits.push_back(std::move(slots[k])); }
@@ -1731,6 +1809,12 @@ namespace OpenMS
     // time of this function in stack samples of a 27-run search)
     const auto correct_peaks = [](MSSpectrum& s, const MzRecalibration_::AtRT& model)
     {
+      if (model.ppm && model.constant()) // (the arithmetic of correct(), the error taken out of the loop)
+      {
+        const double e = model.error(0.0) * 1e-6;
+        for (Peak1D& p : s) { p.setMZ(p.getMZ() - e * p.getMZ()); }
+        return;
+      }
       for (Peak1D& p : s) { p.setMZ(model.correct(p.getMZ())); } // (monotone for any sane model: the order stays)
     };
     // 'curve' gives the error at the m/z a peak was measured at, which a deisotoped peak no longer has (its m/z is that
@@ -1867,6 +1951,20 @@ namespace OpenMS
     protein_ids[0].setSearchParameters(std::move(sp));
   }
 
+  void ProSEAlgorithm::registerCalibrationNames_() const
+  {
+    CalibrationResult_ all; // a calibration that records everything
+    all.success = true;
+    all.fragment_peaks = calibration_min_psms_;
+    if (calibration_recalibrate_ != "none")
+    {
+      all.precursor_recalibration.chunks.resize(1);
+      MetaInfoInterface::metaRegistry().registerName(OBSERVED_PRECURSOR_MZ); // (applyRecalibration_())
+    }
+    std::vector<ProteinIdentification> run(1);
+    recordRecalibration_(all, run);
+  }
+
   // =====================================================================
   // Serialize the end-of-search report to a YAML string. Hand-rolled (no YAML
   // library), so neither the TOPP tool nor the library needs an extra dependency
@@ -1950,6 +2048,7 @@ namespace OpenMS
     y << "  db_decoy_proteins: " << sh.db_decoy_proteins << "\n";
     y << "  indexed_peptides: " << sh.indexed_peptides << "\n";
     y << "  indexed_fragments: " << sh.indexed_fragments << "\n";
+    if (sh.indexed_fragments_gpu) { y << "  indexed_fragments_on_gpu: true\n"; }
     y << "  seconds_index_build: " << num(sh.seconds_index_build) << "\n";
     y << "  seconds_total: " << num(sh.seconds_total) << "\n";
     y << "  seconds_output: " << num(sh.seconds_output) << "\n";
@@ -2162,7 +2261,7 @@ namespace OpenMS
     if (sh.db_decoy_proteins > 0) { os << " + " << sh.db_decoy_proteins << " decoy"; }
     os << " proteins, decoys: " << (sh.decoy_mode.empty() ? std::string("n/a") : std::string(sh.decoy_mode)) << ")\n";
     os << "[ProSE] Fragment idx : " << sh.indexed_peptides << " peptides / "
-       << sh.indexed_fragments << " fragments  (build "
+       << sh.indexed_fragments << " fragments" << (sh.indexed_fragments_gpu ? " on the GPU" : "") << "  (build "
        << std::fixed << std::setprecision(1) << sh.seconds_index_build << " s)\n";
 
     // -- Results --

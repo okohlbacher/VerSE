@@ -39,6 +39,7 @@ namespace OpenMS
 {
 
 class Percolator;
+struct PercolatorSerialSection;
 class TheoreticalSpectrumGenerator;
 
 /**
@@ -169,6 +170,7 @@ class OPENMS_DLLAPI ProSEAlgorithm :
       Size db_decoy_proteins = 0;              ///< decoy entries in the searched (augmented) db
       Size indexed_peptides = 0;               ///< peptides in the fragment index (summed over chunks)
       Size indexed_fragments = 0;              ///< theoretical fragments in the index (summed over chunks)
+      bool indexed_fragments_gpu = false;      ///< indexed_fragments counts the GPU's fragment index (the host built none, in no chunk)
       double seconds_index_build = 0.0;        ///< decoy generation + fragment index build wall time
       double seconds_total = 0.0;              ///< whole-search wall time (set by the caller)
       double seconds_output = 0.0;             ///< of seconds_total, the wall time after the search of the files: the outputs (set by the caller)
@@ -335,6 +337,10 @@ class OPENMS_DLLAPI ProSEAlgorithm :
       SharedSearchStats shared;
       /// Whether all inputs shared one PSM and peptide FDR competition, including automatic pooling.
       bool pooled_psm_fdr = false;
+      /// Not a result: the PSMs that the model for the files without one of their own was trained on, in the state the
+      /// rescoring left them. They are released with the result instead of at the end of the search, where that took
+      /// 0.1 s for 500,000 PSMs (the ProSE tool leaves its result to the end of the process).
+      PeptideIdentificationList rescoring_training;
     };
 
     /// The pooled evaluation of a multi-file search (the ProSE tool's -out_merged).
@@ -389,6 +395,12 @@ class OPENMS_DLLAPI ProSEAlgorithm :
       /// prepareContext(). search() does not add them to a context: for such spectra and
       /// a context without these ions, it builds a temporary index for the call.
       bool electron_ions = false;
+
+      /// Internal: the parts of the protein mapping from the index (peptide:protein_mapping = index) that depend on
+      /// `db` alone, computed by the first search that needs them and read by the later and concurrent ones. Set by
+      /// the multi-file search; `db` must not change while set.
+      struct ProteinMappingCache;
+      std::shared_ptr<ProteinMappingCache> protein_mapping_cache;
     };
 
     /**
@@ -739,7 +751,8 @@ class OPENMS_DLLAPI ProSEAlgorithm :
      * Same as the file-based search() but takes pre-loaded spectra and FASTA entries directly.
      * Spectra are preprocessed in-place (filtered, deisotoped, normalized). With calibration:recalibrate, the
      * precursor m/z and the peaks of the MS2 spectra also come back corrected by the measured m/z errors (the observed
-     * precursor m/z kept as meta value 'observed_precursor_mz' of the precursor).
+     * precursor m/z kept as meta value 'observed_precursor_mz' of the precursor). Spectra that are not searched, e.g. of a
+     * precursor charge outside precursor:min_charge to precursor:max_charge, can come back without peaks.
      *
      * @param[in,out] spectra  MS/MS spectra to search (preprocessed in-place; with calibration:recalibrate, m/z corrected).
      * @param[in] fasta_db  Protein sequence database as FASTA entries.
@@ -770,11 +783,10 @@ class OPENMS_DLLAPI ProSEAlgorithm :
      * @return Prepared SearchContext containing the (possibly decoy-augmented)
      *         database and the built FragmentIndex.
      *
-     * Thread-safety: concurrent search() calls reading the same SearchContext are
-     * safe (per FragmentIndex query thread-safety contract) as long as
-     * calibration:enabled is off. A successful calibration sets the calibrated
-     * tolerances as query parameters of the context's FragmentIndex until the call
-     * returns, so calibrated searches must not share a context concurrently.
+     * Thread-safety: concurrent search() calls (of different algorithm instances)
+     * reading the same SearchContext are safe (per FragmentIndex query thread-safety
+     * contract), also with calibration:enabled: calibrated tolerances belong to the
+     * queries of a search, not to the index.
      * Do not call prepareContext() concurrently on the same algorithm instance.
      */
     SearchContext prepareContext(const std::vector<FASTAFile::FASTAEntry>& fasta_db) const;
@@ -1025,22 +1037,28 @@ class OPENMS_DLLAPI ProSEAlgorithm :
      * @brief Lets the multi-file searchWithModificationAnalysis() overloads hand each file's result to @p consumer as
      * soon as it is final, e.g. to write it while the next file is searched.
      *
-     * Called for every file but the last whose search succeeded, right after its search, unless the search changes
+     * Called for every file but the last whose search succeeded, right after its search (with a database in parts, of
+     * which the last one is searched then: right after its post-processing), unless the search changes
      * the results of the files later: the rescoring is deferred (rescore_reuse 'joint' or 'static', for the files of
-     * the training), Percolator could not rescore the file on its own or rejected the model learned on it (with 'rescore', see rescoreFilesTogether_()), or
-     * the database is chunked. (The pooled aggregate is built from copies, after the consumers.) The results lack what the file-path
-     * overload sets after the search (SearchParameters::db of the first ProteinIdentification). The consumer runs on a
+     * the training), or Percolator could not rescore the file on its own or rejected the model learned on it (with 'rescore',
+     * see rescoreFilesTogether_()). (The pooled aggregate is built from copies, after the consumers.) The file-path overload
+     * sets SearchParameters::db of the first ProteinIdentification before it hands a result over (and again after the
+     * search); the in-memory overload leaves it empty. The consumer runs on a
      * helper thread with two of the OpenMP threads of the searching thread (one if it has fewer than 8), which the search takes
      * back after the consumer returned, where it starts its next phase; the next file's search goes on meanwhile. Only
-     * one consumer runs at a time, and the search waits for the last one before it returns. If the searching thread
-     * has fewer threads than the machine has cores (then a read in the background takes threads from it, see
-     * BackgroundSpectra in the .cpp) or only one, the consumer runs on the searching thread itself, before the next
-     * file. Exceptions of the consumer are ignored: it handles its errors itself. An empty function (default) turns
-     * this off.
+     * one consumer runs at a time (with @p concurrent, two may on a GPU, see below), and the search waits for the last
+     * one before it returns. If the searching thread has fewer threads than the machine has cores (then a read in the
+     * background takes threads from it, see BackgroundSpectra in the .cpp; not with a database in parts, where the files
+     * of a group are read first) or only one, the consumer runs on the searching thread itself, before the next file. Exceptions of
+     * the consumer are ignored: it handles its errors itself. An empty function (default) turns this off. On a GPU (once
+     * a search handed the device over) up to four results wait for the consumer, which gets a twelfth of the searching
+     * thread's threads (2 to 4) on top of them. @p concurrent: the consumer may then run for two files at once, on two
+     * helper threads (it must keep the files apart, e.g. write each to a file of its own, and not need them in order).
      */
-    void setFileResultConsumer(FileResultConsumer consumer)
+    void setFileResultConsumer(FileResultConsumer consumer, const bool concurrent = false)
     {
       file_result_consumer_ = std::move(consumer);
+      file_result_consumer_concurrent_ = concurrent;
     }
 
   protected:
@@ -1232,6 +1250,8 @@ class OPENMS_DLLAPI ProSEAlgorithm :
       deisotoping and local filtering, is kept for candidate retrieval (fragment:query_spectrum=raw); with
       @p evidence_spectra, a copy after deisotoping, before window/top-N filtering (annotate:local_fragment_evidence).
       Both are aligned with @p exp after its sort by RT.
+
+      The copies and lists of the spectra that are not @p searched stay without peaks (empty function: all are searched).
     */
     static void preprocessSpectra_(PeakMap& exp,
                                    double fragment_mass_tolerance,
@@ -1245,7 +1265,8 @@ class OPENMS_DLLAPI ProSEAlgorithm :
                                    bool ion_evidence_scored_peaks = false,
                                    PeakMap* evidence_spectra = nullptr,
                                    PeakMap* query_spectra = nullptr,
-                                   PeakCharges_* charges = nullptr);
+                                   PeakCharges_* charges = nullptr,
+                                   const std::function<bool(const MSSpectrum&)>& searched = {});
 
     /// preprocessSpectra_() with the DeisotopingSettings_ defaults (the behaviour before its parameters existed)
     static void preprocessSpectra_(PeakMap& exp,
@@ -1291,7 +1312,7 @@ class OPENMS_DLLAPI ProSEAlgorithm :
     static AASequence reversedNoiseSequence_(const AASequence& sequence);
 
     /// Keep the strongest peaks in each non-overlapping 100 Da window, including a short final window.
-    static void filterLocalPeaks_(MSSpectrum& spectrum, Size peaks_per_window);
+    static void filterLocalPeaks_(MSSpectrum& spectrum, Size peaks_per_window, MSSpectrum* all_peaks = nullptr);
 
     /// How decoys are obtained/recognised for a search (parameter "decoys").
     enum class DecoyMode_
@@ -1364,6 +1385,9 @@ class OPENMS_DLLAPI ProSEAlgorithm :
     /// Peak counts per Da in a fixed +/-50 m/z window around each peak of a sorted spectrum.
     static std::vector<double> localPeakDensities_(const MSSpectrum& spectrum);
 
+    /// localPeakDensities_() of one peak (sorted spectrum)
+    static double localPeakDensity_(const MSSpectrum& spectrum, Size peak);
+
     /**
      * @brief Compute local fragment-match evidence on the spectrum before window/top-N peak filtering.
      *
@@ -1377,7 +1401,7 @@ class OPENMS_DLLAPI ProSEAlgorithm :
      * @param[in] spectrum Sorted experimental spectrum after zero-intensity removal and
      *                    optional deisotoping, before window/top-N peak filtering.
      * @param[in] theoretical Sorted intact ions, with the TSG's aligned integer charge array.
-     * @param[in] densities Result of localPeakDensities_(spectrum), reused for all candidates.
+     * @param[in] densities Result of localPeakDensities_(spectrum), or empty: counted for the matched peaks only.
      * @param[in] tolerance Positive, finite matching tolerance.
      * @param[in] ppm Whether tolerance is given in ppm rather than Da.
      * @return Two additive annotations; zero without matches. Neither is a calibrated PSM p-value.
@@ -1438,6 +1462,23 @@ class OPENMS_DLLAPI ProSEAlgorithm :
         const std::string& aggregate_base_name,
         bool build_pooled_aggregate) const;
 
+    /// searchWithModificationAnalysis_() with the parts of the database decided once (chooseChunkSize_()): without a GPU
+    /// context where a quarter of the GPU's total memory holds the search, or, with @p parts_by_free_memory, from its free
+    /// memory. The first throws FragmentIndex::GPUMemoryTaken, before any file is searched, if the device then has too
+    /// little free memory for the index. Both throw it if the device is lost, or its memory taken, and the host does not
+    /// hold the index (FragmentIndex::replanIfGPULost()).
+    MultiFileSearchResult searchWithPlannedParts_(
+        const std::vector<std::string>& in_spectra_files,
+        const std::vector<FASTAFile::FASTAEntry>& fasta_db_given,
+        const std::string* in_db,
+        const std::vector<std::string>& output_base_names,
+        const std::string& aggregate_base_name,
+        bool build_pooled_aggregate,
+        bool parts_by_free_memory) const;
+
+    /// searchWithModificationAnalysis_() lost the GPU: the index is built and searched as with 'gpu' 'off' (fragmentIndexParameters_())
+    mutable bool without_gpu_ = false;
+
     /// prepareContext(fasta_db, electron_ions) that takes the entries of @p fasta_db over instead of copying them.
     /// With @p searched_spectra, the index holds only the peptides these spectra can reach (see FragmentIndex::build):
     /// the context then serves only one search of these spectra, without calibration.
@@ -1455,6 +1496,10 @@ class OPENMS_DLLAPI ProSEAlgorithm :
     /// Sets @p params on the fragment index of @p ctx and builds it from ctx.db; with @p searched_spectra and calibration,
     /// restricted to the peptides in the precursor windows of the calibration pass (calibrationPassWindow_())
     void buildFragmentIndex_(SearchContext& ctx, const Param& params, const std::function<const PeakMap*(Size)>& searched_spectra) const;
+
+    /// The one line of a search that says where @p index is searched and why (FragmentIndex::plan()): of @p database, with
+    /// what the host does @p beside a device
+    void logPlan_(const FragmentIndex& index, const std::string& database, const std::string& beside = "") const;
 
     /// The window the calibration pass searches with, from the @p configured one (ppm or Da)
     static double calibrationPassWindow_(double configured, bool ppm);
@@ -1498,6 +1543,7 @@ class OPENMS_DLLAPI ProSEAlgorithm :
      * @param[in] fragment_tol Fragment mass tolerance
      * @param[in] fragment_tol_ppm Whether @p fragment_tol is in ppm (else Da)
      * @param[in] open_search_mode Whether the search is an open search
+     * @param[in] tolerances Those of the candidate retrieval
      * @param[out] psms The co-isolated PSMs, in spectrum order and, within a spectrum, in detection order
      * @param[out] hits The hits of each of @p psms (at most chimeric:top_hits and report:top_hits), the winner first
      * @param[out] pool_stats The candidate-pool statistics of each of @p psms
@@ -1510,6 +1556,7 @@ class OPENMS_DLLAPI ProSEAlgorithm :
                            double fragment_tol,
                            bool fragment_tol_ppm,
                            bool open_search_mode,
+                           const FragmentIndex::Tolerances& tolerances,
                            std::vector<CoIsolatedPSM_>& psms,
                            std::vector<std::vector<AnnotatedHit_>>& hits,
                            std::vector<CandidatePoolStats_>& pool_stats) const;
@@ -1517,6 +1564,23 @@ class OPENMS_DLLAPI ProSEAlgorithm :
     /// The residual spectrum of a co-isolated PSM: @p spectrum without the peaks @p removed (ascending indices), with
     /// @p precursor as its precursor and without the meta values of CoIsolationDetector::annotate()
     static MSSpectrum residualSpectrum_(const MSSpectrum& spectrum, const std::vector<UInt32>& removed, const Precursor& precursor);
+
+    /**
+     * @brief The proteins per part (database:chunk_size) with which the index of @p db fits into the main memory and the
+     * GPU's; 0 if it fits as a whole, if no split helps, or if the search uses what a split database does not support
+     * (chimeric:enabled, low_memory, rescore_reuse:mode joint and static)
+     *
+     * @param[in] db The database without the decoys to be generated
+     * @param[in] generate_decoys Whether a decoy is generated for each protein
+     * @param[in] files The spectra files, for the memory their spectra take
+     * @param[out] index_memory The memory that the index of the whole database will take (unchanged if it is not estimated)
+     * @param[out] one_part_by_total If given: the GPU may be asked for its total instead of its free memory, and this is
+     *             set to the memory counted on if the database stays whole by that, else 0 (FragmentIndex::databaseParts()).
+     *             nullptr: the free memory
+     * @param[out] reason Why the database is split, for the plan (unchanged if it is not)
+     */
+    Size chooseChunkSize_(const std::vector<FASTAFile::FASTAEntry>& db, bool generate_decoys, const std::vector<std::string>& files, size_t& index_memory,
+                          size_t* one_part_by_total, std::string& reason) const;
 
     /**
      * @brief Build a strided protein sample for chunked calibration.
@@ -1528,31 +1592,19 @@ class OPENMS_DLLAPI ProSEAlgorithm :
      * small chunk_size values don't starve the calibration pool (#9182).
      *
      * Note: very small chunk_size may still produce a calibration pool below
-     * calibration_min_psms_; calibration then no-ops silently (follow-up
-     * issue: pool PSMs across first-K chunks of the main search loop).
+     * calibration_min_psms_; calibration then no-ops silently.
      */
     std::vector<FASTAFile::FASTAEntry> buildCalibrationSample_(
         const std::vector<FASTAFile::FASTAEntry>& full_db) const;
 
-    /**
-     * @brief Chunked database search implementation.
-     *
-     * Splits full_db into chunks of database_chunk_size_ proteins, builds a
-     * FragmentIndex per chunk, scores all spectra against each chunk, and
-     * accumulates hits before a single post-processing pass. full_db is the
-     * already-resolved database (decoys generated/stripped per @p strategy);
-     * @p strategy carries the effective decoy marker for PeptideIndexing and
-     * FDR. Taken by non-const reference because PeptideIndexing::run() mutates it.
-     *
-     * @return EXECUTION_OK on success; INPUT_FILE_EMPTY / UNEXPECTED_RESULT /
-     *         UNKNOWN_ERROR on PeptideIndexing failure.
-     */
-    ExitCodes searchChunked_(
-        PeakMap& spectra,
-        std::vector<FASTAFile::FASTAEntry>& full_db,
-        const DecoyStrategy_& strategy,
-        std::vector<ProteinIdentification>& protein_ids,
-        PeptideIdentificationList& peptide_ids) const;
+    /// The search of spectrum files against all parts of a database but the last one (ProSEImpl.h)
+    class DatabaseParts_;
+    /// A file between that and the search against the last part (ProSEImpl.h)
+    struct FileInParts_;
+    /// The file that the next search(spectra, ctx, ...) goes on with (not set: a search without parts)
+    mutable std::shared_ptr<FileInParts_> in_parts_;
+    /// (class test) At most this many files go through the parts of a database together (0: as many as the memory holds)
+    static Size& filesPerGroup_();
 
     struct ScanRoute_
     {
@@ -1567,8 +1619,7 @@ class OPENMS_DLLAPI ProSEAlgorithm :
      * Shared by the non-chunked and chunked search paths. Appends per-scan
      * AnnotatedHit_ entries to annotated_hits and prunes each spectrum to
      * max(searchTopHits_(), 2) candidates to bound memory. Expects a pre-built
-     * FragmentIndex whose parameters already reflect any calibrated tolerances
-     * the caller wants to apply.
+     * FragmentIndex.
      *
      * @param[in] spectra Preprocessed MS2 spectra to score.
      * @param[in] fi Pre-built FragmentIndex to query for candidates.
@@ -1591,6 +1642,7 @@ class OPENMS_DLLAPI ProSEAlgorithm :
      * @param[in] route Mass partitions instead use the full database at offset zero and mark
      *                  the last visit of each scan individually. Each scan occurs at most once per call.
      * @param[in] offset Zero-based index of the first protein of @p db in @p full_db.
+     * @param[in] tolerances Those of the candidate retrieval (null: those of the parameters of @p fi).
      */
     void scoreSpectraAgainstIndex_(
         const PeakMap& spectra,
@@ -1605,7 +1657,12 @@ class OPENMS_DLLAPI ProSEAlgorithm :
         const std::string& progress_label,
         const PeakMap* query_spectra = nullptr,
         const std::vector<FASTAFile::FASTAEntry>* full_db = nullptr,
-        Size offset = 0, const ScanRoute_* route = nullptr) const;
+        Size offset = 0, const ScanRoute_* route = nullptr,
+        const FragmentIndex::Tolerances* tolerances = nullptr) const;
+
+    /// How the device scores the candidates as scoreSpectraAgainstIndex_() does with these arguments; nullptr: it cannot
+    std::shared_ptr<const Internal::GPU::ScoreModel> deviceScoreModel_(const SpectrumGenerators_& generators, double effective_fragment_tol,
+                                                                       bool fragment_mass_tolerance_unit_ppm) const;
 
     /**
      * @brief The order in which scoreSpectraAgainstIndex_() scores the spectra: the scan indices sorted by the neutral
@@ -1693,6 +1750,13 @@ class OPENMS_DLLAPI ProSEAlgorithm :
     void annotatePeptDeepFeatures_(const PeakMap& spectra,
                                    std::vector<ProteinIdentification>& protein_ids,
                                    PeptideIdentificationList& peptide_ids) const;
+
+    /// The sessions of PeptDeep's two models for the files of a multi-file search (defined in ProSEImpl.h). The search
+    /// sets it for its duration; the copies of this instance that search its files share it, and
+    /// annotatePeptDeepFeatures_() of the first file with PSMs loads the models for all of them (several files are
+    /// annotated at a time). Without it (a search of one file), annotatePeptDeepFeatures_() loads them itself.
+    struct PeptDeepSessions_;
+    mutable std::shared_ptr<PeptDeepSessions_> peptdeep_sessions_;
 
     bool peptdeep_enable_{false};
     std::string peptdeep_ms2_model_;
@@ -1822,7 +1886,7 @@ class OPENMS_DLLAPI ProSEAlgorithm :
     bool ions_by_activation_{true}; ///< add c and z+1 ions for electron-activated spectra
     bool protein_mapping_from_index_{true}; ///< peptide:protein_mapping = index
 
-    Size database_chunk_size_{0};  ///< 0 = disabled; >0 = chunk DB into groups of this many proteins
+    mutable Size database_chunk_size_{0};  ///< 0 = not split; >0 = chunk DB into groups of this many proteins (set for a search by chooseChunkSize_() if configured as 0)
 
     bool calibration_enabled_{false};
     double calibration_subset_ratio_{0.1};
@@ -1867,6 +1931,7 @@ class OPENMS_DLLAPI ProSEAlgorithm :
         double s_lo{0.0}, s_hi{0.0}; ///< 'curve' (s_hi > 0): the range of sqrt(m/z) fitted; the curve is constant beyond it
         Size decoys{0};
         bool from_neighbours{false};
+        bool constant() const { return s_hi <= 0.0 && slope == 0.0; }
         double error(double mz) const
         {
           if (s_hi <= 0.0) return intercept + slope * mz;
@@ -1902,6 +1967,8 @@ class OPENMS_DLLAPI ProSEAlgorithm :
           if (hi == nullptr) return e_lo;
           return (1.0 - w) * e_lo + w * hi->error(mz);
         }
+        /// 'offset': the error does not depend on the m/z
+        bool constant() const { return lo == nullptr || (lo->constant() && (hi == nullptr || hi->constant())); }
         double correct(double mz) const
         {
           const double e = error(mz);
@@ -1980,12 +2047,44 @@ class OPENMS_DLLAPI ProSEAlgorithm :
       Size fragment_peaks{0};        ///< matched fragment peaks the fragment window was estimated from
       bool extreme_bias{false};      ///< zero spread of the precursor errors: the precursor window is kept (test observability)
       bool success{false};           ///< true if enough PSMs were found for reliable estimation
+      /// Sets the calibrated tolerances in @p tolerances (of a query of the index)
+      void narrow(FragmentIndex::Tolerances& tolerances) const
+      {
+        if (!success) { return; }
+        tolerances.fragment = static_cast<float>(fragment_tolerance);
+        if (extreme_bias) { return; }
+        tolerances.precursor_lower = cal_lower;
+        tolerances.precursor_upper = cal_upper;
+      }
     };
+
+    /// The calibration pass over one part of a database (runCalibrationPass_())
+    struct CalibrationPart_
+    {
+      const std::vector<FASTAFile::FASTAEntry>& full_db;
+      Size offset; ///< of the proteins of the part in it
+      bool last;   ///< all other parts have been searched: score the candidates of all and evaluate their errors
+      /// per spectrum of the subset, merged over the parts as in the main search (empty before the first part)
+      std::vector<std::vector<FragmentIndex::RankedPeptide>>& candidates;
+    };
+
+    /// Whether a search of a database in @p parts is calibrated on a sample of the proteins (buildCalibrationSample_()) and not on
+    /// all parts: a 'curve' takes several passes, a peptide-mass index (low_memory) has no candidates to merge, and with many
+    /// parts, indexing each of them once more takes too long
+    bool calibratesOnSample_(const Size parts) const
+    {
+      return calibration_recalibrate_ == "curve" || parts > ProSEResources::GPU_MAX_PARTS || param_.getValue("low_memory").toBool();
+    }
 
     /// Most recent calibration result (valid after any search that invoked runCalibrationPass_).
     /// Stored for test observability and diagnostics. Marked `mutable` because it is pure
     /// diagnostic/telemetry state that doesn't affect the logical const-ness of search().
     mutable CalibrationResult_ last_calibration_result_;
+
+    /// Per file of a search of several: the calibration of the result that the consumer has (setFileResultConsumer()), nullptr if it
+    /// has none. If the search starts again (searchWithModificationAnalysis_()), it is not given again, and the file keeps it.
+    mutable std::vector<std::shared_ptr<const CalibrationResult_>>* results_given_ = nullptr;
+    const CalibrationResult_* calibrationGiven_(const Size file) const { return results_given_ != nullptr ? (*results_given_)[file].get() : nullptr; }
 
     /// Per-run statistics of the most recent search(spectra, ctx, ...) call.
     /// Bridges the const search() (which returns ExitCodes, not a SearchResult)
@@ -1999,6 +2098,7 @@ class OPENMS_DLLAPI ProSEAlgorithm :
     mutable PercolatorRescoring last_percolator_;
     bool keep_pre_fdr_psms_ = false; ///< see setKeepPreFdrPsms()
     FileResultConsumer file_result_consumer_; ///< see setFileResultConsumer()
+    bool file_result_consumer_concurrent_ = false; ///< see setFileResultConsumer()
     std::string parameter_name_prefix_; ///< see setParameterNamePrefix()
     /// Helper: @p name as the user sets the parameter (setParameterNamePrefix()), for messages
     std::string paramName_(const std::string& name) const { return parameter_name_prefix_ + name; }
@@ -2030,6 +2130,41 @@ class OPENMS_DLLAPI ProSEAlgorithm :
     mutable std::shared_ptr<void> released_hits_;
     /// Called by search() where it no longer needs the fragment index (the multi-file search starts the next file then)
     mutable std::function<void()> front_done_;
+    /// Called by search(spectra, ctx, ...) after the preprocessing, before anything of the context is used: waits until it is built
+    /// (the multi-file search starts the first files next to the build of the index)
+    std::function<void()> context_ready_;
+    /// Multi-file search: called by applyPsmFDR_() around the rescoring (Percolator keeps process-wide state): the part of
+    /// the post-processing that runs in file order (see the multi-file search). post_serial_(names) enters it: with names
+    /// nullptr for the whole rescoring, else for Percolator's core only (PercolatorSerialSection::enter, with the PIN
+    /// column names to register in it); post_serial_core_end_() ends that core (the write-back after it waits for that of
+    /// the file before); post_serial_end_(rescored) ends the rescoring
+    mutable std::function<void(const StringList*)> post_serial_;
+    mutable std::function<void()> post_serial_core_end_;
+    mutable std::function<void(bool)> post_serial_end_;
+    /// The OpenMP threads of Percolator's core in file order (PercolatorSerialSection::threads) for a rescoring of at
+    /// least post_core_min_rows_ PSMs, if more than those of the post-processing (0: those)
+    mutable int post_core_threads_ = 0;
+    mutable Size post_core_min_rows_ = 0;
+    /// Multi-file search: the scoring loops of GPU batches have all threads of the search, not a share that changes with the other searches
+    bool constant_team_ = false;
+    /// Multi-file search: called by search() before it releases the fragment index after the scoring (the searches of the
+    /// files before may still use it if this one started early)
+    mutable std::function<void()> before_index_release_;
+    /// Multi-file search: called by search() after the scoring
+    mutable std::function<void()> index_kept_;
+    /// Multi-file search: called by search() once its scoring has the GPU (FragmentIndex::querySpectraOnGPU()), which the
+    /// search of another file may hold until then
+    mutable std::function<void()> device_taken_;
+    /// Multi-file search: called by search() for every batch of spectra whose candidates the GPU has counted, with their share
+    /// of the file's spectra (whether an index on the host pays beside the GPU follows from the rate)
+    mutable std::function<void(double)> batch_counted_;
+
+    /// (class test) The threads of the helper that BackgroundConsumer::start() (consumerHelperThreads() in ProSEImpl.h)
+    /// chooses for the consumer of the files' results, at the top level of a thread with @p threads OpenMP threads and no
+    /// loan, in a process with @p cores physical cores and @p cpus logical CPUs, with @p wanted_threads asked for and
+    /// results @p queued (the GPU hand-over): 0: none, the consumer runs on the calling thread. @p lend: the threads are
+    /// taken from the calling thread's team, else they come on top of it.
+    static int consumerHelperThreads_(int threads, int cores, int cpus, int wanted_threads, bool queued, bool& lend);
 
     /// rescore_reuse: how the PSMs of a run are scored instead of training Percolator on them (defined in the .cpp file)
     struct ReuseScoring_;
@@ -2046,14 +2181,15 @@ class OPENMS_DLLAPI ProSEAlgorithm :
     /// rescoreWithPercolator(); with @p dropped, the hits it drops are moved there (as memory allows) instead of
     /// destroyed; @p training: the options of Percolator's training (parameters 'rescoring:...' and 'rescore_solver');
     /// @p extra: further Percolator parameters (rescore_method 'reset': the RESET parameters). With @p reuse, the PSMs
-    /// are scored as it says instead of by a model trained on them.
+    /// are scored as it says instead of by a model trained on them. With @p section: Percolator::setSerialSection().
     static PercolatorRescoring rescoreWithPercolator_(std::vector<ProteinIdentification>& protein_ids,
                                                       PeptideIdentificationList& peptide_ids,
                                                       int threads,
                                                       std::vector<std::vector<PeptideHit>>* dropped,
                                                       const PercolatorTraining& training,
                                                       const Param& extra,
-                                                      const ReuseScoring_* reuse = nullptr);
+                                                      const ReuseScoring_* reuse = nullptr,
+                                                      const PercolatorSerialSection* section = nullptr);
 
     /// rescore_reuse: trains the two cross-fitted models on PSMs of @p runs (see the parameter); throws if Percolator cannot
     /// train them
@@ -2089,8 +2225,8 @@ class OPENMS_DLLAPI ProSEAlgorithm :
     mutable std::shared_ptr<const ReuseModel_> reuse_model_;
     /// rescore_reuse: the current search defers its rescoring and FDR:PSM to finishDeferredRescoring_()
     mutable bool reuse_defer_ = false;
-    /// rescore_reuse: the index of the file of the current search in a multi-file search (0 otherwise)
-    mutable Size reuse_file_index_ = 0;
+    /// The index of the file of the current search in a multi-file search (0 otherwise)
+    mutable Size file_index_ = 0;
     /// The PSMs of the most recent search(spectra, ctx, ...) that pass FDR:protein_inference_PSM but not FDR:PSM (only
     /// with FDR:protein, see SearchResult::inference_only_peptide_ids), bridged to the caller like last_run_stats_.
     mutable PeptideIdentificationList inference_only_peptide_ids_;
@@ -2139,7 +2275,9 @@ class OPENMS_DLLAPI ProSEAlgorithm :
      * @param[in] charges calibration:recalibrate curve: the charges of the searched peaks (preprocessSpectra_()), with
      *            which the passes after the first score corrected copies of the spectra of the subset (one per thread;
      *            the spectra stay as measured); without them, one pass.
-     * @return CalibrationResult_ with estimated tolerances, or success=false if insufficient PSMs.
+     * @param[in] part A database in parts, of which @p db is one (nullptr: @p db is the whole database). Not with
+     *            calibration:recalibrate curve.
+     * @return CalibrationResult_ with estimated tolerances, or success=false if insufficient PSMs (or before the last part).
      */
     CalibrationResult_ runCalibrationPass_(PeakMap& spectra,
                                            FragmentIndex& fragment_index,
@@ -2147,7 +2285,8 @@ class OPENMS_DLLAPI ProSEAlgorithm :
                                            const PeakMap* query_spectra = nullptr,
                                            const std::string& decoy_string = std::string(),
                                            bool decoy_is_prefix = true,
-                                           const PeakCharges_* charges = nullptr) const;
+                                           const PeakCharges_* charges = nullptr,
+                                           const CalibrationPart_* part = nullptr) const;
 
     /**
      * @brief calibration:recalibrate: subtract the error models of @p cal from the MS2 spectra, in place.
@@ -2173,6 +2312,9 @@ class OPENMS_DLLAPI ProSEAlgorithm :
     /// errors (offset, sigma, |offset| + 4 sigma), and with calibration:recalibrate the mode, the models and the residual errors
     void recordRecalibration_(const CalibrationResult_& cal, std::vector<ProteinIdentification>& protein_ids) const;
 
+    /// Register the meta value names that a successful calibration can set, in the order of recordRecalibration_()
+    void registerCalibrationNames_() const;
+
     /**
      * @brief The protein occurrences of the sequences of a search's hits (peptide:protein_mapping = index).
      *
@@ -2187,15 +2329,22 @@ class OPENMS_DLLAPI ProSEAlgorithm :
      *  2. spans at position 1 or 2 of a protein that starts with M, which isValidProduct() takes as N-terminal;
      *  3. spans over 1 to aaa_max ambiguous residues, each one standing for a residue that AhoCorasickAmbiguous
      *     matches it with.
-     * The spans of 2. and 3. are checked with isValidProduct(). Configurations, databases and hits for which this
-     * does not reproduce PeptideIndexing exactly leave a reason (fallback_reason); then PeptideIndexing runs.
+     * Unspecific digestion (specificity none, or the enzyme 'unspecific cleavage'): isValidProduct() accepts every
+     * span, and 1. lists every span without ambiguous residues, so 2. is not needed.
+     * The spans of 2. and 3. are checked with isValidProduct().
+     * A database in parts has no index of the whole database: 1. and 2. then come from one pass over it for the
+     * sequences of the hits of a file (any specificity: isValidProduct() decides).
+     * Configurations, databases and hits for which this does not reproduce PeptideIndexing exactly leave a reason
+     * (fallback_reason); then PeptideIndexing runs.
      */
     struct ProteinMapping_
     {
       /// Number of hash tables that sequences are spread over (by their hash), so that they are filled in parallel
       static constexpr Size SHARDS = 64;
-      /// The unmodified hit sequences (views into the database), one entry each
+      /// The unmodified hit sequences (views into the database or @c residues), one entry each
       std::vector<std::string_view> sequences;
+      /// The sequences of the hits, where the mapping was built from them (a copy of the mapping would refer to these)
+      std::vector<std::string> residues;
       /// Per entry: its occurrences {protein index, position}, ascending (PeptideIndexing's evidence order)
       std::vector<std::vector<std::pair<UInt32, UInt32>>> occurrences;
       /// Sequence -> entry, in SHARDS hash tables
@@ -2221,11 +2370,39 @@ class OPENMS_DLLAPI ProSEAlgorithm :
      * @param[in] candidates Indices into FragmentIndex::getPeptides(): the candidates of the hits (in any order,
      *            repeats allowed)
      * @param[in] indexer_parameters The parameters PeptideIndexing would run with
+     * @param[in,out] cache The parts that depend on @p db alone (newProteinMappingCache_(), shared by the searches of one
+     *            database); nullptr: computed for this call. The same mapping either way.
      */
     static ProteinMapping_ buildProteinMapping_(const FragmentIndex& index,
                                                 const std::vector<FASTAFile::FASTAEntry>& db,
                                                 std::vector<UInt32> candidates,
-                                                const Param& indexer_parameters);
+                                                const Param& indexer_parameters,
+                                                SearchContext::ProteinMappingCache* cache = nullptr);
+
+    /**
+     * @brief The same for the unmodified @p sequences of hits (in any order, repeats allowed), without an index: by one
+     * pass over the database (searched in parts).
+     */
+    static ProteinMapping_ buildProteinMapping_(std::vector<std::string> sequences,
+                                                const std::vector<FASTAFile::FASTAEntry>& db,
+                                                const Param& indexer_parameters,
+                                                SearchContext::ProteinMappingCache* cache = nullptr);
+
+    /**
+     * @brief Second part of buildProteinMapping_(): the entries of @p mapping from the sequences of the hits (@p residues,
+     * repeats allowed) and their spans found in the index (@p found_in_index, aligned), with the spans over
+     * ambiguous residues and, without @p index_occurrences, all others from a pass over the database.
+     */
+    static void mapSequences_(ProteinMapping_& mapping, const std::vector<std::string_view>& residues,
+                              std::vector<std::vector<std::pair<UInt32, UInt32>>> found_in_index, bool index_occurrences,
+                              const std::vector<FASTAFile::FASTAEntry>& db, const Param& indexer_parameters,
+                              SearchContext::ProteinMappingCache* cache);
+
+    /// An empty SearchContext::protein_mapping_cache (filled by the searches that use it)
+    static std::shared_ptr<SearchContext::ProteinMappingCache> newProteinMappingCache_();
+
+    /// What @p cache holds and how many searches used it, for the log; empty if none did
+    static std::string proteinMappingCacheSummary_(SearchContext::ProteinMappingCache& cache);
 
     /**
      * @brief Writes what PeptideIndexing::run(@p db, @p protein_ids, @p peptide_ids) with @p indexer_parameters
@@ -2241,6 +2418,18 @@ class OPENMS_DLLAPI ProSEAlgorithm :
                                      std::vector<ProteinIdentification>& protein_ids,
                                      PeptideIdentificationList& peptide_ids,
                                      std::string& fallback_reason);
+
+    /// The parameters of the PeptideIndexing that maps the hits of a search to the proteins of a database with the decoy
+    /// marker @p decoy_string (empty: no decoys)
+    Param indexerParameters_(const std::string& decoy_string, bool decoy_is_prefix) const;
+
+    /// Maps the hits of a file to their proteins: with @p mapping (peptide:protein_mapping = index), or with PeptideIndexing
+    /// (the same result). Hits it cannot map: UNEXPECTED_RESULT; no hits: EXECUTION_OK.
+    ExitCodes mapProteins_(const ProteinMapping_& mapping, std::vector<FASTAFile::FASTAEntry>& db, const Param& indexer_parameters,
+                           std::vector<ProteinIdentification>& protein_ids, PeptideIdentificationList& peptide_ids) const;
+
+    /// Appends the unmodified sequences of @p hits (per spectrum) to @p sequences
+    static void appendSequences_(const std::vector<std::vector<AnnotatedHit_>>& hits, std::vector<std::string>& sequences);
 
     /// Helper: does @p accession carry the decoy @p marker at the given position?
     /// Empty marker → false. Pure std::string (no String dependency).
@@ -2450,10 +2639,6 @@ class OPENMS_DLLAPI ProSEAlgorithm :
                                  const PeptideIdentificationList& peptide_ids,
                                  const std::string& enzyme,
                                  bool fdr_applied);
-
-    /// Free the protein and peptide identifications of @p result with the OpenMP threads (destroyed one after the
-    /// other, the hits of a file take tens of ms at the end of a run). Leaves them empty; the statistics are kept.
-    static void releaseInParallel(SearchResult& result);
 
     /**
      * @brief The total time of a run, by part: "total <s>s | search of the file(s) <s>s | outputs <s>s

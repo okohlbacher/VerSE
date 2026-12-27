@@ -34,6 +34,8 @@
 #include <numeric>
 #include <optional>
 #include <sstream>
+#include <string_view>
+#include <type_traits>
 #include <unordered_map>
 
 #ifdef _OPENMP
@@ -51,6 +53,31 @@ namespace OpenMS
     std::string partialFileNote(const std::string& filename)
     {
       return "(writing '" + filename + "' did not complete: a partial file may remain)";
+    }
+
+    /// IdXMLFile::createFlankingAAXMLString_() and createPositionXMLString_(), appended to @p out (the same characters)
+    void appendEvidenceAttributes(const std::vector<PeptideEvidence>& pes, std::string& out)
+    {
+      const bool aa_before = std::any_of(pes.begin(), pes.end(), [](const PeptideEvidence& pe) { return pe.getAABefore() != PeptideEvidence::UNKNOWN_AA; });
+      const bool aa_after = std::any_of(pes.begin(), pes.end(), [](const PeptideEvidence& pe) { return pe.getAAAfter() != PeptideEvidence::UNKNOWN_AA; });
+      const bool start = std::any_of(pes.begin(), pes.end(), [](const PeptideEvidence& pe) { return pe.getStart() != PeptideEvidence::UNKNOWN_POSITION; });
+      const bool end = std::any_of(pes.begin(), pes.end(), [](const PeptideEvidence& pe) { return pe.getEnd() != PeptideEvidence::UNKNOWN_POSITION; });
+      // the attribute, its values separated by a space (a char as `os << c` writes it: that byte)
+      const auto append = [&](const char* attribute, const auto& value_of)
+      {
+        out += attribute;
+        for (Size k = 0; k < pes.size(); ++k)
+        {
+          if (k > 0) out += ' ';
+          if constexpr (std::is_same_v<decltype(value_of(pes[k])), char>) { out += value_of(pes[k]); }
+          else { StringUtils::appendToStr(value_of(pes[k]), out); }
+        }
+        out += '"';
+      };
+      if (aa_before) append(" aa_before=\"", [](const PeptideEvidence& pe) { return pe.getAABefore(); });
+      if (aa_after) append(" aa_after=\"", [](const PeptideEvidence& pe) { return pe.getAAAfter(); });
+      if (start) append(" start=\"", [](const PeptideEvidence& pe) { return pe.getStart(); });
+      if (end) append(" end=\"", [](const PeptideEvidence& pe) { return pe.getEnd(); });
     }
   } // namespace
 
@@ -333,7 +360,9 @@ namespace OpenMS
     checkUniqueIdentifiers_(protein_ids);
 
     UInt prot_count = 0;
-    std::unordered_map<string, UInt> accession_to_id;
+    // (views of the accessions of the hits, which outlive it: a copy of each was a third of the time of a 4-thread store
+    // of a 200 MB idXML, in its serial part)
+    std::unordered_map<std::string_view, UInt> accession_to_id;
     size_t protein_count{0};
     for (const auto& pi : protein_ids)
     {
@@ -403,6 +432,8 @@ namespace OpenMS
       // a process-wide lock for every name), and the hits are visited in the order of PeptideIdentification::sort()
       // without copying them (unless a score is NaN). If formatting fails, neither the failing block nor any later one is
       // written, and the error of the first failing block in input order is rethrown.
+      // The blocks are appended to a string of the thread, with the StringUtils conversions, and 4 blocks are written at
+      // a time.
 
       // buffers of one thread
       struct Scratch
@@ -411,7 +442,8 @@ namespace OpenMS
         std::vector<UInt> keys;
         std::vector<Size> order;
         std::vector<PeptideHit> sorted_hits;
-        std::vector<std::string> protein_accessions;
+        std::string text; // the text of the thread's blocks, its capacity kept from write to write
+        std::string annotation; // the fragment annotations of a hit
       };
 
       // Calls f() one thread at a time and rethrows what it throws. The constructor of an OpenMS exception sets the
@@ -434,9 +466,10 @@ namespace OpenMS
       };
       const char* const store_function = OPENMS_PRETTY_FUNCTION; // names storeFile_(), not a lambda, in the exceptions below
 
-      // writeUserParam_(), leaving out the meta values with index skip_a or skip_b
-      const auto write_user_params = [&call_serialized](std::ostream& out, const MetaInfoInterface& meta_info,
-                                                        const std::string& tag_start, Scratch& scratch, UInt skip_a, UInt skip_b)
+      // writeUserParam_(), appended to a string (see appendUserParamValue_()), leaving out the meta values with index
+      // skip_a or skip_b
+      const auto append_user_params = [&call_serialized](std::string& out, const MetaInfoInterface& meta_info,
+                                                         const std::string& tag_start, Scratch& scratch, UInt skip_a, UInt skip_b)
       {
         scratch.keys.clear();
         meta_info.getKeys(scratch.keys);
@@ -451,26 +484,45 @@ namespace OpenMS
           if (value.valueType() == DataValue::EMPTY_VALUE)
           {
             // throws Exception::ConversionError (see writeUserParamValue_())
-            call_serialized([&] { writeUserParamValue_(out, tag_start, name, value); });
+            call_serialized([&] { appendUserParamValue_(out, tag_start, name, value); });
           }
           else
           {
-            writeUserParamValue_(out, tag_start, name, value);
+            appendUserParamValue_(out, tag_start, name, value);
           }
         }
       };
 
-      // Writes items [0, count) of the run with write_item(out, item, scratch), in blocks of block_size; progress(end)
-      // after each block written
-      const std::streamsize precision = os.precision();
+      // Appends items [0, count) of the run with append_item(text, item, scratch) to a string of the thread, in blocks of
+      // block_size, and writes blocks_per_write blocks at a time; if an item fails, the blocks before its own are written.
+      // progress(end) is called for the end of each block written, in order.
+      constexpr Size blocks_per_write = 4;
       const auto write_in_blocks = [&](const Size count, const Size block_size,
-                                       const std::function<void(std::ostream&, Size, Scratch&)>& write_item,
+                                       const std::function<void(std::string&, Size, Scratch&)>& append_item,
                                        const std::function<void(Size)>& progress)
       {
-        const SignedSize num_blocks = static_cast<SignedSize>((count + block_size - 1) / block_size);
+        const Size write_size = block_size * blocks_per_write; // the items of one ordered write
+        const SignedSize num_blocks = static_cast<SignedSize>((count + write_size - 1) / write_size);
         std::exception_ptr error;
         bool write_failed = false; // writing into the file failed; the exception is constructed after the parallel region
         std::atomic<bool> failed(false);
+        // progress(end) of each block of block_size in [from, to); an error must not leave the parallel region
+        const auto progress_blocks = [&](const Size from, const Size to)
+        {
+          try
+          {
+            for (Size block_end = from; block_end < to;)
+            {
+              block_end = std::min(to, block_end + block_size);
+              progress(block_end);
+            }
+          }
+          catch (...)
+          {
+            error = std::current_exception();
+            failed.store(true, std::memory_order_relaxed);
+          }
+        };
 
         // one thread per block at most, of SysInfo::ompThreadsOfThisThread(); declared without OpenMP, too, because
         // the -fopenmp-simd fallback still parses the num_threads clause below
@@ -484,41 +536,53 @@ namespace OpenMS
 #pragma omp for ordered schedule(dynamic, 1)
           for (SignedSize b = 0; b < num_blocks; ++b)
           {
-            const Size begin = static_cast<Size>(b) * block_size;
-            const Size end = std::min(count, begin + block_size);
-            std::string text;
+            const Size begin = static_cast<Size>(b) * write_size;
+            const Size end = std::min(count, begin + write_size);
+            Size complete = 0; // the length of the text of the blocks of block_size before a failing item
+            Size complete_end = begin; // the items of these blocks end here
             std::exception_ptr block_error;
             if (!failed.load(std::memory_order_relaxed))
             {
               try
               {
-                std::ostringstream block_os;
-                block_os.precision(precision);
-                formatBlock_(block_os, [&](std::ostream& out) {
-                  for (Size k = begin; k < end; ++k)
+                scratch.text.clear();
+                for (Size k = begin; k < end; ++k)
+                {
+                  if ((k - begin) % block_size == 0)
                   {
-                    write_item(out, k, scratch);
+                    complete = scratch.text.size();
+                    complete_end = k;
                   }
-                });
-                text = block_os.str();
+                  append_item(scratch.text, k, scratch);
+                }
               }
               catch (...)
               {
                 block_error = std::current_exception();
               }
             }
+            const std::string& written = scratch.text;
 #pragma omp ordered
             {
               if (!failed.load(std::memory_order_relaxed))
               {
                 if (block_error)
                 {
-                  error = block_error;
+                  // the blocks before the failing one
+                  if (complete > 0 && !os.write(written.data(), static_cast<std::streamsize>(complete)))
+                  {
+                    write_failed = true;
+                  }
+                  else
+                  {
+                    progress_blocks(begin, complete_end);
+                    error = block_error;
+                  }
                   failed.store(true, std::memory_order_relaxed);
                 }
                 else
                 {
-                  os.write(text.data(), static_cast<std::streamsize>(text.size()));
+                  os.write(written.data(), static_cast<std::streamsize>(written.size()));
                   if (!os)
                   {
                     write_failed = true;
@@ -526,7 +590,7 @@ namespace OpenMS
                   }
                   else
                   {
-                    progress(end);
+                    progress_blocks(begin, end);
                   }
                 }
               }
@@ -550,23 +614,28 @@ namespace OpenMS
         accession_to_id[hit.getAccession()] = prot_count;
         ++prot_count;
       }
-      write_in_blocks(protein_hits.size(), 64, [&](std::ostream& out, Size j, Scratch& scratch)
+      write_in_blocks(protein_hits.size(), 64, [&](std::string& out, Size j, Scratch& scratch)
       {
         const ProteinHit& hit = protein_hits[j];
-        out << "\t\t\t<ProteinHit "
-            << "id=\"PH_" << StringUtils::toStr(first_protein_id + static_cast<UInt>(j)) << "\" "
-            << "accession=\"" << writeXMLEscape(hit.getAccession()) << "\" "
-            << "score=\"" << StringUtils::toStr(hit.getScore()) << "\" ";
-
-        double coverage = hit.getCoverage();
+        out += "\t\t\t<ProteinHit id=\"PH_";
+        StringUtils::appendToStr(first_protein_id + static_cast<UInt>(j), out);
+        out += "\" accession=\"";
+        appendXMLEscape(out, hit.getAccession());
+        out += "\" score=\"";
+        StringUtils::appendToStr(hit.getScore(), out);
+        out += "\" ";
+        const double coverage = hit.getCoverage();
         if (coverage != ProteinHit::COVERAGE_UNKNOWN)
         {
-          out << "coverage=\"" << StringUtils::toStr(coverage) << "\" ";
+          out += "coverage=\"";
+          StringUtils::appendToStr(coverage, out);
+          out += "\" ";
         }
-
-        out << "sequence=\"" << writeXMLEscape(hit.getSequence()) << "\" >\n";
-        write_user_params(out, hit, "\t\t\t\t<UserParam type=\"", scratch, UInt(-1), UInt(-1));
-        out << "\t\t\t</ProteinHit>\n";
+        out += "sequence=\"";
+        appendXMLEscape(out, hit.getSequence());
+        out += "\" >\n";
+        append_user_params(out, hit, "\t\t\t\t<UserParam type=\"", scratch, UInt(-1), UInt(-1));
+        out += "\t\t\t</ProteinHit>\n";
       }, [](Size) {});
 
       // add ProteinGroup info to metavalues (hack)
@@ -591,39 +660,36 @@ namespace OpenMS
       const UInt significance_threshold_index = registry.getIndex(Constants::UserParam::SIGNIFICANCE_THRESHOLD);
 
 
-      const auto write_peptide_identification = [&](std::ostream& out, const PeptideIdentification& pep_id, Scratch& scratch)
+      const auto append_peptide_identification = [&](std::string& out, const PeptideIdentification& pep_id, Scratch& scratch)
       {
-        out << "\t\t<PeptideIdentification "
-            << "score_type=\"" << writeXMLEscape(pep_id.getScoreType()) << "\" ";
-        if (pep_id.isHigherScoreBetter())
-        {
-          out << "higher_score_better=\"true\" ";
-        }
-        else
-        {
-          out << "higher_score_better=\"false\" ";
-        }
-        out << "significance_threshold=\"" << StringUtils::toStr(pep_id.getSignificanceThreshold()) << "\" ";
-
-        // mz
+        out += "\t\t<PeptideIdentification score_type=\"";
+        appendXMLEscape(out, pep_id.getScoreType());
+        out += pep_id.isHigherScoreBetter() ? "\" higher_score_better=\"true\" " : "\" higher_score_better=\"false\" ";
+        out += "significance_threshold=\"";
+        StringUtils::appendToStr(pep_id.getSignificanceThreshold(), out);
+        out += "\" ";
         if (pep_id.hasMZ())
         {
-          out << "MZ=\"" << StringUtils::toStr(pep_id.getMZ()) << "\" ";
+          out += "MZ=\"";
+          StringUtils::appendToStr(pep_id.getMZ(), out);
+          out += "\" ";
         }
-        // rt
         if (pep_id.hasRT())
         {
-          out << "RT=\"" << StringUtils::toStr(pep_id.getRT()) << "\" ";
+          out += "RT=\"";
+          StringUtils::appendToStr(pep_id.getRT(), out);
+          out += "\" ";
         }
-        // spectrum_reference
         const DataValue& dv = pep_id.getMetaValue(spectrum_reference_index);
         if (dv != DataValue::EMPTY)
         {
-          out << "spectrum_reference=\"" << writeXMLEscape(dv.toString()) << "\" ";
+          out += "spectrum_reference=\"";
+          appendXMLEscape(out, dv.toString());
+          out += "\" ";
         }
-        out << ">\n";
+        out += ">\n";
 
-        // write peptide hits, in the order of PeptideIdentification::sort() (a stable sort by score)
+        // the hits in the order of PeptideIdentification::sort() (a stable sort by score)
         const vector<PeptideHit>* pep_hits = &pep_id.getHits();
         const auto comparator = PeptideIdentification::getScoreComparator(pep_id.isHigherScoreBetter());
         scratch.order.resize(pep_hits->size());
@@ -644,64 +710,60 @@ namespace OpenMS
         for (const Size h : scratch.order)
         {
           const PeptideHit& p_hit = (*pep_hits)[h];
-          out << "\t\t\t<PeptideHit"
-              << " score=\"" << StringUtils::toStr(p_hit.getScore()) << "\""
-              << " sequence=\"" << writeXMLEscape(p_hit.getSequence().toString()) << "\""
-              << " charge=\"" << StringUtils::toStr(p_hit.getCharge()) << "\"";
+          out += "\t\t\t<PeptideHit score=\"";
+          StringUtils::appendToStr(p_hit.getScore(), out);
+          out += "\" sequence=\"";
+          appendXMLEscape(out, p_hit.getSequence().toString());
+          out += "\" charge=\"";
+          StringUtils::appendToStr(p_hit.getCharge(), out);
+          out += '"';
 
           const std::vector<PeptideEvidence>& pes = p_hit.getPeptideEvidences();
+          appendEvidenceAttributes(pes, out);
 
-          createFlankingAAXMLString_(pes, out);
-          createPositionXMLString_(pes, out);
-
-          // Extract all protein accessions.
-          // Note: protein accessions correspond to neighboring AAs and start/end
-          // positions, so we have to keep the same order and allow duplicates
-          // (for peptides matching multiple times in the same protein)
-
-          scratch.protein_accessions.clear();
-          for (vector<PeptideEvidence>::const_iterator pe = pes.begin(); pe != pes.end(); ++pe)
+          // the protein hits of the evidences with an accession ("PH_<id>"), in their order, duplicates kept (a peptide may
+          // match a protein more than once); empty accessions are not written out (legacy code)
+          bool any_reference = false;
+          for (const PeptideEvidence& pe : pes)
           {
-            const std::string& protein_accession = pe->getProteinAccession();
-
-            // empty accessions are not written out (legacy code)
-            if (!protein_accession.empty())
+            const std::string& protein_accession = pe.getProteinAccession();
+            if (protein_accession.empty()) continue;
+            const auto acc = accession_to_id.find(protein_accession);
+            if (acc != accession_to_id.end())
             {
-              const auto acc = accession_to_id.find(protein_accession);
-              if (acc != accession_to_id.end())
-              {
-                scratch.protein_accessions.emplace_back("PH_" + StringUtils::toStr(acc->second));
-              }
-              else
-              {
-                const std::string message = "No accession " + protein_accession + " found in run '" + run_identifier +
-                    "' for PSM " + p_hit.getSequence().toString() + "_" + StringUtils::toStr(p_hit.getCharge()) +
-                    ". Every protein of a peptide evidence needs to be a protein hit of the peptide identification's run.";
-                call_serialized([&] { throw Exception::ElementNotFound(__FILE__, __LINE__, store_function, message); });
-              }
+              out += any_reference ? " PH_" : " protein_refs=\"PH_";
+              any_reference = true;
+              StringUtils::appendToStr(acc->second, out);
+            }
+            else
+            {
+              const std::string message = "No accession " + protein_accession + " found in run '" + run_identifier +
+                  "' for PSM " + p_hit.getSequence().toString() + "_" + StringUtils::toStr(p_hit.getCharge()) +
+                  ". Every protein of a peptide evidence needs to be a protein hit of the peptide identification's run.";
+              call_serialized([&] { throw Exception::ElementNotFound(__FILE__, __LINE__, store_function, message); });
             }
           }
+          if (any_reference) out += '"';
 
-          if (!scratch.protein_accessions.empty())
+          out += " >\n";
+          scratch.annotation.clear();
+          PeptideHit::PeakAnnotation::writePeakAnnotationsString_(scratch.annotation, p_hit.getPeakAnnotations());
+          if (!scratch.annotation.empty())
           {
-            out << " protein_refs=\"" << ListUtils::concatenate(scratch.protein_accessions, " ") << "\"";
+            out += "\t\t\t\t<UserParam type=\"string\" name=\"fragment_annotation\" value=\"";
+            appendXMLEscape(out, scratch.annotation);
+            out += "\"/>\n";
           }
-
-          out << " >\n";
-          writeFragmentAnnotations_("UserParam", out, p_hit.getPeakAnnotations(), 4);
-          write_user_params(out, p_hit, "\t\t\t\t<UserParam type=\"", scratch, UInt(-1), UInt(-1));
-
-          out << "\t\t\t</PeptideHit>\n";
+          append_user_params(out, p_hit, "\t\t\t\t<UserParam type=\"", scratch, UInt(-1), UInt(-1));
+          out += "\t\t\t</PeptideHit>\n";
         }
-
-        // do not write "spectrum_reference" or Constants::UserParam::SIGNIFICANCE_THRESHOLD since it is written as attribute already
-        write_user_params(out, pep_id, "\t\t\t<UserParam type=\"", scratch, spectrum_reference_index, significance_threshold_index);
-        out << "\t\t</PeptideIdentification>\n";
+        append_user_params(out, pep_id, "\t\t\t<UserParam type=\"", scratch, spectrum_reference_index, significance_threshold_index);
+        out += "\t\t</PeptideIdentification>\n";
       };
 
-      write_in_blocks(to_write.size(), 16, [&](std::ostream& out, Size k, Scratch& scratch)
+      write_in_blocks(to_write.size(), 16, [&](std::string& out, Size k, Scratch& scratch)
       {
-        write_peptide_identification(out, peptide_ids[to_write[k]], scratch);
+        append_peptide_identification(out, peptide_ids[to_write[k]], scratch);
       }, [&](Size end) { setProgress(to_write[end - 1]); });
 
       os << "\t</IdentificationRun>\n";
@@ -1253,7 +1315,7 @@ namespace OpenMS
 
   void IdXMLFile::addProteinGroups_(
     MetaInfoInterface& meta, const std::vector<ProteinIdentification::ProteinGroup>&
-    groups, const std::string& group_name, const std::unordered_map<string, UInt>& accession_to_id,
+    groups, const std::string& group_name, const std::unordered_map<std::string_view, UInt>& accession_to_id,
     XMLHandler::ActionMode mode)
   {
     for (Size g = 0; g < groups.size(); ++g)
@@ -1394,23 +1456,6 @@ namespace OpenMS
       }
     }
     return os;
-  }
-
-  void IdXMLFile::formatBlock_(std::ostream& block_os, const std::function<void(std::ostream&)>& write)
-  {
-    block_os.exceptions(std::ios::badbit | std::ios::failbit);
-    write(block_os);
-  }
-
-  void IdXMLFile::writeFragmentAnnotations_(const std::string & tag_name, std::ostream & os,
-                                            const std::vector<PeptideHit::PeakAnnotation>& annotations, UInt indent)
-  {
-    std::string val;
-    PeptideHit::PeakAnnotation::writePeakAnnotationsString_(val, annotations);
-    if (!val.empty())
-    {
-      os << std::string(indent, '\t') << "<" << writeXMLEscape(tag_name) << R"( type="string" name="fragment_annotation" value=")" << writeXMLEscape(val) << "\"/>" << "\n";
-    }
   }
 
   void IdXMLFile::parseFragmentAnnotation_(const std::string& s, std::vector<PeptideHit::PeakAnnotation> & annotations)

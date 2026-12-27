@@ -31,22 +31,28 @@
 #include <OpenMS/DATASTRUCTURES/ListUtils.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <compare>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <condition_variable>
 #include <cstring>
 #include <exception>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <iostream>
 #include <map>
+#include <mutex>
 #include <new>
 #include <numeric>
 #include <queue>
 #include <set>
 #include <sstream>
+#include <streambuf>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <tuple>
@@ -540,8 +546,168 @@ Percolator::Percolator()
 
 Percolator::~Percolator()
 {
+  // (with a serial section, its leave released the process-wide state of rescorePSMs(), see setSerialSection(); another
+  // file may be in its section now)
+  if (impl_ && impl_->serial.enter && !impl_->holds_process_state) return;
   if (impl_) impl_->reset();
   P::Globals::clean();
+}
+
+void Percolator::setSerialSection(PercolatorSerialSection section)
+{
+  impl_->serial = std::move(section);
+}
+
+// PercolatorLogBuffer: a stream buffer of this kind on std::cout and one on std::cerr, both without a put area (every
+// write reaches xsputn() or overflow()), which forward to the buffers they replaced. Their state is created once and
+// never destroyed: std::cout and std::cerr are flushed at the exit of the process, after the static objects are gone.
+namespace
+{
+  class ForwardingLogBuf;
+
+  struct LogBufferState
+  {
+    std::mutex mutex;
+    bool installed = false;
+    std::streambuf* out = nullptr; // the stream buffers that std::cout and std::cerr had
+    std::streambuf* err = nullptr;
+    ForwardingLogBuf* out_buf = nullptr; // (made by the first install())
+    ForwardingLogBuf* err_buf = nullptr;
+    // the writes to std::cout and std::cerr that threads keep to themselves (begin()), in order (true: std::cerr);
+    // their end() writes them, a call per run of writes to one stream
+    std::map<std::thread::id, std::vector<std::pair<bool, std::string>>> own;
+
+    void writeOwn(std::vector<std::pair<bool, std::string>>& writes_kept)
+    {
+      for (const auto& [to_err, text] : writes_kept)
+      {
+        (to_err ? err : out)->sputn(text.data(), static_cast<std::streamsize>(text.size()));
+      }
+      if (!writes_kept.empty())
+      {
+        out->pubsync();
+        err->pubsync();
+      }
+      writes_kept.clear();
+    }
+  };
+
+  std::atomic<LogBufferState*> log_buffer_state{nullptr}; // set by the first install()
+
+  class ForwardingLogBuf : public std::streambuf
+  {
+  public:
+    ForwardingLogBuf(LogBufferState& state, bool is_err) : state_(state), is_err_(is_err) {}
+
+  protected:
+    std::streamsize xsputn(const char* s, std::streamsize n) override
+    {
+      std::lock_guard<std::mutex> lock(state_.mutex);
+      if (!state_.own.empty() && ownLog_(s, n)) { return n; }
+      return target_()->sputn(s, n);
+    }
+
+    int_type overflow(int_type c) override
+    {
+      if (traits_type::eq_int_type(c, traits_type::eof())) { return sync() == 0 ? traits_type::not_eof(c) : traits_type::eof(); }
+      const char ch = traits_type::to_char_type(c);
+      return xsputn(&ch, 1) == 1 ? c : traits_type::eof();
+    }
+
+    int sync() override
+    {
+      std::lock_guard<std::mutex> lock(state_.mutex);
+      return target_()->pubsync();
+    }
+
+  private:
+    // a write of a thread that keeps its writes to itself is kept (true)
+    bool ownLog_(const char* s, std::streamsize n)
+    {
+      const auto it = state_.own.find(std::this_thread::get_id());
+      if (it == state_.own.end()) { return false; }
+      try
+      {
+        if (it->second.empty() || it->second.back().first != is_err_) { it->second.emplace_back(is_err_, std::string()); }
+        it->second.back().second.append(s, static_cast<size_t>(n));
+        return true;
+      }
+      catch (...) {} // (no memory: what is kept, then this write)
+      state_.writeOwn(it->second);
+      return false;
+    }
+    std::streambuf* target_() const { return is_err_ ? state_.err : state_.out; }
+
+    LogBufferState& state_;
+    const bool is_err_;
+  };
+}
+
+bool PercolatorLogBuffer::install()
+{
+  static LogBufferState* const state = new LogBufferState(); // (never destroyed, see above)
+  std::lock_guard<std::mutex> lock(state->mutex);
+  if (state->installed || std::cout.rdbuf() == nullptr || std::cerr.rdbuf() == nullptr) { return false; }
+  if (state->out_buf == nullptr)
+  {
+    state->out_buf = new ForwardingLogBuf(*state, false);
+    state->err_buf = new ForwardingLogBuf(*state, true);
+  }
+  state->out = std::cout.rdbuf();
+  state->err = std::cerr.rdbuf();
+  // (rdbuf() clears the state of the stream: kept as it was)
+  const std::ios_base::iostate out_state = std::cout.rdstate(), err_state = std::cerr.rdstate();
+  std::cout.rdbuf(state->out_buf);
+  std::cout.clear(out_state);
+  std::cerr.rdbuf(state->err_buf);
+  std::cerr.clear(err_state);
+  state->installed = true;
+  log_buffer_state.store(state, std::memory_order_release);
+  return true;
+}
+
+void PercolatorLogBuffer::uninstall()
+{
+  LogBufferState* const state = log_buffer_state.load(std::memory_order_acquire);
+  if (state == nullptr) { return; }
+  std::lock_guard<std::mutex> lock(state->mutex);
+  if (!state->installed) { return; }
+  for (auto& [thread, own] : state->own) { state->writeOwn(own); } // (written once)
+  const std::ios_base::iostate out_state = std::cout.rdstate(), err_state = std::cerr.rdstate();
+  std::cout.rdbuf(state->out);
+  std::cout.clear(out_state);
+  std::cerr.rdbuf(state->err);
+  std::cerr.clear(err_state);
+  state->installed = false;
+}
+
+bool PercolatorLogBuffer::begin() noexcept
+{
+  LogBufferState* const state = log_buffer_state.load(std::memory_order_acquire);
+  if (state == nullptr) { return false; }
+  try
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (!state->installed) { return false; }
+    state->own.emplace(std::this_thread::get_id(), std::vector<std::pair<bool, std::string>>());
+    return true;
+  }
+  catch (...) { return false; }
+}
+
+void PercolatorLogBuffer::end() noexcept
+{
+  LogBufferState* const state = log_buffer_state.load(std::memory_order_acquire);
+  if (state == nullptr) { return; }
+  try
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    const auto it = state->own.find(std::this_thread::get_id());
+    if (it == state->own.end()) { return; }
+    if (state->installed) { state->writeOwn(it->second); }
+    state->own.erase(it);
+  }
+  catch (...) {}
 }
 
 void Percolator::updateMembers_()
@@ -1072,6 +1238,99 @@ static void resetProcessSettings_()
   P::PSMDescription::resetSpectrumFileNames();
 }
 
+// The cores (rescore()) of the serial sections of several Percolator objects (setSerialSection()) run at once. Of the vendored code's process-wide state, rescore() sets the settings
+// (resetProcessSettings_(), --no-terminate) and the feature names, which the threads of its teams read; it changes none of
+// them otherwise (the feature names: only to the same names again, the learning curve), and every core sets the same
+// settings. So the first core to enter sets them and the feature names (those of rescore()'s train_rows) and keeps the
+// names (DataSet::keepFeatureNames) until the last one leaves, which releases them as a core leaves (its set handler,
+// Globals::clean()); a core with other feature names waits until no core runs. The random number generator is each
+// core's own (PseudoRandom::threadState): rescore() sets the seed and draws on its calling thread only, not in its
+// parallel regions or tasks. Between those points rescore() reads the settings and names only after it set them itself.
+namespace
+{
+  struct CoreShare_
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int holders = 0;
+    std::vector<std::string> names; // the feature names of the cores that run
+  };
+
+  CoreShare_& coreShare_()
+  {
+    static CoreShare_* const share = new CoreShare_(); // (never destroyed: a core may leave at the exit)
+    return *share;
+  }
+
+  // the feature names that rescore()'s train_rows registers for @p input
+  std::vector<std::string> coreFeatureNames_(const RescoreInput& input)
+  {
+    std::vector<std::string> names;
+    const size_t n_feat = input.featureCount();
+    names.reserve(n_feat);
+    for (size_t j = 0; j < n_feat; ++j)
+    {
+      names.push_back((j < input.feature_names.size()) ? static_cast<std::string>(input.feature_names[j]) : "feat_" + std::to_string(j));
+    }
+    return names;
+  }
+
+  void enterCoreShare_(std::vector<std::string> names)
+  {
+    CoreShare_& share = coreShare_();
+    std::unique_lock<std::mutex> lock(share.mutex);
+    share.cv.wait(lock, [&share, &names]() { return share.holders == 0 || share.names == names; });
+    if (share.holders == 0)
+    {
+      // as rescore() and its train_rows set them
+      resetProcessSettings_();
+      P::DataSet::resetFeatureNames();
+      P::FeatureNames& fn = P::DataSet::getFeatureNames();
+      for (const std::string& name : names) { fn.insertFeature(name); }
+      // (its log lines come from each core's train_rows, initFeaturesLog_(); no core runs now)
+      const int verbose = P::Globals::getInstance()->getVerbose();
+      P::Globals::getInstance()->setVerbose(1);
+      fn.initFeatures();
+      P::Globals::getInstance()->setVerbose(verbose);
+      P::Globals::getInstance()->setNoTerminate(true);
+      P::DataSet::keepFeatureNames(true);
+      share.names = std::move(names);
+    }
+    ++share.holders;
+  }
+
+  // the log lines of FeatureNames::initFeatures() (for a core in the share, whose names the first core set)
+  void initFeaturesLog_(const std::vector<std::string>& names)
+  {
+    const int verbose = P::Globals::getInstance()->getVerbose();
+    if (verbose > 2) { std::cerr << "in FeatureNames::initFeatures\n"; }
+    if (verbose > 1)
+    {
+      std::cerr << "Features:\n";
+      std::copy(names.begin(), names.end(), std::ostream_iterator<std::string>(std::cerr, " "));
+      std::cerr << "\n";
+    }
+    if (verbose > 2) { std::cerr << "end of FeatureNames::initFeatures\n"; }
+  }
+
+  void leaveCoreShare_()
+  {
+    CoreShare_& share = coreShare_();
+    {
+      std::lock_guard<std::mutex> lock(share.mutex);
+      if (--share.holders == 0)
+      {
+        // as the leave of a core one at a time (its set handler is gone)
+        P::DataSet::keepFeatureNames(false);
+        P::DataSet::resetFeatureNames();
+        P::Globals::clean();
+        share.names.clear();
+      }
+    }
+    share.cv.notify_all();
+  }
+}
+
 // SetHandler::normalizeFeatures, whose MyException (a normalization factor that is not finite, e.g. from values near
 // the largest double) is rethrown as an OpenMS exception
 static void normalizeFeatures_(P::SetHandler& set_handler, P::Normalizer& normalizer)
@@ -1117,6 +1376,13 @@ static void configureCrossValidation_(P::CrossValidation& cv, const TrainingSett
   cv.setClassicTraining(t.classic_training);
   cv.setSolver(t.solver);
   cv.setTrainingOptions(t.tron_epsilon, t.warm_start, t.single_cneg);
+  // With TRON, the SVM inputs point to the PSMs' rows instead of holding copies of them: the same rows in the same
+  // order, and every solver reads the n - 1 features of a row and supplies the bias 1.0 itself (ssl.h, AlgIn), so the
+  // weights are the same bit for bit. TRON's solves build their own copy (build_bt) and read only that; Newton and LDA
+  // read the training rows in every pass, which in place are in score order, scattered over the pool (slower).
+  // Relies on no solver reading value n - 1 of a row (the 1.0 of a copy), see the tests of
+  // CrossValidation::setSvmRowsInPlace (PercolatorTron_test).
+  cv.setSvmRowsInPlace(t.solver == P::kSolverTron);
   P::MergePlan plan;
   plan.scheme = P::CrossValidation::defaultMergeNormalization(3);
   plan.lists.bestPsmPerSpectrum = t.post_processing_tdc;
@@ -1262,6 +1528,7 @@ PercolatorModel Percolator::train(const RescoreInput& input)
   const P::ThreadCap thread_cap(capThreads_(impl_->num_threads));
 
   impl_->reset();
+  impl_->holds_process_state = true; // (released by the destructor, or the leave of a serial section)
   resetProcessSettings_();
   P::PseudoRandom::setSeed(static_cast<unsigned long>(impl_->seed));
 
@@ -1481,6 +1748,7 @@ RescoreOutput Percolator::score_(const RescoreInput& input,
   const P::ThreadCap thread_cap(capThreads_(impl_->num_threads));
 
   impl_->reset();
+  impl_->holds_process_state = true; // (released by the destructor, or the leave of a serial section)
   resetProcessSettings_();
   // As train() and rescore(): the pi0 estimate below bootstraps with Percolator's (process-wide) random number
   // generator, so the q-values and PEPs would otherwise depend on whatever drew from it before (e.g. train() or a
@@ -1666,7 +1934,8 @@ RescoreOutput Percolator::rescore(const RescoreInput& input)
   const size_t n_feat = input.featureCount();
 
   impl_->reset();
-  resetProcessSettings_();
+  impl_->holds_process_state = true; // (released by the destructor, or the leave of a serial section)
+  if (!impl_->shared_state) { resetProcessSettings_(); } // (in a core share: set by its first core, CoreShare_)
   P::PseudoRandom::setSeed(static_cast<unsigned long>(impl_->seed));
 
   impl_->capped_info = CappedTrainingInfo();
@@ -1767,6 +2036,9 @@ RescoreOutput Percolator::rescore(const RescoreInput& input)
 
   // Register feature names. Sets static FeatureNames::numFeatures used by
   // Scores::scoreAndAddPSM in the second-pass branch below.
+  // (in a core share: registered by its first core, CoreShare_, the same names)
+  if (!impl_->shared_state)
+  {
   P::DataSet::resetFeatureNames();
   P::FeatureNames& fn = P::DataSet::getFeatureNames();
   for (size_t j = 0; j < n_feat; ++j)
@@ -1777,6 +2049,8 @@ RescoreOutput Percolator::rescore(const RescoreInput& input)
     fn.insertFeature(nm);
   }
   fn.initFeatures();
+  }
+  else { initFeaturesLog_(coreFeatureNames_(input)); }
 
   impl_->target_ds = std::make_unique<P::DataSet>();
   impl_->decoy_ds  = std::make_unique<P::DataSet>();
@@ -1830,7 +2104,7 @@ RescoreOutput Percolator::rescore(const RescoreInput& input)
   impl_->set_handler->push_back_dataset(std::move(impl_->target_ds));
   impl_->set_handler->push_back_dataset(std::move(impl_->decoy_ds));
 
-  P::Globals::getInstance()->setNoTerminate(true);
+  if (!impl_->shared_state) { P::Globals::getInstance()->setNoTerminate(true); } // (in a core share: CoreShare_)
   const std::unique_ptr<P::Normalizer> normalizer = makeNormalizer_(impl_->normalizer);
 
   // The SanityCheck of the cross-validation, with the per-fold check of out-of-fold training. unique_ptr releases it
@@ -2778,7 +3052,8 @@ void Percolator::buildPSMRescoreInput(const PeptideIdentificationList& peptide_i
                                       int max_charge,
                                       RescoreInput& input,
                                       PSMRowLocations& rows,
-                                      bool calc_mass_feature)
+                                      bool calc_mass_feature,
+                                      StringList* pin_names)
 {
   // SpecId/Label/Peptide/Proteins/ScanNr are strings or bookkeeping, not training features. ExpMass and
   // CalcMass are read by the percolator executable as such, not as features (they go into RescoreInput.exp_masses /
@@ -2795,7 +3070,7 @@ void Percolator::buildPSMRescoreInput(const PeptideIdentificationList& peptide_i
   }
   // (computed first: errors of the PSMs come before a missing feature set, as when the PIN features were stamped)
   const Size skipped = PercolatorInfile::buildFeatureMatrix(peptide_ids, numeric_features, enzyme, min_charge, max_charge,
-                                                            input, rows);
+                                                            input, rows, pin_names);
   OPENMS_LOG_INFO << "Computed the PIN features; " << skipped
                   << " PSMs skipped (no evidence or unknown TD)." << std::endl;
   if (numeric_features.empty())
@@ -2849,14 +3124,18 @@ Size Percolator::rescorePSMsWithScorer(PeptideIdentificationList& peptide_ids,
       "No PSMs to rescore.");
   }
 
+  // setSerialSection(): only rescore() and the release of the process-wide state it uses run in the section
+  const PercolatorSerialSection* section = impl_->serial.enter && !scorer && impl_->algorithm != "reset" ? &impl_->serial : nullptr;
+
   // Training then uses the feature vectors the executable would read from the .pin file, row for row.
   RescoreInput ri;
   PSMRowLocations hit_locs;
-  buildPSMRescoreInput(peptide_ids, feature_set, enzyme, min_charge, max_charge, ri, hit_locs, impl_->calc_mass_feature);
+  buildPSMRescoreInput(peptide_ids, feature_set, enzyme, min_charge, max_charge, ri, hit_locs, impl_->calc_mass_feature,
+                       section != nullptr ? section->pin_names : nullptr);
 
   // A hit that carries a meta value under the name of a PIN column gets its PIN value, as stamping did (before the
   // training, so also if it fails). After the matrix: its computation succeeded for every hit, the matrix's errors
-  // are raised in order first.
+  // are raised in order first. (A name that the matrix registers only now, in a section, is on no hit.)
   PercolatorInfile::refreshPinMetaValues(peptide_ids, enzyme, min_charge, max_charge);
   OPENMS_LOG_INFO << "Rescoring " << ri.rowCount() << " PSMs in-process with "
                   << ri.featureCount() << " features." << std::endl;
@@ -2903,7 +3182,70 @@ Size Percolator::rescorePSMsWithScorer(PeptideIdentificationList& peptide_ids,
       rethrowFirstError(errors);
     }
     // Low-level API: the high-level rescore(peptide_ids, ...) ignores the PIN-compatible fields.
-    ro = rescore(ri);
+    if (section == nullptr)
+    {
+      ro = rescore(ri);
+    }
+    else
+    {
+      // (ri is built before the wait in enter and lives to the end of the write-back: with several files in flight,
+      // several feature matrices at once; 1M rows x 30 features are about 0.25 GB)
+      section->enter();
+      // rescore()'s process-wide state released (as by the destructor) before the leave, also if it throws; then
+      // num_threads and this thread's OpenMP threads restored (section->threads); after the leave, what this thread wrote
+      // since the enter is written (PercolatorLogBuffer)
+      struct Leave
+      {
+        Percolator& perc;
+        int num_threads = 0; // (> 0: num_threads and the OpenMP threads before the section's threads)
+        int omp_threads = 0;
+        bool shared = false; // in the core share (CoreShare_)
+        bool own_log = false; // the log lines kept to this thread, written after the leave
+        ~Leave()
+        {
+          perc.impl_->reset();
+          // (the last core to leave the share cleans; a core that did not enter it changed nothing)
+          if (shared)
+          {
+            P::PseudoRandom::threadState(false);
+            perc.impl_->shared_state = false;
+            leaveCoreShare_();
+          }
+          perc.impl_->holds_process_state = false;
+#ifdef _OPENMP
+          if (num_threads > 0)
+          {
+            perc.impl_->num_threads = num_threads;
+            omp_set_num_threads(omp_threads);
+          }
+#endif
+          if (perc.impl_->serial.leave) { perc.impl_->serial.leave(); }
+          // (after the leave, which ProSE returns once the write-back of the file before has ended, after its lines: the
+          // lines of the cores in file order, each core's in one write)
+          if (own_log) { PercolatorLogBuffer::end(); }
+        }
+      } leave{*this};
+#ifdef _OPENMP
+      // the threads of rescore() and the release: its teams take num_threads (capThreads_, teamThreads), at most this
+      // thread's OpenMP threads, which also size the regions without a num_threads clause (the PSM slabs); the results do
+      // not depend on them (Percolator.h, reproducibility)
+      if (section->threads > 0 && !SysInfo::ompThreadCountIsGlobal())
+      {
+        leave.num_threads = impl_->num_threads;
+        leave.omp_threads = omp_get_max_threads();
+        impl_->num_threads = section->threads;
+        omp_set_num_threads(section->threads);
+        if (section->raised) { section->raised(capThreads_(impl_->num_threads)); } // (rescore()'s ThreadCap)
+      }
+#endif
+      // next to the cores of other sections (see CoreShare_)
+      enterCoreShare_(coreFeatureNames_(ri));
+      leave.shared = true;
+      impl_->shared_state = true;
+      P::PseudoRandom::threadState(true);
+      leave.own_log = PercolatorLogBuffer::begin();
+      ro = rescore(ri);
+    }
   }
   if (impl_->peptide_level && ro.peptide_q_values.empty())
   {
@@ -2954,16 +3296,18 @@ Size Percolator::rescorePSMsWithScorer(PeptideIdentificationList& peptide_ids,
   constexpr size_t NO_ROW = std::numeric_limits<size_t>::max();
 
   // The row of each hit (NO_ROW: not rescored); the Percolator scores of a hit are read from the rows, not back from
-  // the meta values they were written to.
-  std::vector<std::vector<size_t>> row_of(peptide_ids.size());
+  // the meta values they were written to. Hit j of identification i is at hit_row_start[i] + j of one array.
+  std::vector<size_t> hit_row_start(peptide_ids.size() + 1, 0);
   for (size_t i = 0; i < peptide_ids.size(); ++i)
   {
-    row_of[i].assign(peptide_ids[i].getHits().size(), NO_ROW);
+    hit_row_start[i + 1] = hit_row_start[i] + peptide_ids[i].getHits().size();
   }
+  std::vector<size_t> hit_rows(hit_row_start.back(), NO_ROW);
   for (size_t row = 0; row < ro.scores.size(); ++row)
   {
-    row_of[hit_locs[row].first][hit_locs[row].second] = row;
+    hit_rows[hit_row_start[hit_locs[row].first] + hit_locs[row].second] = row;
   }
+  auto row_of = [&](size_t i, size_t j) { return hit_rows[hit_row_start[i] + j]; };
 
   // The identifications without hits come first (updated serially), then the first one with hits; with several score
   // types (each a meta value name) all spectra are updated serially, registering their names in order.
@@ -3057,7 +3401,7 @@ Size Percolator::rescorePSMsWithScorer(PeptideIdentificationList& peptide_ids,
     auto scores_of = [&](size_t j, double& svm, double& qval, double& pep)
     {
       svm = NOT_SCORED_SVM; qval = 1.0; pep = 1.0;
-      const size_t row = row_of[i][j];
+      const size_t row = row_of(i, j);
       if (row != NO_ROW)
       {
         svm  = old_is_score   ? hits[j].getScore() : ro.scores[row];
@@ -3103,7 +3447,7 @@ Size Percolator::rescorePSMsWithScorer(PeptideIdentificationList& peptide_ids,
         best = NO_ROW;
         for (size_t j = 0; j < hits.size(); ++j)
         {
-          if (row_of[i][j] != NO_ROW) store_row(row_of[i][j], index[1], index[2], index[3]);
+          if (row_of(i, j) != NO_ROW) store_row(row_of(i, j), index[1], index[2], index[3]);
         }
       }
     }
@@ -3115,7 +3459,7 @@ Size Percolator::rescorePSMsWithScorer(PeptideIdentificationList& peptide_ids,
       // (before the original score is kept, which may be under one of these names)
       hit.removeMetaValue(reset_q_value_index);
       hit.removeMetaValue(reset_role_index);
-      if (row_of[i][j] == NO_ROW)
+      if (row_of(i, j) == NO_ROW)
       {
         // not scored now: percolator_score/_q_value/_pep and the peptide-level q-value and PEP of an earlier rescoring
         // would pass for this one's (removed before the original score is kept, which may be under one of these names)
@@ -3140,7 +3484,7 @@ Size Percolator::rescorePSMsWithScorer(PeptideIdentificationList& peptide_ids,
       else if (best == NO_ROW || j == best)
       {
         // (in the order of the writes to all hits: the Percolator values first, then the original score)
-        if (best != NO_ROW && row_of[i][j] != NO_ROW) store_row(row_of[i][j], index[1], index[2], index[3]);
+        if (best != NO_ROW && row_of(i, j) != NO_ROW) store_row(row_of(i, j), index[1], index[2], index[3]);
         hit.setMetaValue(index[0], hit.getScore());
         hit.setMetaValue(index[4], svm);
         hit.setMetaValue(index[5], qval);
@@ -3304,8 +3648,10 @@ PercolatorModel Percolator::trainPSMs(PeptideIdentificationList& peptide_ids,
                                       const StringList& feature_set,
                                       const std::string& enzyme,
                                       int min_charge,
-                                      int max_charge)
+                                      int max_charge,
+                                      RescoreInput* rows)
 {
+  if (rows != nullptr) { *rows = RescoreInput(); }
   if (std::none_of(peptide_ids.begin(), peptide_ids.end(),
                    [](const PeptideIdentification& pid) { return !pid.getHits().empty(); }))
   {
@@ -3315,10 +3661,13 @@ PercolatorModel Percolator::trainPSMs(PeptideIdentificationList& peptide_ids,
   RescoreInput ri;
   PSMRowLocations hit_locs;
   buildPSMRescoreInput(peptide_ids, feature_set, enzyme, min_charge, max_charge, ri, hit_locs, impl_->calc_mass_feature);
-  PercolatorInfile::refreshPinMetaValues(peptide_ids, enzyme, min_charge, max_charge); // (as rescorePSMs)
+  const Size refreshed = PercolatorInfile::refreshPinMetaValues(peptide_ids, enzyme, min_charge, max_charge); // (as rescorePSMs)
   OPENMS_LOG_INFO << "Training a Percolator model on " << ri.rowCount() << " PSMs with "
                   << ri.featureCount() << " features." << std::endl;
-  return train(ri);
+  PercolatorModel model = train(ri);
+  // (a PSM that was changed after its row was built may have another row now)
+  if (rows != nullptr && refreshed == 0) { *rows = std::move(ri); }
+  return model;
 }
 
 Size Percolator::scorePSMs(PeptideIdentificationList& peptide_ids,
@@ -3328,7 +3677,8 @@ Size Percolator::scorePSMs(PeptideIdentificationList& peptide_ids,
                            const std::string& enzyme,
                            int min_charge,
                            int max_charge,
-                           const std::string& score_type)
+                           const std::string& score_type,
+                           const RescoreInput* reference_rows)
 {
   if (score_type != "q-value" && score_type != "pep" && score_type != "svm")
   {
@@ -3346,6 +3696,8 @@ Size Percolator::scorePSMs(PeptideIdentificationList& peptide_ids,
   // the rows of the reference after those of peptide_ids (as their errors), scored with score(input, model, reference)
   const PSMScorer scorer = [&](const RescoreInput& input, const PSMRowLocations&)
   {
+    // (the rows of trainPSMs(): it changed no PSM, so nothing is left to set to its PIN value either)
+    if (reference_rows != nullptr && reference_rows->rowCount() > 0) { return score(input, model, *reference_rows); }
     RescoreInput reference;
     PSMRowLocations reference_locs;
     buildPSMRescoreInput(reference_ids, feature_set, enzyme, min_charge, max_charge, reference, reference_locs,
