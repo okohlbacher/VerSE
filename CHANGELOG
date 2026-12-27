@@ -53,6 +53,8 @@ Major changes:
     precursor:isotopes is removed (#10399, #10491, #10578, #10638, #10740, #10804, #10805)
   - ProSE: a database that database:chunk_size splits into 2 to 8 parts is calibrated on the whole database, no longer on
     a sample of its proteins (except with calibration:recalibrate curve or low_memory), which can change about 1 % of the PSMs
+  - QPX export: the scan column holds all numbers of a native ID (e.g. frame, scan and precursor of a timsTOF spectrum), as the
+    QPX specification asks. Before, ProSE could not write the results of timsTOF data as QPX.
   - Percolator in OpenMS: exact parallel rescoring, a Newton solver and RESET; PIP-ECHO scores its transfers with it,
     about 100x faster than with libsvm (#10674, #10772, #10931, #10932)
   - OpenNuXL: built-in Percolator by default, self-trained fragment ion likelihoods, RNA-SDA and NHS-ester presets,
