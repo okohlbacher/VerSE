@@ -65,5 +65,5 @@ VerSE was measured under its earlier program name, ProSE; its logs therefore car
 - **A100:** the machine has 64 cores; VerSE used 32 of them, while jobs of other users ran on the others. ProSE ran on two machines without a GPU with the same processors. **H100:** shared with other users.
 - **`h200-ocean4`, 87 runs:** the memory of the search was limited to 700 GiB, so part of the input was read from the local disk during the search.
 - **`h200-hla2`, input `mzML, original scan numbers`:** another conversion of the same spectra. Its times and results cannot be compared with those of the other mzML files, so it is in no table of the note.
-- **`cpu-samples`:** made with a build of VerSE that contained the counting function of ProSE. Its commit was not recorded. The runs were 6 of the 353 HLA class II runs.
+- **`cpu-samples`:** made with ProSE (commit 9a411ee438) and the runs 101 to 106 of the 353 HLA class II runs.
 - **`epyc7543-prose-threads`, 1 to 45 runs:** repeats of the searches of `a30-hla2` on another machine. They are in no table of the note, only in `../tables/additional_searches.tsv`.

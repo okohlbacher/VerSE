@@ -196,7 +196,7 @@ class Report:
         # comparison of the results
         add("ident_files", "result files compared (Table S2)", lambda: num(sum(int(r["files_compared"]) for r in self.identical) or None)); add("ident_same", "of these, identical", lambda: num(sum(int(r["files_identical"]) for r in self.identical) or None))
         # profiles
-        add("prof_cpu", "CPU samples in the counting of shared fragments (%), build of VerSE with the counting function of ProSE", lambda: num(p["cpu_samples_counting_percent"])); add("h100_busy", "busy CPU cores in the search phase, H100 machine", lambda: in_search("busy_cpu_cores")); add("h100_gpu", "load of the GPU in the search phase, H100 machine (%)", lambda: in_search("gpu_percent"))
+        add("prof_cpu", "CPU samples in the counting of shared fragments (%), ProSE", lambda: num(p["cpu_samples_counting_percent"])); add("h100_busy", "busy CPU cores in the search phase, H100 machine", lambda: in_search("busy_cpu_cores")); add("h100_gpu", "load of the GPU in the search phase, H100 machine (%)", lambda: in_search("gpu_percent"))
         add("h200_gpu", "the same, H200 machine (%)", lambda: num(100 * p["trace_gpu_busy_in_search_s"] / (p["trace_search_end_s"] - p["trace_search_start_s"]))); add("h200_start", "start of the search phase, H200 machine", lambda: num(p["trace_search_start_s"]) + " s"); add("cpu_top_share", "CPU samples of its search phase in the deisotoping (%)", lambda: num(p["trace_deisotoping_percent"]))
         add("h200_cpu_s", "CPU time in s, VerSE, 353 runs, H200 machine, with mass calibration", lambda: num(cpu_s())); add("h200_floor", "this time divided by the number of threads", lambda: duration(cpu_s() / int(self.machines["H200"]["threads"])))
         return out

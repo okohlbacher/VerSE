@@ -8,4 +8,4 @@ trace_search_start_s	H200	3.50	NVIDIA Nsight Systems, search of 353 runs with ma
 trace_search_end_s	H200	33.96	the same
 trace_gpu_busy_in_search_s	H200	18.48	the same; time with at least one kernel on the GPU
 trace_deisotoping_percent	H200	13.54	the same; share of the CPU samples of the search phase in OpenMS::Deisotoper and OpenMS::markEnvelopeStarts
-cpu_samples_counting_percent		90.21	share of the CPU samples in the loop of OpenMS::FragmentIndex::queryPeaks that counts shared fragments; 6 runs, 32 threads, build of VerSE with the counting function of ProSE
+cpu_samples_counting_percent		85.28	share of the CPU samples in the loop of OpenMS::FragmentIndex::queryPeaks that counts shared fragments; 6 runs, 32 threads, ProSE

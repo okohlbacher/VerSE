@@ -84,7 +84,7 @@ All scripts need only the standard library of Python, and `figures.py` matplotli
 | VerSE, GPU off | the same program with `-Search:gpu off` |
 | Sage, MSFragger | Sage 0.14.7; MSFragger 4.5 with Percolator 3.7.1 |
 
-In commit 5ea5a55773, the program still has its earlier name, ProSE, and so do the logs in `raw/`. The QPX output (Table S7) was measured with commit 531ed23b2e, and the profile `raw/cpu-samples` with a build of VerSE that contained the counting function of ProSE; its commit was not recorded.
+In commit 5ea5a55773, the program still has its earlier name, ProSE, and so do the logs in `raw/`. The QPX output (Table S7) was measured with commit 531ed23b2e.
 
 No measured value is typed into a script. The scripts contain two constants that are not measurements: the size of an entry of the fragment index (four bytes, from the source code of VerSE) and the reading speed of 2 GB/s that is assumed in one sentence of the note.
 

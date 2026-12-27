@@ -141,7 +141,7 @@ The benchmark cpu-samples needs the runs 101 to 106. The script records the sear
     nsys export --type sqlite -q true -o trace.sqlite trace.nsys-rep && python3 scripts/reduce_gpu_trace.py trace.sqlite > gpu-trace.txt
     nsys export --type sqlite -q true -o samples.sqlite samples.nsys-rep && python3 scripts/reduce_cpu_samples.py samples.sqlite > cpu-samples.txt
 
-Expected for the H200 machine: the search phase begins after 3.5 s, the GPU computes for 61% of it, and 14% of its CPU samples are in the deisotoping. In the published record of cpu-samples, 90% of the CPU samples are in the counting of shared fragments. That program was a build of VerSE with the counting function of ProSE; for ProSE itself, which this benchmark runs, the share can be different.
+Expected for the H200 machine: the search phase begins after 3.5 s, the GPU computes for 61% of it, and 14% of its CPU samples are in the deisotoping. In the published record of cpu-samples (ProSE with 32 threads), 85% of the CPU samples are in the counting of shared fragments.
 
 ## 9. Windows
 

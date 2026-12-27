@@ -1,292 +1,292 @@
-# Share of the CPU samples (%) by function: 6 of the HLA class II runs with mass calibration, 32 threads, one sample every 16 ms (NVIDIA Nsight Systems, call stacks by DWARF).
-# The program was a build of VerSE with the counting function of ProSE. Written by scripts/reduce_cpu_samples.py from the recording.
-478857 samples with a stack
+# Share of the CPU samples (%) by function: ProSE (commit 9a411ee438), 6 of the HLA class II runs with mass calibration, 32 threads, 2 x AMD EPYC 7543, one sample every 16 ms (NVIDIA Nsight Systems, call stacks by DWARF).
+# Written by scripts/reduce_cpu_samples.py from the recording.
+319282 samples with a stack
 == kind of the innermost frame
- 99.46  own code
-  0.20  kernel
-  0.11  libOpenMS
-  0.06  libc
-  0.04  alloc
+ 98.83  own code
+  0.50  libgomp
+  0.15  kernel
+  0.13  libc
+  0.12  libOpenMS
+  0.08  alloc
+  0.04  libatomic
+  0.04  libarrow
   0.03  libm
-  0.02  libgomp
-  0.02  libstdc++
-  0.01  libarrow
-  0.01  libparquet
-  0.01  libatomic
+  0.02  libparquet
+  0.02  ld-linux-x86-64
+  0.01  libgcc_s
+  0.01  libstdc++
+  0.01  libzstd
   0.00  free
-  0.00  libzstd
-  0.00  ld-linux-x86-64
-  0.00  libgcc_s
-  0.00  libz
   0.00  ProSE
   0.00  starter
-  0.00  libxml2
+  0.00  libz
+  0.00  [vdso]
 == own function with the libraries it calls directly
- 90.21  OpenMS::FragmentIndex::queryPeaks::{lambda#1}::operator const  [self + libraries]
-  2.33  OpenMS::FragmentIndex::queryPeaks  [self + libraries]
-  2.01  void OpenMS::FragmentIndex::generateFragmentsForSeries_ const  [self + libraries]
-  1.53  bool OpenMS::sortAndBucketBinnedFragments  [self + libraries]
-  0.79  OpenMS::FragmentIndex::trimHits const  [self + libraries]
-  0.37  auto OpenMS::FragmentIndex::buildImpl_::{lambda#1}::operator const  [self + libraries]
-  0.37  OpenMS::FragmentIndex::enumerate_  [self + libraries]
-  0.32  OpenMS::FragmentIndex::buildModSlots_ const  [self + libraries]
-  0.27  long ips4o::detail::Sorter::classifyLocally  [self + libraries]
-  0.16  void OpenMS::FragmentIndex::generatePeptidoformFragments_ const  [self + libraries]
-  0.15  OpenMS::Deisotoper::deisotopeAndSingleCharge  [self + libraries]
-  0.15  OpenMS::HyperScore::computeMassAccuracy  [self + libraries]
-  0.14  void ips4o::detail::insertionSort  [self + libraries]
-  0.08  std::pair ips4o::detail::Sorter::partition  [self + libraries]
-  0.07  OpenMS::leanIonSeriesSpectrum  [self + libraries]
-  0.05  OpenMS::FragmentIndex::buildSkipTables_::{lambda#1}::operator const  [self + libraries]
-  0.05  OpenMS::ProSEAlgorithm::filterLocalPeaks_  [self + libraries]
-  0.04  Algorithm::scoreSpectraAgainstIndex_ const::{lambda#1}::operator const  [self + libraries]
+ 85.28  OpenMS::FragmentIndex::queryPeaks::{lambda#1}::operator const  [self + libraries]
+  3.40  void OpenMS::FragmentIndex::generateFragmentsForSeries_ const  [self + libraries]
+  2.74  OpenMS::FragmentIndex::queryPeaks  [self + libraries]
+  2.35  bool OpenMS::sortAndBucketBinnedFragments  [self + libraries]
+  0.84  OpenMS::FragmentIndex::trimHits const  [self + libraries]
+  0.54  auto OpenMS::FragmentIndex::buildImpl_::{lambda#1}::operator const  [self + libraries]
+  0.44  long ips4o::detail::Sorter::classifyLocally  [self + libraries]
+  0.43  OpenMS::FragmentIndex::buildModSlots_ const  [self + libraries]
+  0.42  OpenMS::FragmentIndex::enumerate_  [self + libraries]
+  0.25  OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum_ const  [self + libraries]
+  0.23  void ips4o::detail::insertionSort  [self + libraries]
+  0.23  OpenMS::Deisotoper::deisotopeAndSingleCharge  [self + libraries]
+  0.20  OpenMS::HyperScore::computeMassAccuracy  [self + libraries]
+  0.20  void OpenMS::FragmentIndex::generatePeptidoformFragments_ const  [self + libraries]
+  0.18  std::pair ips4o::detail::Sorter::partition  [self + libraries]
+  0.14  OpenMS::unmodifiedSequence  [self + libraries]
+  0.11  OpenMS::ProSEAlgorithm::filterLocalPeaks_  [self + libraries]
+  0.11  OpenMS::FragmentIonLikelihoodModel::PeakLists::assign  [self + libraries]
+  0.08  void OpenMS::FragmentIndex::generateFragmentsLightweight_ const  [self + libraries]
+  0.07  OpenMS::FragmentIndex::reconstructModifiedSequence const  [self + libraries]
+  0.07  OpenMS::FragmentIndex::buildSkipTables_::{lambda#1}::operator const  [self + libraries]
+  0.05  OpenMS::ProSEAlgorithm::applyRecalibration_ const  [self + libraries]
+  0.05  OpenMS::FragmentIndex::enumerate_::{lambda#1}::operator const  [self + libraries]
   0.04  OpenMS::FragmentIndex::getPeptidesInMassWindow const  [self + libraries]
-  0.04  void OpenMS::FragmentIndex::generateFragmentsLightweight_ const  [self + libraries]
-  0.04  OpenMS::FragmentIndex::reconstructModifiedResidues const  [self + libraries]
-  0.04  OpenMS::FragmentIndex::enumerate_::{lambda#1}::operator const  [self + libraries]
-  0.03  OpenMS::FragmentIonLikelihoodModel::PeakLists::assign  [self + libraries]
-  0.03  OpenMS::FragmentIndex::buildImpl_  [self + libraries]
-  0.02  OpenMS::ProSEAlgorithm::applyRecalibration_ const  [self + libraries]
-  0.02  OpenMS::unmodifiedSequence  [self + libraries]
-  0.02  OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum_ const  [self + libraries]
-  0.02  OpenMS::FragmentIndex::sortGenerated_  [self + libraries]
+  0.03  OpenMS::Residue::getMonoWeight const  [self + libraries]
+  0.03  OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_ const  [self + libraries]
+  0.03  OpenMS::SpectraReader::decode  [self + libraries]
+  0.03  OpenMS::FragmentIndex::sortGenerated_  [self + libraries]
+  0.02  OpenMS::ACTrie::findChildBFS_ const  [self + libraries]
+  0.02  MzPeak::Util::Parquet::Impl::decode_group_::{lambda#1}::operator const  [self + libraries]
+  0.02  void boost::sort::pdqsort_detail::pdqsort_loop  [self + libraries]
+  0.02  OpenMS::ProSEAlgorithm::localPeakDensities_  [self + libraries]
+  0.02  OpenMS::ACTrie::addHits_ const  [self + libraries]
+  0.02  OpenMS::MSSpectrum::updateRanges  [self + libraries]
   0.02  void OpenMS::Internal::ProSEAlgorithmHelpers::freeInParallel  [self + libraries]
-  0.01  OpenMS::ProSEAlgorithm::localPeakDensities_  [self + libraries]
-  0.01  MzPeak::Util::Parquet::Impl::decode_group_::{lambda#1}::operator const  [self + libraries]
-  0.01  OpenMS::MSSpectrum::~MSSpectrum  [self + libraries]
-  0.01  ips4o::detail::Sorter::processSmallTasks  [self + libraries]
-  0.01  OpenMS::FragmentIndex::matchesMotif_ const  [self + libraries]
-  0.01  MzPeak::Util::Decoders::Scalar::decode  [self + libraries]
-  0.01  void std::__introsort_loop  [self + libraries]
-  0.01  OpenMS::FragmentIndex::getProteinOccurrences const  [self + libraries]
-  0.01  OpenMS::MetaInfo::find_ const  [self + libraries]
-  0.01  OpenMS::MSSpectrum::sortByPosition  [self + libraries]
+  0.02  OpenMS::DataValue::clear_  [self + libraries]
+  0.02  OpenMS::Residue::validateSatelliteIon_ const  [self + libraries]
+  0.02  MzPeak::Util::Decoders::Scalar::decode  [self + libraries]
+  0.02  MzPeak::Util::Executor::Impl::array  [self + libraries]
+  0.02  OpenMS::FragmentIndex::querySpectrum  [self + libraries]
+  0.01  OpenMS::PeptideHit::~PeptideHit  [self + libraries]
   0.01  void OpenMS::Internal::PeakContainerHelpers::selectByIndices  [self + libraries]
-  0.01  OpenMS::FragmentIndex::querySpectrum  [self + libraries]
-  0.01  OpenMS::EnzymaticDigestion::digestUnmodified const  [self + libraries]
-  0.01  OpenMS::ThresholdMower::filterPeakSpectrum  [self + libraries]
   0.01  OpenMS::FragmentIonLikelihoodModel::PeakLists::findNearest const  [self + libraries]
+  0.01  OpenMS::MSSpectrum::~MSSpectrum  [self + libraries]
+  0.01  OpenMS::FragmentIndex::matchesMotif_ const  [self + libraries]
   0.01  OpenMS::ProSEAlgorithm::runCalibrationPass_ const  [self + libraries]
-  0.01  OpenMS::Internal::Percolator::Scores::calcScores  [self + libraries]
-  0.01  OpenMS::MSSpectrum::clear  [self + libraries]
-  0.01  MzPeak::Util::Executor::Impl::array  [self + libraries]
-  0.01  OpenMS::ResidueDB::getResidue const  [self + libraries]
-  0.01  OpenMS::FragmentIndex::reconstructModifiedSequence const  [self + libraries]
-  0.01  OpenMS::DataValue::clear_  [self + libraries]
-  0.01  OpenMS::MetaInfo::find_  [self + libraries]
+  0.01  boost::sort::blk_detail::merge_blocks::merge_range_pos  [self + libraries]
+  0.01  OpenMS::MetaInfo::find_ const  [self + libraries]
   0.01  OpenMS::FragmentIndex::isProteinNTerminal_ const  [self + libraries]
-  0.01  OpenMS::ProSEAlgorithm::isElectronActivated_  [self + libraries]
-  0.01  std::vector::_M_default_append  [self + libraries]
-  0.01  OpenMS::MSSpectrum::updateRanges  [self + libraries]
+  0.01  OpenMS::ResidueDB::getResidue const  [self + libraries]
+  0.01  OpenMS::Internal::Percolator::Scores::bestInitDirection const  [self + libraries]
+  0.01  OpenMS::MSSpectrum::sortByPosition  [self + libraries]
+  0.01  OpenMS::FragmentIndex::buildImpl_  [self + libraries]
+  0.01  void std::vector::_M_range_insert  [self + libraries]
   0.01  MzPeak::Util::Executor::execute  [self + libraries]
-  0.01  OpenMS::Residue::getMonoWeight const  [self + libraries]
-  0.01  OpenMS::Precursor::getCharge const  [self + libraries]
-  0.01  OpenMS::ProSEAlgorithm::applyProteinMapping_  [self + libraries]
+  0.01  OpenMS::MetaInfoInterface::~MetaInfoInterface  [self + libraries]
+  0.01  OpenMS::PeptideIndexing::ExitCodes OpenMS::PeptideIndexing::run_  [self + libraries]
+  0.01  OpenMS::toSpectrum  [self + libraries]
+  0.01  OpenMS::ThresholdMower::filterPeakSpectrum  [self + libraries]
+  0.01  OpenMS::MSSpectrum::select  [self + libraries]
 == inclusive
- 93.39  OpenMS::FragmentIndex::querySpectrum
- 92.59  OpenMS::FragmentIndex::searchDifferentPrecursorRanges
- 92.54  OpenMS::FragmentIndex::queryPeaks
- 90.21  OpenMS::FragmentIndex::queryPeaks::{lambda#1}::operator const
- 78.88  Algorithm::scoreSpectraAgainstIndex_ const::{lambda#1}::operator const
- 14.88  OpenMS::ProSEAlgorithm::runCalibrationPass_ const
-  2.95  OpenMS::ProSEAlgorithm::search const
-  2.74  auto OpenMS::FragmentIndex::buildImpl_::{lambda#1}::operator const
-  2.45  OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_ const
-  2.05  void OpenMS::FragmentIndex::generateFragmentsLightweight_ const
-  2.01  void OpenMS::FragmentIndex::generateFragmentsForSeries_ const
-  1.53  bool OpenMS::sortAndBucketBinnedFragments
-  0.79  OpenMS::FragmentIndex::trimHits const
-  0.64  std::_Function_handler::_M_invoke
-  0.61  OpenMS::FragmentIndex::enumerate_
-  0.49  std::pair ips4o::detail::Sorter::partition
-  0.36  ips4o::detail::Sorter::processSmallTasks
-  0.35  ips4o::detail::Sorter::sequential
-  0.32  OpenMS::FragmentIndex::buildModSlots_ const
-  0.27  long ips4o::detail::Sorter::classifyLocally
-  0.26  OpenMS::ProSEAlgorithm::preprocessSpectra_
-  0.16  void OpenMS::FragmentIndex::generatePeptidoformFragments_ const
-  0.16  OpenMS::Deisotoper::deisotopeAndSingleCharge
-  0.15  OpenMS::HyperScore::computeMassAccuracy
-  0.14  void ips4o::detail::insertionSort
-  0.14  OpenMS::FragmentIndex::buildImpl_
-  0.12  OpenMS::Internal::ProSEAlgorithmHelpers::OmpRootThread::loop_
-  0.10  thm::searchWithModificationAnalysis_ const::{lambda#1}::operator const
-  0.09  OpenMS::leanIonSeriesSpectrum
-  0.07  MzPeak::Spectrum::mz const
-  0.06  MzPeak::Spectrum::decode_ const::{lambda#1}::operator const
-  0.05  OpenMS::FragmentIndex::reconstructModifiedResidues const
-  0.05  OpenMS::FragmentIndex::enumerate_::{lambda#1}::operator const
-  0.05  OpenMS::ProSEAlgorithm::filterLocalPeaks_
-  0.05  OpenMS::FragmentIndex::sortAndBucketFragments_
-  0.05  OpenMS::FragmentIndex::buildSkipTables_::{lambda#1}::operator const
+ 88.92  OpenMS::FragmentIndex::querySpectrum
+ 88.02  OpenMS::FragmentIndex::queryPeaks
+ 85.28  OpenMS::FragmentIndex::queryPeaks::{lambda#1}::operator const
+ 76.98  OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_ const
+ 12.71  OpenMS::ProSEAlgorithm::runCalibrationPass_ const
+  4.50  auto OpenMS::FragmentIndex::buildImpl_::{lambda#1}::operator const
+  3.48  void OpenMS::FragmentIndex::generateFragmentsLightweight_ const
+  3.40  void OpenMS::FragmentIndex::generateFragmentsForSeries_ const
+  2.86  OpenMS::ProSEAlgorithm::search const
+  2.35  bool OpenMS::sortAndBucketBinnedFragments
+  0.94  std::_Function_handler::_M_invoke
+  0.86  std::pair ips4o::detail::Sorter::partition
+  0.84  OpenMS::FragmentIndex::trimHits const
+  0.66  OpenMS::FragmentIndex::enumerate_
+  0.60  ips4o::detail::Sorter::sequential
+  0.59  ips4o::detail::Sorter::processSmallTasks
+  0.50  OpenMS::ProSEAlgorithm::preprocessSpectra_
+  0.44  long ips4o::detail::Sorter::classifyLocally
+  0.43  OpenMS::FragmentIndex::buildModSlots_ const
+  0.32  OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum_ const
+  0.32  OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum const
+  0.24  OpenMS::Deisotoper::deisotopeAndSingleCharge
+  0.24  OpenMS::FragmentIndex::reconstructModifiedSequence const
+  0.23  void ips4o::detail::insertionSort
+  0.20  OpenMS::HyperScore::computeMassAccuracy
+  0.20  void OpenMS::FragmentIndex::generatePeptidoformFragments_ const
+  0.19  OpenMS::FragmentIndex::buildImpl_
+  0.16  OpenMS::unmodifiedSequence
+  0.12  OpenMS::ProSEAlgorithm::filterLocalPeaks_
+  0.11  MzPeak::Spectrum::mz const
+  0.11  MzPeak::Spectrum::decode_ const::{lambda#1}::operator const
+  0.11  OpenMS::FragmentIonLikelihoodModel::PeakLists::assign
+  0.08  OpenMS::PeptideIndexing::ExitCodes OpenMS::PeptideIndexing::run_
+  0.08  OpenMS::FragmentIndex::sortAndBucketFragments_
+  0.07  OpenMS::FragmentIndex::buildSkipTables_::{lambda#1}::operator const
+  0.07  OpenMS::FragmentIndex::enumerate_::{lambda#1}::operator const
+  0.06  search
+  0.06  OpenMS::ACTrie::getAllHits const
+  0.06  OpenMS::ACTrie::nextHitsNoClear_ const
+  0.06  MzPeak::Data::Signals::select
+  0.06  OpenMS::SpectraReader::decode
+  0.06  OpenMS::ProSEAlgorithm::postProcessHits_ const
+  0.05  MzPeak::Util::Executor::execute
+  0.05  OpenMS::ProSEAlgorithm::applyRecalibration_ const
+  0.05  OpenMS::Residue::getMonoWeight const
+  0.05  OpenMS::FragmentIndex::sortGenerated_
+  0.05  boost::sort::blk_detail::backbone::exec
+  0.05  std::__future_base::_Async_state_impl::_M_run
+  0.04  void MzPeak::Data::Encoding::Decoder::decode const
+  0.04  OpenMS::ProSEAlgorithm::searchWithModificationAnalysis_ const
+  0.04  OpenMS::FragmentIndex::searchDifferentPrecursorRanges
+  0.04  OpenMS::ProSEAlgorithm::annotateIonPriors_ const
   0.04  OpenMS::FragmentIndex::getPeptidesInMassWindow const
-  0.04  MzPeak::Data::Signals::select
-  0.04  OpenMS::ProSEAlgorithm::postProcessHits_ const
-  0.03  OpenMS::FragmentIndex::sortGenerated_
-  0.03  OpenMS::FragmentIndex::reconstructModifiedSequence const
-  0.03  MzPeak::Util::Executor::execute
-  0.03  OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum_ const
-  0.03  OpenMS::FragmentIonLikelihoodModel::PeakLists::assign
-  0.03  OpenMS::ProSEAlgorithm::applyRecalibration_ const
-  0.03  OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum const
+  0.03  OpenMS::ProSEAlgorithm::applyPsmFDR_ const
+  0.03  OpenMS::ProSEAlgorithm::rescoreWithPercolator_
+  0.03  thm::searchWithModificationAnalysis_ const::{lambda#1}::operator const
   0.03  void OpenMS::Internal::ProSEAlgorithmHelpers::freeInParallel
-  0.03  OpenMS::unmodifiedSequence
-  0.02  OpenMS::ProSEAlgorithm::annotateIonPriors_ const
-  0.02  OpenMS::ProSEAlgorithm::preprocessSearchedSpectra_ const
-  0.02  void MzPeak::Data::Encoding::Decoder::decode const
-  0.02  OpenMS::Percolator::rescorePSMsWithScorer
-  0.02  OpenMS::ProSEAlgorithm::applyPsmFDR_ const
-  0.02  rcolator::CrossValidation::trainFoldChains::{lambda#5}::operator const
-  0.02  OpenMS::ProSEAlgorithm::buildProteinMapping_
-  0.02  OpenMS::SpectraReader::decode
-  0.02  MzPeak::Util::Parquet::row_group
-  0.02  OpenMS::ThresholdMower::filterPeakSpectrum
-  0.02  MzPeak::Util::Parquet::Impl::row_group
-  0.02  OpenMS::ProSEAlgorithm::rescoreWithPercolator_
-  0.02  std::enable_if::type ips4o::parallel::sort
-  0.02  OpenMS::MSSpectrum::selectUnchecked
-  0.02  OpenMS::FragmentIndex::matchesMotif_ const
-  0.02  OpenMS::MSSpectrum::~MSSpectrum
-  0.02  MzPeak::Util::RowGroupCache::decode_claimed_
+  0.03  MzPeak::Util::Parquet::Impl::row_group
+  0.03  MzPeak::Util::Parquet::row_group
+  0.03  OpenMS::decodeSpectrum
+  0.03  std::enable_if::type ips4o::parallel::sort
   0.02  MzPeak::Util::RowGroupCache::get
+  0.02  MzPeak::Util::RowGroupCache::decode_claimed_
+  0.02  OpenMS::ACTrie::findChildBFS_ const
   0.02  MzPeak::Util::Parquet::Impl::decode_group_
-  0.01  OpenMS::ProSEAlgorithm::localPeakDensities_
-  0.01  void std::__introsort_loop
-  0.01  MzPeak::Util::RowGroupCache::decode_ahead_locked_
-  0.01  OpenMS::decodeSpectrum
-  0.01  OpenMS::MetaInfo::setValue
-  0.01  OpenMS::FragmentIndex::getProteinOccurrences const
-  0.01  MzPeak::Util::Parquet::Impl::decode_group_::{lambda#1}::operator const
-  0.01  OpenMS::Percolator::rescorePSMs
-  0.01  MzPeak::Util::Decoders::Scalar::decode
-  0.01  OpenMS::FragmentIonLikelihoodModel::matchIons const
-  0.01  void MzPeak::Data::Encoding::Decoder::decode_with_nulls const
-  0.01  OpenMS::Percolator::rescore
-  0.01  void OpenMS::Internal::PeakContainerHelpers::selectByIndices
-  0.01  OpenMS::MetaInfo::exists const
-  0.01  OpenMS::PercolatorInfile::buildFeatureMatrix
-  0.01  void MzPeak::Util::Slice::array
-  0.01  ips4o::detail::Sorter::buildClassifier
-  0.01  OpenMS::MetaInfo::find_ const
-  0.01  OpenMS::Internal::Percolator::Scores::calcScores
-  0.01  OpenMS::Internal::Percolator::Scores::calcScoresAndQvals
-  0.01  OpenMS::MSSpectrum::sortByPosition
-  0.01  OpenMS::Percolator::rescore::{lambda#1}::operator const
-  0.01  OpenMS::Internal::ProSEAlgorithmHelpers::loadMS2Spectra
+  0.02  OpenMS::Percolator::rescorePSMsWithScorer
+  0.02  MzPeak::Util::RowGroupCache::decode_ahead_locked_
+  0.02  ips4o::detail::Sorter::buildClassifier
+  0.02  void MzPeak::Data::Encoding::Decoder::decode_with_nulls const
+  0.02  void MzPeak::Util::Slice::array
+  0.02  MzPeak::Util::Parquet::Impl::decode_group_::{lambda#1}::operator const
+  0.02  void boost::sort::pdqsort_detail::pdqsort_loop
+  0.02  OpenMS::ACTrie::follow_ const
+  0.02  OpenMS::ThresholdMower::filterPeakSpectrum
+  0.02  OpenMS::FragmentIonLikelihoodModel::matchIons const
+  0.02  OpenMS::PeptideIndexing::run
+  0.02  OpenMS::MetaInfoInterface::~MetaInfoInterface
+  0.02  OpenMS::MSSpectrum::selectUnchecked
+  0.02  OpenMS::Percolator::rescorePSMs
+  0.02  OpenMS::MSExperiment::updateRanges
+  0.02  OpenMS::MetaInfo::setValue
+  0.02  OpenMS::MSSpectrum::~MSSpectrum
+  0.02  OpenMS::MSSpectrum::updateRanges
+  0.02  OpenMS::ProSEAlgorithm::localPeakDensities_
+  0.02  OpenMS::ACTrie::addHits_ const
+  0.02  MzPeak::Util::Decoders::Scalar::decode
+  0.02  OpenMS::PercolatorInfile::buildFeatureMatrix
+  0.02  OpenMS::DataValue::clear_
+  0.02  OpenMS::Residue::validateSatelliteIon_ const
+  0.02  OpenMS::ProSEAlgorithm::preprocessSearchedSpectra_ const
 == library time by the own functions that cause it
-  0.18  kernel | OpenMS::FragmentIndex::queryPeaks::{lambda#1}::operator const < OpenMS::FragmentIndex::queryPeaks < OpenMS::FragmentIndex::searchDifferentPrecursorRanges < OpenMS::FragmentIndex::querySpectr
-  0.04  libOpenMS | OpenMS::FragmentIndex::queryPeaks < OpenMS::FragmentIndex::searchDifferentPrecursorRanges < OpenMS::FragmentIndex::querySpectrum < Algorithm::scoreSpectraAgainstIndex_ const::{lambda#1}::ope
-  0.04  libOpenMS | void OpenMS::FragmentIndex::generatePeptidoformFragments_ const < auto OpenMS::FragmentIndex::buildImpl_::{lambda#1}::operator const
+  0.10  kernel | OpenMS::FragmentIndex::queryPeaks::{lambda#1}::operator const < OpenMS::FragmentIndex::queryPeaks < OpenMS::FragmentIndex::querySpectrum < OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_ c
+  0.04  libOpenMS | OpenMS::FragmentIndex::queryPeaks < OpenMS::FragmentIndex::querySpectrum < OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_ const
+  0.04  libatomic | std::pair ips4o::detail::Sorter::partition < std::_Function_handler::_M_invoke
   0.03  libm | OpenMS::HyperScore::computeMassAccuracy
-  0.01  libstdc++ | OpenMS::FragmentIndex::enumerate_
-  0.01  libatomic | std::pair ips4o::detail::Sorter::partition < std::_Function_handler::_M_invoke
-  0.01  libparquet | MzPeak::Util::Parquet::Impl::decode_group_::{lambda#1}::operator const < MzPeak::Util::Parquet::Impl::decode_group_ < std::_Function_handler::_M_invoke < MzPeak::Util::RowGroupCache::decode_
+  0.03  libgomp | OpenMS::SpectraReader::decode
+  0.02  kernel | OpenMS::FragmentIndex::queryPeaks::{lambda#1}::operator const < OpenMS::FragmentIndex::queryPeaks < OpenMS::FragmentIndex::querySpectrum < OpenMS::ProSEAlgorithm::runCalibrationPass_ const
   0.01  libc | void OpenMS::Internal::ProSEAlgorithmHelpers::freeInParallel
-  0.01  libc | OpenMS::MSSpectrum::~MSSpectrum
-  0.01  libOpenMS | OpenMS::ProSEAlgorithm::filterLocalPeaks_ < OpenMS::ProSEAlgorithm::preprocessSpectra_
   0.01  libarrow | MzPeak::Util::Executor::Impl::array < MzPeak::Util::Executor::Impl::project < MzPeak::Util::Executor::execute < MzPeak::Data::Signals::select < MzPeak::Spectrum::decode_ const::{lambda#1}::o
+  0.01  libparquet | MzPeak::Util::Parquet::Impl::decode_group_::{lambda#1}::operator const < MzPeak::Util::Parquet::Impl::decode_group_ < std::_Function_handler::_M_invoke < MzPeak::Util::RowGroupCache::decode_
+  0.01  libOpenMS | OpenMS::ProSEAlgorithm::filterLocalPeaks_ < OpenMS::ProSEAlgorithm::preprocessSpectra_
+  0.01  libc | OpenMS::MSSpectrum::~MSSpectrum
+  0.01  libc | OpenMS::PeptideHit::~PeptideHit
+  0.01  libc | OpenMS::MetaInfoInterface::~MetaInfoInterface
+  0.01  libgomp | OpenMS::Internal::Percolator::Scores::bestInitDirection const
+  0.01  libgcc_s | OpenMS::ACTrie::findChildBFS_ const < OpenMS::ACTrie::follow_ const < OpenMS::ACTrie::nextHitsNoClear_ const < OpenMS::ACTrie::getAllHits const < search < OpenMS::PeptideIndexing::ExitCodes 
+  0.01  libOpenMS | OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_ const
+  0.01  libarrow | void MzPeak::Data::Encoding::Decoder::decode const < MzPeak::Spectrum::decode_ const::{lambda#1}::operator const < MzPeak::Spectrum::mz const
+  0.01  libarrow | MzPeak::Util::Executor::execute < MzPeak::Data::Signals::select < MzPeak::Spectrum::decode_ const::{lambda#1}::operator const < MzPeak::Spectrum::mz const
+  0.01  libc | OpenMS::DataValue::clear_
+  0.01  libarrow | void MzPeak::Util::Slice::array < void MzPeak::Data::Encoding::Decoder::decode_with_nulls const < void MzPeak::Data::Encoding::Decoder::decode const < MzPeak::Spectrum::decode_ const::{lambd
+  0.01  libOpenMS | OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum_ const < OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum const < OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_ const
+  0.01  libzstd | MzPeak::Util::Parquet::Impl::decode_group_::{lambda#1}::operator const < MzPeak::Util::Parquet::Impl::decode_group_ < std::_Function_handler::_M_invoke < MzPeak::Util::RowGroupCache::decode_
+  0.01  libOpenMS | OpenMS::FragmentIndex::enumerate_
+  0.01  libc | OpenMS::FragmentIonLikelihoodModel::PeakLists::clear
+  0.01  libc | OpenMS::FragmentIndex::querySpectrum
+  0.00  libgomp | OpenMS::PeptideIndexing::ExitCodes OpenMS::PeptideIndexing::run_
   0.00  libOpenMS | auto OpenMS::FragmentIndex::buildImpl_::{lambda#1}::operator const
-  0.00  libarrow | MzPeak::Util::Executor::execute < MzPeak::Data::Signals::select < MzPeak::Spectrum::decode_ const::{lambda#1}::operator const < MzPeak::Spectrum::mz const
-  0.00  libc | OpenMS::PeptideHit::~PeptideHit
-  0.00  libc | OpenMS::FragmentIonLikelihoodModel::PeakLists::clear
-  0.00  libOpenMS | OpenMS::FragmentIndex::enumerate_
-  0.00  kernel | void OpenMS::FragmentIndex::generateFragmentsForSeries_ const < void OpenMS::FragmentIndex::generateFragmentsLightweight_ const < auto OpenMS::FragmentIndex::buildImpl_::{lambda#1}::operator
-  0.00  libzstd | MzPeak::Util::Parquet::Impl::decode_group_::{lambda#1}::operator const < MzPeak::Util::Parquet::Impl::decode_group_ < std::_Function_handler::_M_invoke < MzPeak::Util::RowGroupCache::decode_
-  0.00  kernel | OpenMS::FragmentIndex::queryPeaks < OpenMS::FragmentIndex::searchDifferentPrecursorRanges < OpenMS::FragmentIndex::querySpectrum < Algorithm::scoreSpectraAgainstIndex_ const::{lambda#1}::ope
-  0.00  libarrow | void MzPeak::Util::Slice::array < void MzPeak::Data::Encoding::Decoder::decode_with_nulls const < void MzPeak::Data::Encoding::Decoder::decode const < MzPeak::Spectrum::decode_ const::{lambd
-  0.00  libc | OpenMS::MSSpectrum::selectUnchecked
-  0.00  libc | OpenMS::FragmentIndex::querySpectrum
-  0.00  free | OpenMS::FragmentIndex::querySpectrum < Algorithm::scoreSpectraAgainstIndex_ const::{lambda#1}::operator const
-  0.00  kernel | OpenMS::FragmentIndex::enumerate_
-  0.00  libc | OpenMS::MSSpectrum::selectUnchecked < void OpenMS::Internal::PeakContainerHelpers::selectByIndices < OpenMS::ThresholdMower::filterPeakSpectrum < OpenMS::ProSEAlgorithm::preprocessSpectra_
-  0.00  kernel | bool OpenMS::sortAndBucketBinnedFragments
-  0.00  libarrow | void MzPeak::Data::Encoding::Decoder::decode const < MzPeak::Spectrum::decode_ const::{lambda#1}::operator const < MzPeak::Spectrum::mz const
   0.00  libOpenMS | OpenMS::decodeSpectrum < OpenMS::SpectraReader::decode
-  0.00  kernel | OpenMS::MSSpectrum::~MSSpectrum
-  0.00  kernel | OpenMS::FragmentIndex::queryPeaks < OpenMS::FragmentIndex::searchDifferentPrecursorRanges < OpenMS::FragmentIndex::querySpectrum < OpenMS::ProSEAlgorithm::runCalibrationPass_ const
-  0.00  libc | OpenMS::MetaInfo::setValue
-  0.00  libc | OpenMS::DataValue::clear_
-  0.00  libc | OpenMS::MetaInfoInterface::~MetaInfoInterface
-  0.00  libm | OpenMS::FragmentIonLikelihoodModel::score const
-  0.00  libc | OpenMS::ThresholdMower::filterPeakSpectrum
-  0.00  libOpenMS | OpenMS::FragmentIndex::matchesMotif_ const < OpenMS::FragmentIndex::enumerate_
-  0.00  libgcc_s | OpenMS::FragmentIndex::enumerate_
-  0.00  kernel | void OpenMS::FragmentIndex::generateFragmentsForSeries_ const
-  0.00  kernel | auto OpenMS::FragmentIndex::buildImpl_::{lambda#1}::operator const
-  0.00  libOpenMS | OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum_ const < OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum const < OpenMS::ProSEAlgorithm::runCalibrationPass_ const
-  0.00  libgcc_s | OpenMS::FragmentIndex::enumerate_::{lambda#1}::operator const < OpenMS::FragmentIndex::enumerate_
-  0.00  libOpenMS | void MzPeak::Data::Encoding::Decoder::decode const < MzPeak::Spectrum::decode_ const::{lambda#1}::operator const < MzPeak::Spectrum::mz const
-  0.00  libparquet | MzPeak::Util::scan_key_runs < MzPeak::Util::Parquet::Impl::decode_group_ < std::_Function_handler::_M_invoke < MzPeak::Util::RowGroupCache::decode_claimed_ < MzPeak::Util::RowGroupCache::dec
-  0.00  libatomic | std::pair ips4o::detail::Sorter::partition < ips4o::detail::Sorter::parallelSortPrimary < std::_Function_handler::_M_invoke < std::enable_if::type ips4o::parallel::sort < OpenMS::FragmentInd
-  0.00  kernel | MzPeak::Spectrum::mz const
-  0.00  libparquet | MzPeak::Util::Planner::Planner < MzPeak::Util::Parquet::planner < MzPeak::Data::Signals::select < MzPeak::Spectrum::decode_ const::{lambda#1}::operator const < MzPeak::Spectrum::mz const
-  0.00  kernel | void OpenMS::Internal::ProSEAlgorithmHelpers::freeInParallel
-  0.00  libstdc++ | OpenMS::ProSEAlgorithm::buildProteinMapping_
-  0.00  libstdc++ | OpenMS::StringUtils::appendToStr < OpenMS::Internal::XMLHandler::appendUserParamValue_ < OpenMS::IdXMLFile::storeFile_::{lambda#1}::operator const
-  0.00  kernel | OpenMS::FragmentIndex::trimHits const < OpenMS::FragmentIndex::querySpectrum < Algorithm::scoreSpectraAgainstIndex_ const::{lambda#1}::operator const
-  0.00  alloc | Algorithm::scoreSpectraAgainstIndex_ const::{lambda#1}::operator const
-  0.00  libgomp | OpenMS::ProSEAlgorithm::buildProteinMapping_
-  0.00  libOpenMS | OpenMS::Internal::Percolator::Scores::countTargetsBySelection < OpenMS::Internal::Percolator::Scores::bestInitDirection const
-  0.00  libc | std::_Sp_counted_ptr_inplace::_M_dispose
-  0.00  kernel | OpenMS::FragmentIndex::trimHits const < OpenMS::FragmentIndex::querySpectrum < OpenMS::ProSEAlgorithm::runCalibrationPass_ const
-  0.00  libstdc++ | OpenMS::StringUtils::appendToStr < OpenMS::Internal::XMLHandler::appendUserParamValue_ < OpenMS::IdXMLFile::storeFile_::{lambda#1}::operator const < OpenMS::IdXMLFile::storeFile_ < OpenMS::F
-  0.00  kernel | OpenMS::ProSEAlgorithm::buildProteinMapping_
-  0.00  libOpenMS | MzPeak::Spectrum::decode_ const::{lambda#1}::operator const < MzPeak::Spectrum::mz const
-  0.00  libc | OpenMS::DataValue::clear_ < OpenMS::MetaInfo::~MetaInfo < OpenMS::MetaInfoInterface::~MetaInfoInterface < OpenMS::MSSpectrum::~MSSpectrum < void OpenMS::Internal::ProSEAlgorithmHelpers::free
-  0.00  libarrow | MzPeak::Util::Parquet::Impl::decode_group_::{lambda#1}::operator const < MzPeak::Util::Parquet::Impl::decode_group_ < std::_Function_handler::_M_invoke < MzPeak::Util::RowGroupCache::decode_
-  0.00  libc | OpenMS::ProSEAlgorithm::runCalibrationPass_ const
-  0.00  libc | MzPeak::SpectrumMetadata::~SpectrumMetadata
-  0.00  libgomp | auto OpenMS::FragmentIndex::buildImpl_::{lambda#1}::operator const
-  0.00  libOpenMS | OpenMS::FragmentIndex::reconstructModifiedResidues const < Algorithm::scoreSpectraAgainstIndex_ const::{lambda#1}::operator const
-  0.00  libc | OpenMS::MetaInfo::setValue < OpenMS::annotateTerminalFeatures
-  0.00  libOpenMS | void OpenMS::FragmentIndex::generatePeptidoformFragments_ const < auto OpenMS::FragmentIndex::buildImpl_::{lambda#1}::operator const < OpenMS::FragmentIndex::buildImpl_ < thm::searchWithModi
-  0.00  libOpenMS | MzPeak::Util::read_spectra_metadata_::{lambda#1}::operator const < std::_Function_handler::_M_invoke
-  0.00  kernel | OpenMS::FragmentIndex::buildSkipTables_::{lambda#1}::operator const
-  0.00  libc | OpenMS::ProSEAlgorithm::search const
-  0.00  libzstd | MzPeak::Util::read_metadata_table < std::optional MzPeak::Util::read_spectra_metadata_ < MzPeak::Util::read_spectra_metadata < MzPeak::Metadata::Table::read_spectrum_metadata const < std::_F
-  0.00  kernel | OpenMS::MetaInfoInterface::~MetaInfoInterface
-  0.00  libc | MzPeak::Spectra::fetch_ const < OpenMS::decodeSpectrum < OpenMS::SpectraReader::decode
-  0.00  libc | OpenMS::FragmentIndex::buildImpl_
-  0.00  libstdc++ | OpenMS::summarizeTopHits
-  0.00  libstdc++ | OpenMS::StringUtils::appendToStr < OpenMS::PeptideHit::PeakAnnotation::writePeakAnnotationsString_ < OpenMS::IdXMLFile::storeFile_::{lambda#1}::operator const
+  0.00  libstdc++ | OpenMS::FragmentIndex::enumerate_
   0.00  libc | OpenMS::PeptideIdentification::~PeptideIdentification
-  0.00  libOpenMS | OpenMS::FragmentIndex::querySpectrum < OpenMS::ProSEAlgorithm::runCalibrationPass_ const
-  0.00  free | OpenMS::Param::ParamNode::findEntryRecursive < OpenMS::Param::getEntry_ const < OpenMS::Param::getValue const < void OpenMS::SpectrumAlignment::getSpectrumAlignment const < OpenMS::ProSEAlgo
-  0.00  libOpenMS | ak::Util::Query::Result MzPeak::Util::EvalHelper::eval_predicate const < MzPeak::Util::Query::eval const < MzPeak::Util::Planner::Impl::plan_row_group < MzPeak::Util::Planner::Impl::plan < M
-  0.00  libc | MzPeak::Data::Signals::select
-  0.00  libOpenMS | void OpenMS::Internal::Percolator::parallelSort < OpenMS::Internal::Percolator::Scores::bestInitDirection const < OpenMS::Internal::Percolator::Scores::getInitDirection const < OpenMS::Inter
-  0.00  libgomp | OpenMS::SpectraReader::decode
-  0.00  libc | MzPeak::Spectrum::mz const
-  0.00  libparquet | MzPeak::Util::read_metadata_table < std::_Function_handler::_M_invoke
-  0.00  libOpenMS | OpenMS::Internal::Percolator::PosteriorEstimator::estimatePi0 < OpenMS::Internal::Percolator::Scores::checkSeparationAndSetPi0 < OpenMS::Internal::Percolator::Scores::merge < OpenMS::Interna
-  0.00  libgomp | void __gnu_parallel::parallel_sort_mwms
-  0.00  libOpenMS | void OpenMS::Internal::Percolator::parallelSort < std::_Function_handler::_M_invoke < rcolator::CrossValidation::trainFoldChains::{lambda#3}::operator const
-  0.00  libOpenMS | OpenMS::FragmentIndex::queryPeaks < OpenMS::FragmentIndex::searchDifferentPrecursorRanges < OpenMS::FragmentIndex::querySpectrum < OpenMS::ProSEAlgorithm::runCalibrationPass_ const
-  0.00  kernel | OpenMS::FragmentIndex::getProteinOccurrences const < OpenMS::ProSEAlgorithm::buildProteinMapping_ < OpenMS::ProSEAlgorithm::search const
-  0.00  libOpenMS | OpenMS::PercolatorInfile::buildFeatureMatrix < OpenMS::Percolator::buildPSMRescoreInput < OpenMS::Percolator::rescorePSMsWithScorer < OpenMS::Percolator::rescorePSMs < OpenMS::ProSEAlgorithm
+  0.00  kernel | bool OpenMS::sortAndBucketBinnedFragments
+  0.00  kernel | void OpenMS::FragmentIndex::generateFragmentsForSeries_ const < void OpenMS::FragmentIndex::generateFragmentsLightweight_ const < auto OpenMS::FragmentIndex::buildImpl_::{lambda#1}::operator
+  0.00  libc | OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_ const
+  0.00  libgomp | OpenMS::FragmentIndex::enumerate_
+  0.00  libgomp | OpenMS::IdXMLFile::storeFile_::{lambda#1}::operator const
+  0.00  kernel | void OpenMS::FragmentIndex::generateFragmentsForSeries_ const
+  0.00  libparquet | MzPeak::Util::Planner::Planner < MzPeak::Util::Parquet::planner < MzPeak::Data::Signals::select < MzPeak::Spectrum::decode_ const::{lambda#1}::operator const < MzPeak::Spectrum::mz const
+  0.00  libstdc++ | OpenMS::operator < OpenMS::AASequence::toString[abi:cxx11] const < OpenMS::ProSEAlgorithm::buildDecoyAugmentedDB_ const
+  0.00  libgomp | auto OpenMS::FragmentIndex::buildImpl_::{lambda#1}::operator const
+  0.00  kernel | OpenMS::FragmentIndex::queryPeaks < OpenMS::FragmentIndex::querySpectrum < OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_ const
+  0.00  libgcc_s | OpenMS::ACTrie::findChildBFS_ const < OpenMS::ACTrie::stepPrimary_ const < OpenMS::ACTrie::nextHitsNoClear_ const < OpenMS::ACTrie::getAllHits const < search < OpenMS::PeptideIndexing::ExitC
+  0.00  libstdc++ | OpenMS::Internal::XMLHandler::writeUserParamValue_ < OpenMS::IdXMLFile::storeFile_::{lambda#1}::operator const < std::_Function_handler::_M_invoke
+  0.00  libc | OpenMS::FragmentIndex::querySpectrum < OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_ const
+  0.00  libc | OpenMS::MetaInfo::setValue
+  0.00  libgomp | bool OpenMS::sortAndBucketBinnedFragments
+  0.00  kernel | OpenMS::FragmentIndex::enumerate_
+  0.00  kernel | MzPeak::Spectrum::mz const
+  0.00  libc | OpenMS::DataValue::clear_ < OpenMS::MetaInfo::~MetaInfo < OpenMS::MetaInfoInterface::~MetaInfoInterface < void OpenMS::Internal::ProSEAlgorithmHelpers::freeInParallel
+  0.00  free | OpenMS::FragmentIndex::querySpectrum < OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_ const
+  0.00  libatomic | std::pair ips4o::detail::Sorter::partition < ips4o::detail::Sorter::parallelSortPrimary < std::_Function_handler::_M_invoke < std::enable_if::type ips4o::parallel::sort < OpenMS::FragmentInd
+  0.00  libc | MzPeak::Spectra::fetch_ const < OpenMS::decodeSpectrum < OpenMS::SpectraReader::decode
+  0.00  libOpenMS | OpenMS::FragmentIndex::matchesMotif_ const < OpenMS::FragmentIndex::enumerate_
+  0.00  libOpenMS | void OpenMS::FragmentIndex::generatePeptidoformFragments_ const < auto OpenMS::FragmentIndex::buildImpl_::{lambda#1}::operator const
+  0.00  libc | OpenMS::ACTrie::compressTrie
+  0.00  libc | OpenMS::ProSEAlgorithm::annotatePeptideQValues
+  0.00  libgcc_s | OpenMS::FragmentIndex::enumerate_
+  0.00  libm | OpenMS::FragmentIonLikelihoodModel::score const
+  0.00  libOpenMS | OpenMS::FragmentIndex::queryPeaks < OpenMS::FragmentIndex::querySpectrum < OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_ const < OpenMS::ProSEAlgorithm::search const
+  0.00  libarrow | MzPeak::Util::Parquet::Impl::decode_group_::{lambda#1}::operator const < MzPeak::Util::Parquet::Impl::decode_group_ < std::_Function_handler::_M_invoke < MzPeak::Util::RowGroupCache::decode_
+  0.00  libOpenMS | OpenMS::Internal::Percolator::Scores::countTargetsBySelection < OpenMS::Internal::Percolator::Scores::bestInitDirection const
+  0.00  libc | OpenMS::FragmentIndex::buildImpl_
+  0.00  libc | OpenMS::MSSpectrum::selectUnchecked
+  0.00  libOpenMS | OpenMS::PeptideIndexing::ExitCodes OpenMS::PeptideIndexing::run_ < OpenMS::PeptideIndexing::run < OpenMS::ProSEAlgorithm::search const
+  0.00  libOpenMS | OpenMS::unmodifiedSequence < OpenMS::FragmentIndex::reconstructModifiedSequence const < OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_ const
+  0.00  libzstd | MzPeak::Util::scan_key_runs < MzPeak::Util::Parquet::Impl::decode_group_ < std::_Function_handler::_M_invoke < MzPeak::Util::RowGroupCache::decode_claimed_ < MzPeak::Util::RowGroupCache::dec
+  0.00  libgcc_s | OpenMS::FragmentIndex::enumerate_::{lambda#1}::operator const < OpenMS::FragmentIndex::enumerate_
+  0.00  libOpenMS | OpenMS::Residue::getMonoWeight const < OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum_ const < OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum const < OpenMS::ProSEAlg
+  0.00  kernel | OpenMS::FragmentIndex::trimHits const < OpenMS::FragmentIndex::querySpectrum < OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_ const
+  0.00  libc | OpenMS::Deisotoper::deisotopeAndSingleCharge < OpenMS::MetaInfoInterface::MetaInfoInterface
+  0.00  libc | OpenMS::Deisotoper::deisotopeAndSingleCharge
+  0.00  libOpenMS | OpenMS::ProSEAlgorithm::localFragmentEvidence_ < OpenMS::ProSEAlgorithm::postProcessHits_ const
+  0.00  libOpenMS | OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum_ const < OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum const < OpenMS::ProSEAlgorithm::runCalibrationPass_ const
+  0.00  libgomp | OpenMS::PeptideIndexing::ExitCodes OpenMS::PeptideIndexing::run_ < OpenMS::PeptideIndexing::run < OpenMS::ProSEAlgorithm::search const
+  0.00  libzstd | MzPeak::Util::read_metadata_table < std::optional MzPeak::Util::read_spectra_metadata_ < MzPeak::Util::read_spectra_metadata < MzPeak::Metadata::Table::read_spectrum_metadata const < std::_F
+  0.00  libc | MzPeak::SpectrumMetadata::~SpectrumMetadata
+  0.00  libc | std::_Sp_counted_ptr_inplace::_M_dispose
+  0.00  kernel | OpenMS::PeptideIdentification::~PeptideIdentification
+  0.00  libOpenMS | OpenMS::ACTrie::nextHitsNoClear_ const < OpenMS::ACTrie::getAllHits const < search < OpenMS::PeptideIndexing::ExitCodes OpenMS::PeptideIndexing::run_
+  0.00  libc | OpenMS::FragmentIonLikelihoodModel::PeakLists::assign
+  0.00  kernel | OpenMS::MSSpectrum::~MSSpectrum
+  0.00  libOpenMS | void std::vector::_M_range_insert < OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum_ const < OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum const < OpenMS::ProSEAlgori
+  0.00  kernel | OpenMS::unmodifiedSequence < OpenMS::FragmentIndex::reconstructModifiedSequence const < OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_ const
+  0.00  libc | OpenMS::DataValue::clear_ < OpenMS::MetaInfo::~MetaInfo < OpenMS::MetaInfoInterface::~MetaInfoInterface < OpenMS::filterHitsByScoreInParallel
+  0.00  libOpenMS | OpenMS::PeptideIndexing::ExitCodes OpenMS::PeptideIndexing::run_
+  0.00  libgomp | OpenMS::Internal::Percolator::Scores::bestInitDirection const < OpenMS::Internal::Percolator::Scores::getInitDirection const < OpenMS::Internal::Percolator::SanityCheck::getDefaultDirection 
+  0.00  libc | OpenMS::FalseDiscoveryRate::applyBasicPeptideLevel
+  0.00  libOpenMS | OpenMS::IDScoreGetterSetter::setPeptideScoresFromMap_ < OpenMS::FalseDiscoveryRate::applyBasicPeptideLevel < OpenMS::ProSEAlgorithm::annotatePeptideQValues < OpenMS::ProSEAlgorithm::rescoreW
+  0.00  libOpenMS | MzPeak::Spectrum::decode_ const::{lambda#1}::operator const < MzPeak::Spectrum::mz const
+  0.00  kernel | void OpenMS::FragmentIndex::generateFragmentsForSeries_ const < void OpenMS::FragmentIndex::generateFragmentsLightweight_ const
+  0.00  libOpenMS | OpenMS::Internal::Percolator::Scores::countTargetsBySelection < OpenMS::Internal::Percolator::Scores::countTargetsBelowFdr const < rcolator::CrossValidation::trainFoldChains::{lambda#5}::ope
 == no own frame
-  0.02  libgomp | libgomp.so.1 | gomp_thread_start < 0x153b34715b84 < 0x153b347a2ecc < [Broken backtraces]
-  0.00  alloc | libc.so.6 | 0x153b347267f4 < operator new < 0x0 < [Broken backtraces]
-  0.00  libc | libc.so.6 | 0x0 < [Broken backtraces]
-  0.00  alloc | libc.so.6 | 0x153b347267f4 < operator new < 0x41 < [Broken backtraces]
-  0.00  libc | libc.so.6 | 0x153b1ebe2f60 < [Broken backtraces]
-  0.00  alloc | libc.so.6 | 0x153b347267f4 < operator new < 0xc < [Broken backtraces]
-  0.00  alloc | libc.so.6 | 0x153b34724b70 < 0x153b347267f4 < operator new < 0x810
-  0.00  alloc | libc.so.6 | 0x153b347267f4 < operator new < 0x7f < [Broken backtraces]
-  0.00  alloc | libc.so.6 | operator new < 0xb0 < [Broken backtraces]
-  0.00  ld-linux-x86-64 | ld-linux-x86-64.so.2 | 0x0 < [Broken backtraces]
-  0.00  alloc | libc.so.6 | 0x153b347267f4 < operator new < 0x1 < [Broken backtraces]
-  0.00  kernel | [kernel.kallsyms] | 0xffffffff8261ee8e < 0xffffffff8261f3e3 < 0xffffffff83176f8c < 0xffffffff8320012b
-  0.00  alloc | libc.so.6 | 0x153b347267f4 < operator new < 0x6 < [Broken backtraces]
-  0.00  alloc | libc.so.6 | 0x153b347267f4 < operator new < 0x7 < [Broken backtraces]
-  0.00  alloc | libc.so.6 | operator new < 0x40 < [Broken backtraces]
-  0.00  alloc | libc.so.6 | operator new < 0x30 < [Broken backtraces]
-  0.00  alloc | libc.so.6 | 0x153b34722e0b < 0x153b34724b70 < 0x153b347267f4 < operator new
-  0.00  alloc | libc.so.6 | 0x153b347252b5 < 0x153b347267f4 < operator new < 0x0
-  0.00  libc | libc.so.6 | 0xa < [Broken backtraces]
-  0.00  alloc | libc.so.6 | 0x153b347267f4 < operator new < 0x8 < [Broken backtraces]
-  0.00  kernel | [kernel.kallsyms] | 0xffffffff82605d06 < 0xffffffff82477b61 < 0xffffffff8317af37 < 0xffffffff83200e46
-  0.00  alloc | libc.so.6 | 0x153b347267f4 < operator new < 0xa < [Broken backtraces]
-  0.00  alloc | libc.so.6 | 0x153b347267f4 < operator new < 0xbc < [Broken backtraces]
+  0.43  libgomp | libgomp.so.1 | gomp_thread_start < 0x149d743a8b84 < 0x149d74435ecc < [Broken backtraces]
+  0.01  libc | libc.so.6 | 0x0 < [Broken backtraces]
+  0.01  ld-linux-x86-64 | ld-linux-x86-64.so.2 | 0x0 < [Broken backtraces]
+  0.00  alloc | libc.so.6 | 0x149d743b97f4 < operator new < 0x7f < [Broken backtraces]
+  0.00  ld-linux-x86-64 | ld-linux-x86-64.so.2 | 0x403202b4645b804c < [Broken backtraces]
+  0.00  alloc | libc.so.6 | 0x149d743b97f4 < operator new < 0x1 < [Broken backtraces]
+  0.00  alloc | libc.so.6 | operator new < 0x18 < [Broken backtraces]
+  0.00  alloc | libc.so.6 | operator new < 0x4 < [Broken backtraces]
+  0.00  alloc | libc.so.6 | 0x149d743b97f4 < operator new < 0x41 < [Broken backtraces]
+  0.00  alloc | libc.so.6 | 0x149d743b97f4 < operator new < 0x57 < [Broken backtraces]
   0.00  alloc | libc.so.6 | operator new < 0x20 < [Broken backtraces]
-  0.00  alloc | libc.so.6 | operator new < 0x38 < [Broken backtraces]
+  0.00  alloc | libc.so.6 | 0x149d743b97f4 < operator new < 0xa < [Broken backtraces]
+  0.00  alloc | libc.so.6 | operator new < 0x40 < [Broken backtraces]
+  0.00  alloc | libc.so.6 | operator new < 0xb0 < [Broken backtraces]
+  0.00  alloc | libc.so.6 | operator new < 0x80 < [Broken backtraces]
+  0.00  alloc | libc.so.6 | 0x149d743b82b5 < 0x149d743b97f4 < operator new < 0x2
+  0.00  alloc | libc.so.6 | 0x149d743b97f4 < operator new < 0x1ff < [Broken backtraces]
+  0.00  libc | libc.so.6 | 0x149d743b751a < 0x149d743ba101 < 0x149d743a8975 < 0x149d74435ecc
+  0.00  alloc | libc.so.6 | operator new < 0xc8 < [Broken backtraces]
+  0.00  libc | libc.so.6 | 0x149d743b7b70 < 0x149d743b97f4 < 0x149d74391295 < 0x149d743a1604
+  0.00  alloc | libc.so.6 | 0x149d743b97f4 < operator new < 0x7ff < [Broken backtraces]
+  0.00  alloc | libc.so.6 | operator new < 0x88 < [Broken backtraces]
+  0.00  alloc | libc.so.6 | 0x149d743b97f4 < operator new < 0x8 < [Broken backtraces]
+  0.00  alloc | libc.so.6 | operator new < 0x78 < [Broken backtraces]
+  0.00  alloc | libc.so.6 | 0x149d743b82b5 < 0x149d743b97f4 < operator new < 0x1

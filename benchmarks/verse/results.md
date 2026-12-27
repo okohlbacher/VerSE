@@ -339,7 +339,7 @@ Database with every 4th protein of the study, no mass calibration, 96 threads. T
 | open_x | 8.8 | speedup, astrocyte run, search open |
 | ident_files | 8,517 | result files compared (Table S2) |
 | ident_same | 8,517 | of these, identical |
-| prof_cpu | 90 | CPU samples in the counting of shared fragments (%), build of VerSE with the counting function of ProSE |
+| prof_cpu | 85 | CPU samples in the counting of shared fragments (%), ProSE |
 | h100_busy | 58 | busy CPU cores in the search phase, H100 machine |
 | h100_gpu | 44 | load of the GPU in the search phase, H100 machine (%) |
 | h200_gpu | 61 | the same, H200 machine (%) |

@@ -193,7 +193,7 @@ def make(raw, out):
                         ["trace_deisotoping_percent", m, f"{share:.2f}", "the same; share of the CPU samples of the search phase in OpenMS::Deisotoper and OpenMS::markEnvelopeStarts"]]
         for path in sorted(glob.glob(os.path.join(base, "**", "cpu-samples.txt"), recursive=True)):
             if m := re.search(r"([\d.]+)  OpenMS::FragmentIndex::queryPeaks::", open(path, encoding="utf-8").read()):
-                profile.append(["cpu_samples_counting_percent", "", m[1], "share of the CPU samples in the loop of OpenMS::FragmentIndex::queryPeaks that counts shared fragments; 6 runs, 32 threads, build of VerSE with the counting function of ProSE"])
+                profile.append(["cpu_samples_counting_percent", "", m[1], "share of the CPU samples in the loop of OpenMS::FragmentIndex::queryPeaks that counts shared fragments; 6 runs, 32 threads, ProSE"])
     table("profiles", "Figure 3 and section What Limits the Speed: values from the profiles. Times in s from the start of the program.\nThe search phase lasts from the first to the last batch on the GPU.", ["quantity", "machine", "value", "note"], profile)
     return problems
 
