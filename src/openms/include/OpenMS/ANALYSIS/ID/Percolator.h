@@ -340,6 +340,11 @@ namespace OpenMS
       get their PIN values, as in rescorePSMs()) and calls train() on all of them (subsetting, e.g. to a training cap,
       is the caller's). The PSMs are not changed otherwise.
 
+      @param[in,out] peptide_ids Target and decoy PSMs, as for rescorePSMs()
+      @param[in] feature_set PIN feature columns, as for rescorePSMs()
+      @param[in] enzyme Enzyme name used for the enzN/enzC/enzInt features
+      @param[in] min_charge Lowest charge of the charge{N} one-hot features
+      @param[in] max_charge Highest charge of the charge{N} one-hot features
       @param[out] rows If not nullptr: the feature rows the model was trained on, for scorePSMs() with these PSMs as
                        its reference, which then does not build them again (500,000 PSMs: 0.1 s). Left without rows if
                        a PSM carried a PIN column as a meta value: this call set it to its PIN value, so the rows of
@@ -365,6 +370,14 @@ namespace OpenMS
       by @p score_type). Every hit with all features is scored: no target-decoy competition among @p peptide_ids.
       @p reference_ids is not changed.
 
+      @param[in,out] peptide_ids The PSMs to rescore
+      @param[in] model The model of trainPSMs()
+      @param[in] reference_ids The PSMs whose scale the scores are put on
+      @param[in] feature_set PIN feature columns, as for rescorePSMs()
+      @param[in] enzyme Enzyme name used for the enzN/enzC/enzInt features
+      @param[in] min_charge Lowest charge of the charge{N} one-hot features
+      @param[in] max_charge Highest charge of the charge{N} one-hot features
+      @param[in] score_type New main score: "q-value", "pep" or "svm"
       @param[in] reference_rows The feature rows of @p reference_ids, as trainPSMs() of this object gave them for these
                                 PSMs with the same @p feature_set, @p enzyme and charges, the PSMs unchanged since.
                                 nullptr or without rows: they are built here.

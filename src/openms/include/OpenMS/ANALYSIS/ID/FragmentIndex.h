@@ -815,6 +815,9 @@ namespace OpenMS
 
     /// ProSEResources::databaseParts() with the parameters set and the GPU with the most free memory (Metal, whose memory is
     /// that of the host: with the fragment index that the device builds)
+    /// @param[in] largest_part The size of the search of the largest of n parts (ProSEResources::databaseParts())
+    /// @param[in] memory_whole Main memory left for the index of the whole database
+    /// @param[in] memory_parts Main memory left for the index of a part
     /// @param[out] index_memory ProSEResources::indexMemory() of the whole database, on the GPU if that holds it
     /// @param[out] by_total If given: a closed search that needs at most a quarter of the total memory of the largest GPU
     ///             is decided to be one part without asking for the free memory, which takes a GPU context (0.15 to 1 s),
@@ -1439,6 +1442,7 @@ private:
      * @param[out] sms Accumulated candidate matches; SpectrumMatch::realized_length_ and subset_bitmask_
      *             name the realized peptidoform.
      * @param[in]  with_electron_ions Also count matches to the c and z+1 ions of ions:electron_ions
+     * @param[in]  tolerances The precursor and fragment tolerances of the query
      */
     void querySpectrumPeptideMasses_(const MSSpectrum& spectrum,
                                      const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
