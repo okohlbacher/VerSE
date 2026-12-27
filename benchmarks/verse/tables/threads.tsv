@@ -1,0 +1,16 @@
+# Table S8: programs that run on the CPU only, with different numbers of threads on machines with the same processors; HLA class II runs (search hla2).
+cpu	input	runs	program	threads	mass_calibration	repeat	wall_s	cpu_time_s	peak_memory_GiB
+2 × AMD EPYC 7543	mzPeak	90	ProSE	16	false	1	3474.83	54826	121.600
+2 × AMD EPYC 7543	mzPeak	90	ProSE	32	false	1	2945.26	92167	121.166
+2 × AMD EPYC 7543	mzPeak	90	ProSE	64	false	1	2784.60	170187	123.327
+2 × AMD EPYC 7543	mzPeak	90	ProSE	64	false	2	2735.44	167511	123.388
+2 × AMD EPYC 7543	mzPeak	90	ProSE	16	true	1	4221.37	66162	121.588
+2 × AMD EPYC 7543	mzPeak	90	ProSE	32	true	1	3821.01	118511	121.295
+2 × AMD EPYC 7543	mzPeak	90	ProSE	64	true	1	3252.62	197049	123.030
+2 × AMD EPYC 7543	mzPeak	90	ProSE	64	true	2	3306.08	199786	123.098
+2 × AMD EPYC 9555	mzML	353	ProSE	96	false	1	2911.81	255414	138.979
+2 × AMD EPYC 9555	mzML	353	ProSE	192	false	1	2709.96	423669	146.392
+2 × AMD EPYC 9555	mzML	353	ProSE	96	true	1	3258.29	279273	138.982
+2 × AMD EPYC 9555	mzML	353	ProSE	192	true	1	3118.28	480763	146.642
+2 × AMD EPYC 9555	mzML	353	Sage	96	false	1	971.95	50434	308.330
+2 × AMD EPYC 9555	mzML	353	Sage	192	false	1	780.04	60162	322.529

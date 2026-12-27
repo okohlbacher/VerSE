@@ -1,0 +1,13 @@
+# Tables S4 (other programs) and S8, Methods S1: searches of the HLA class II runs (mzML). ProSE and VerSE with the usual number of threads: wall_times_hla2.tsv.
+# MSFragger: wall_s includes Percolator (percolator_s). search_step_s: search step in the log of Sage, for the choice of bucket_size with 3 runs (set sage_test).
+machine	program	dataset	runs	threads	mass_calibration	bucket_size	wall_s	percolator_s	search_step_s	cpu_time_s	peak_memory_GiB
+H200	ProSE	hla2	353	192	false		2709.96			423669	146.392
+H200	ProSE	hla2	353	192	true		3118.28			480763	146.642
+H200	Sage 0.14.7	hla2	353	192	false	4194304	780.04		65.687	60162	322.529
+H200	Sage 0.14.7	hla2	353	96	false	4194304	971.95		117.577	50434	308.330
+H200	MSFragger 4.5	hla2	353	96	false		2146.07	35.60		63787	371.090
+2 × EPYC 7443	Sage 0.14.7	sage_test	3	32	false	8192	691.69		221.906	10192	280.948
+2 × EPYC 7443	Sage 0.14.7	sage_test	3	32	false	65536	598.40		43.701	4672	292.160
+2 × EPYC 7443	Sage 0.14.7	sage_test	3	32	false	262144	556.08		18.382	3881	277.178
+2 × EPYC 7543	Sage 0.14.7	sage_test	3	32	false	1048576	593.38		10.408	3210	299.976
+2 × EPYC 7543	Sage 0.14.7	sage_test	3	32	false	4194304	566.73		9.694	3185	288.549

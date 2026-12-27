@@ -1,0 +1,24 @@
+{
+  "common": [
+    "-Search:enzyme", "Trypsin/P", "-Search:peptide:missed_cleavages", "2",
+    "-Search:modifications:fixed", "Carbamidomethyl (C)", "-Search:modifications:variable_max_per_peptide", "3",
+    "-Search:precursor:mass_tolerance_lower", "20", "-Search:precursor:mass_tolerance_upper", "20",
+    "-Search:precursor:isotope_error_min", "-1", "-Search:precursor:isotope_error_max", "0",
+    "-Search:precursor:min_charge", "2", "-Search:precursor:max_charge", "5",
+    "-Search:fragment:mass_tolerance", "20", "-Search:fragment:mass_tolerance_unit", "ppm",
+    "-Search:FDR:PSM", "0.01", "-Search:FDR:protein", "0"
+  ],
+  "tryptic": ["-Search:modifications:variable", "Oxidation (M)", "Acetyl (Protein N-term)"],
+  "phospho": ["-Search:modifications:variable", "Oxidation (M)", "Acetyl (Protein N-term)", "Phospho (S)", "Phospho (T)", "Phospho (Y)"],
+  "semi": ["-Search:peptide:enzyme_specificity", "semi", "-Search:modifications:variable", "Oxidation (M)", "Acetyl (Protein N-term)"],
+  "semi-phospho": ["-Search:peptide:enzyme_specificity", "semi", "-Search:modifications:variable", "Oxidation (M)", "Acetyl (Protein N-term)", "Phospho (S)", "Phospho (T)", "Phospho (Y)"],
+  "hla1": ["-Search:peptide:enzyme_specificity", "none", "-Search:peptide:min_size", "8", "-Search:peptide:max_size", "12",
+           "-Search:precursor:min_charge", "1", "-Search:precursor:max_charge", "3", "-Search:modifications:variable", "Oxidation (M)"],
+  "hla1-phospho": ["-Search:peptide:enzyme_specificity", "none", "-Search:peptide:min_size", "8", "-Search:peptide:max_size", "12",
+                   "-Search:precursor:min_charge", "1", "-Search:precursor:max_charge", "3",
+                   "-Search:modifications:variable", "Oxidation (M)", "Phospho (S)", "Phospho (T)", "Phospho (Y)"],
+  "hla2": ["-Search:peptide:enzyme_specificity", "none", "-Search:peptide:min_size", "8", "-Search:peptide:max_size", "25",
+           "-Search:modifications:variable", "Oxidation (M)"],
+  "open": ["-Search:precursor:mass_tolerance_unit", "Da", "-Search:precursor:mass_tolerance_lower", "150", "-Search:precursor:mass_tolerance_upper", "500",
+           "-Search:precursor:isotope_error_min", "0", "-Search:modifications:variable", "Oxidation (M)"]
+}

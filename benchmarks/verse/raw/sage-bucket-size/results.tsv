@@ -1,0 +1,7 @@
+# Choice of bucket_size of Sage with three runs, 32 threads, on two machines without a GPU: Methods S1.
+record	program	build	machine	node	date	search	dataset	runs	input	database	mass_calibration	threads	setting	repeat	exit_code	wall_s	user_s	sys_s	max_rss_kB
+Sage-hla2-3runs-cal-off-bucket_size-8192-32threads-1	Sage	0.14.7	2 × EPYC 7443	cpunode1	2026-12-24	hla2	sage_test	3	mzML	human-swissprot.fasta	false	32	bucket_size 8192	1	0	691.69	9861.28	330.51	294595692
+Sage-hla2-3runs-cal-off-bucket_size-65536-32threads-1	Sage	0.14.7	2 × EPYC 7443	cpunode1	2026-12-24	hla2	sage_test	3	mzML	human-swissprot.fasta	false	32	bucket_size 65536	1	0	598.40	4331.00	341.21	306351584
+Sage-hla2-3runs-cal-off-bucket_size-262144-32threads-1	Sage	0.14.7	2 × EPYC 7443	cpunode1	2026-12-24	hla2	sage_test	3	mzML	human-swissprot.fasta	false	32	bucket_size 262144	1	0	556.08	3549.68	331.28	290642496
+Sage-hla2-3runs-cal-off-bucket_size-1048576-32threads-1	Sage	0.14.7	2 × EPYC 7543	cpunode2	2026-12-24	hla2	sage_test	3	mzML	human-swissprot.fasta	false	32	bucket_size 1048576	1	0	593.38	2836.66	373.16	314548036
+Sage-hla2-3runs-cal-off-bucket_size-4194304-32threads-1	Sage	0.14.7	2 × EPYC 7543	cpunode2	2026-12-24	hla2	sage_test	3	mzML	human-swissprot.fasta	false	32	bucket_size 4194304	1	0	566.73	2831.75	353.71	302565984

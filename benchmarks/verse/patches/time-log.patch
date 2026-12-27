@@ -1,0 +1,496 @@
+VerSE with a time log: applies to version verse-v1.0.0 (git apply time-log.patch). If VERSE_TIME_LOG=FILE is set, a search writes the times at which each run
+and each batch enters and leaves the steps, and the CPU time of the process every 0.05 s. scripts/reduce_time_log.py explains the columns.
+
+diff --git a/src/openms/source/ANALYSIS/ID/FragmentIndex.cpp b/src/openms/source/ANALYSIS/ID/FragmentIndex.cpp
+index 704e128cb3..251ee397da 100644
+--- a/src/openms/source/ANALYSIS/ID/FragmentIndex.cpp
++++ b/src/openms/source/ANALYSIS/ID/FragmentIndex.cpp
+@@ -9,6 +9,7 @@
+ #include <OpenMS/ANALYSIS/ID/FragmentIndex.h>
+ #include <OpenMS/ANALYSIS/ID/VERSE/VerSEResources.h>
+ #include "../../DATASTRUCTURES/RegularExpressionInternal.h"
++#include "VERSE/TimeLog.h"
+ #include <OpenMS/CHEMISTRY/AAIndex.h>
+ #include <OpenMS/CHEMISTRY/AASequence.h>
+ #include <OpenMS/CHEMISTRY/DigestionEnzyme.h>
+@@ -88,6 +89,7 @@
+   #include <sys/mman.h> // madvise (releasePagesInParallel, adviseHugePages)
+   #include <unistd.h>
+ #endif
++#include <sys/resource.h> // getrusage (time log)
+ #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+   #include <intrin.h> // _mm_prefetch (queryPeaks)
+ #endif
+@@ -98,6 +100,89 @@ using namespace std;
+ 
+ namespace OpenMS
+ {
++  // The time log (VERSE/TimeLog.h)
++  thread_local long pg_file = -1;
++  thread_local long pg_batch = -1;
++  namespace
++  {
++    class TimeLog
++    {
++    public:
++      TimeLog()
++      {
++        const char* name = std::getenv("VERSE_TIME_LOG");
++        if (name == nullptr || *name == 0) return;
++        out_ = std::fopen(name, "w");
++        if (out_ == nullptr) return;
++        std::setvbuf(out_, buffer_, _IOFBF, sizeof(buffer_));
++        ticks_ = std::thread([this]()
++        {
++          std::unique_lock<std::mutex> lock(tick_mutex_);
++          for (auto next = start_; !ended_; stop_.wait_until(lock, next, [this]() { return ended_; }))
++          {
++            tick_();
++            next = std::max(next, std::chrono::steady_clock::now() - std::chrono::milliseconds(50)) + std::chrono::milliseconds(50);
++          }
++        });
++      }
++      bool on() const { return out_ != nullptr; }
++      double now() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count(); }
++      void line(const double t, const char* what, const long file, const long batch)
++      {
++        const std::lock_guard<std::mutex> lock(mutex_);
++        std::fprintf(out_, "%.5f\t%s\t%ld\t-1\t-1\t-1\t%ld\n", t, what, file, batch);
++      }
++      /// A last tick, and the log to its file
++      void end()
++      {
++        {
++          const std::lock_guard<std::mutex> lock(tick_mutex_);
++          ended_ = true;
++        }
++        stop_.notify_all();
++        if (ticks_.joinable()) ticks_.join();
++        tick_();
++        const std::lock_guard<std::mutex> lock(mutex_);
++        std::fflush(out_);
++      }
++    private:
++      void tick_()
++      {
++        const double t = now();
++        rusage u;
++        getrusage(RUSAGE_SELF, &u); // (walks over all threads of the process: not under mutex_)
++        const auto seconds = [](const timeval& v) { return double(v.tv_sec) + 1e-6 * double(v.tv_usec); };
++        const std::lock_guard<std::mutex> lock(mutex_);
++        std::fprintf(out_, "%.5f\ttick\t-1\t%.4f\t%.4f\t%ld\t-1\n", t, seconds(u.ru_utime), seconds(u.ru_stime), long(u.ru_minflt));
++      }
++      const std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
++      std::FILE* out_ = nullptr;
++      char buffer_[1 << 20]; // (glibc ignores the size without a buffer)
++      std::mutex mutex_; ///< of out_
++      std::mutex tick_mutex_; ///< of ended_
++      std::condition_variable stop_;
++      bool ended_ = false;
++      std::thread ticks_;
++    };
++    TimeLog& timeLog()
++    {
++      static TimeLog& log = *new TimeLog; // (never destroyed: threads may still log at the end of the process, which writes what is left)
++      return log;
++    }
++  }
++  bool pgTraceOn() { return timeLog().on(); }
++  double pgTraceNow() { return timeLog().now(); }
++  void pgTrace(const char* what, long file, long batch)
++  {
++    TimeLog& log = timeLog();
++    if (!log.on()) return;
++    log.line(log.now(), what, file, batch);
++    if (std::strcmp(what, "run_out") == 0) log.end();
++  }
++  void pgTraceGPU(double seconds, const char* what)
++  {
++    if (pgTraceOn()) timeLog().line(seconds, what, pg_file, pg_batch);
++  }
+ 
+   // Static member definitions
+   std::array<double, 128> FragmentIndex::residue_mass_table_{};
+@@ -7251,6 +7336,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
+     // then waits for the oldest and unpacks it (ponytail: in this order, so a slower device holds up a query on unequal ones)
+     // and gives it to batch_done.
+     std::vector<Batch> batches(2 * gpu.devices.size()); // batch k in batches[k % size]
++    const int pg_main = batch_done ? 1 : 0; // (time log) 0: the calibration pass, names with a "c" before them
+     Size launched = 0, counted = 0;
+     // Shared, once the host index is ready: the other threads of this thread's cores search spectra of the query from the
+     // heavy end while it stages a batch, and wherever it would wait for the devices it searches a block with them instead
+@@ -7269,8 +7355,14 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
+       const std::vector<Batch>& batches;
+       Size& launched;
+       Size& counted;
++      const char* pg_out; // (time log)
+       bool entered = true;
+-      void leave() { if (std::exchange(entered, false)) slots.leave(); }
++      void leave()
++      {
++        if (!std::exchange(entered, false)) return;
++        slots.leave();
++        pgTrace(pg_out, pg_file);
++      }
+       ~InFlight()
+       {
+         for (; counted < launched; ++counted)
+@@ -7284,7 +7376,8 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
+         }
+         leave();
+       }
+-    } in_flight {gpu.slots, batches, launched, counted};
++    } in_flight {gpu.slots, batches, launched, counted, &"cgpu_out"[pg_main]};
++    pgTrace(&"cgpu_in"[pg_main], pg_file);
+     for (Size next = 0; ;) // the first spectrum not in a batch
+     {
+       while (next < num_spectra && launched - counted < batches.size())
+@@ -7301,7 +7394,11 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
+         Batch& b = batches[(launched - 1) % batches.size()];
+         prepare(b, next);
+         next = b.end;
+-        const auto fill = [&]() { if (stage(b)) launch(b); };
++        const auto fill = [&]()
++        {
++          if (stage(b)) launch(b);
++          if (b.at == Batch::At::Launched) pgTrace(&"cb_sent"[pg_main], pg_file, long(b.number));
++        };
+         if (host_ready()) shared->cores(fill);
+         else fill();
+       }
+@@ -7316,7 +7413,9 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
+       {
+         continue; // (the devices count: a round of the cores, then another batch if a slot is free)
+       }
++      pg_batch = long(b.number); // (for the lines of the GPU's clock, which finish() writes)
+       b.at = count(b) ? Batch::At::Counted : Batch::At::LeftToCpu;
++      pgTrace(&"cb_back"[pg_main], pg_file, long(b.number));
+       if (b.at == Batch::At::Counted)
+       {
+         b.slot.device->failed_batches = 0;
+diff --git a/src/openms/source/ANALYSIS/ID/GPU/FragmentCounter.cu b/src/openms/source/ANALYSIS/ID/GPU/FragmentCounter.cu
+index 7e478c8390..adff4dfcec 100644
+--- a/src/openms/source/ANALYSIS/ID/GPU/FragmentCounter.cu
++++ b/src/openms/source/ANALYSIS/ID/GPU/FragmentCounter.cu
+@@ -3,6 +3,7 @@
+ 
+ #include "FragmentCounter.h"
+ #include "FragmentCounterCommon.h"
++#include "../VERSE/TimeLog.h"
+ 
+ #include <cudaTypedefs.h> // PFN_cu... (with their versions: CUDA 13 has no others)
+ #include <cuda_runtime.h>
+@@ -2036,6 +2037,7 @@ namespace OpenMS::Internal::GPU
+       /// Its selections, of a higher priority than the counting: their blocks go ahead of those of the batches counted beside them
+       cudaStream_t selection = nullptr;
+       cudaEvent_t counted = nullptr, selected = nullptr;
++      cudaEvent_t pg_begin = nullptr; ///< (time log) the batch is uploaded, its counting may start
+       /// The pairs jobs [0, num_dense) are those of the queries with more windows than the shared memory holds (the DENSE
+       /// kernel). Of the others, the next num_large are those of the spectra with the most windows, counted in a launch of
+       /// their own (0: one launch); the rest have up to small_windows windows
+@@ -2047,6 +2049,8 @@ namespace OpenMS::Internal::GPU
+       std::vector<uint32_t> query_places, key_start; ///< selectKernel(), KeyPlaces::start
+     };
+     Slot slots[2 * MAX_LANES];
++    cudaEvent_t pg_zero = nullptr; ///< (time log) nullptr: off
++    double pg_zero_at = 0;         ///< the time of the host at pg_zero
+     uint32_t lanes = 1;
+     /// One launch() at a time per device (the shared memory of a kernel is set before its launch), of all counters
+     static inline std::mutex launching[64];
+@@ -2098,9 +2102,10 @@ namespace OpenMS::Internal::GPU
+     {
+       for (Slot& s : slots)
+       {
+-        for (cudaEvent_t event : {s.counted, s.selected}) if (event != nullptr) cudaEventDestroy(event);
++        for (cudaEvent_t event : {s.counted, s.selected, s.pg_begin}) if (event != nullptr) cudaEventDestroy(event);
+         for (cudaStream_t stream : {s.stream, s.selection}) if (stream != nullptr) cudaStreamDestroy(stream);
+       }
++      if (pg_zero != nullptr) cudaEventDestroy(pg_zero);
+     }
+ 
+     /// The most windows of a query that fit the shared memory of a block of the counting kernel
+@@ -2868,7 +2873,15 @@ namespace OpenMS::Internal::GPU
+       check(cudaStreamCreateWithPriority(&s.selection, cudaStreamNonBlocking, greatest), "stream");
+       check(cudaEventCreateWithFlags(&s.counted, cudaEventDisableTiming), "event");
+       // (finish() waits for it: asleep, not spinning on a core that the preparation of the next spectra can use)
+-      check(cudaEventCreateWithFlags(&s.selected, cudaEventDisableTiming | cudaEventBlockingSync), "event");
++      check(cudaEventCreateWithFlags(&s.selected, (pgTraceOn() ? 0u : unsigned(cudaEventDisableTiming)) | cudaEventBlockingSync), "event");
++      if (pgTraceOn()) check(cudaEventCreate(&s.pg_begin), "event");
++    }
++    if (pgTraceOn()) // the clock of the device against that of the host
++    {
++      check(cudaEventCreate(&d.pg_zero), "event");
++      check(cudaEventRecord(d.pg_zero, d.slots[0].stream), "event");
++      check(cudaEventSynchronize(d.pg_zero), "event");
++      d.pg_zero_at = pgTraceNow();
+     }
+   }
+ 
+@@ -3032,6 +3045,7 @@ namespace OpenMS::Internal::GPU
+       const size_t select_bytes = selectSharedBytes(s.top_n);
+       check(cudaFuncSetAttribute(selectKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(select_bytes)), "too many candidates per spectrum for the shared memory");
+ 
++      if (s.pg_begin != nullptr) check(cudaEventRecord(s.pg_begin, s.stream), "event"); // (after the upload)
+       check(cudaMemsetAsync(places.count, 0, num_places * sizeof(uint32_t), s.stream), "memset");
+       check(cudaMemsetAsync(error, 0, sizeof(uint32_t), s.stream), "memset");
+       const char* inputs = s.device.data;
+@@ -3120,6 +3134,17 @@ namespace OpenMS::Internal::GPU
+         return none;
+       }
+       check(cudaEventSynchronize(s.selected), "fragment counting");
++      if (d.pg_zero != nullptr)
++      {
++        const auto pg_at = [&d](cudaEvent_t event, const char* what)
++        {
++          float ms = 0;
++          if (cudaEventElapsedTime(&ms, d.pg_zero, event) == cudaSuccess) pgTraceGPU(d.pg_zero_at + 1e-3 * double(ms), what);
++          else cudaGetLastError(); // (not to be reported by a later check of this thread)
++        };
++        pg_at(s.pg_begin, "g_begin");
++        pg_at(s.selected, "g_done");
++      }
+       const std::lock_guard<std::mutex> counted(d.counting);
+       const uint32_t errors = *s.host_error.data;
+       const bool injected = s.num_index_jobs > 0 && d.index_fault_every > 0 && ++d.index_batches % d.index_fault_every == 0;
+diff --git a/src/openms/source/ANALYSIS/ID/VERSE/TimeLog.h b/src/openms/source/ANALYSIS/ID/VERSE/TimeLog.h
+new file mode 100644
+index 0000000000..208fb1ffed
+--- /dev/null
++++ b/src/openms/source/ANALYSIS/ID/VERSE/TimeLog.h
+@@ -0,0 +1,22 @@
++// Copyright (c) 2002-present, OpenMS Inc. -- EKU Tuebingen, ETH Zurich, and FU Berlin
++// SPDX-License-Identifier: BSD-3-Clause
++
++// Time log of a search (benchmarks/verse, Figure 3); not part of the released program. VERSE_TIME_LOG=FILE (on a local disk) names
++// the log; without it nothing is written, no thread runs and the CUDA events keep their flags.
++// A line (tab separated): seconds since the start, event, input file (its place in -in; -1: the whole run), CPU user s, CPU
++// system s, page faults, batch (else -1). CPU time and page faults of the process are in the lines of the event "tick" (every
++// 50 ms), -1 in all others. The lines are not sorted by time (those of the GPU's clock are written once the batch is back).
++// Defined in FragmentIndex.cpp. Included by a CUDA source (C++17), too.
++
++#pragma once
++
++namespace OpenMS
++{
++  extern thread_local long pg_file;  ///< the input file that this thread works on (-1: none)
++  extern thread_local long pg_batch; ///< the batch that this thread waits for (pgTraceGPU())
++
++  __attribute__((visibility("default"))) void pgTrace(const char* what, long file, long batch = -1); // (also for the tool; "run_out" ends the ticks)
++  bool pgTraceOn();
++  double pgTraceNow();
++  void pgTraceGPU(double seconds, const char* what); ///< of pg_file and pg_batch, at a time of the GPU's clock
++}
+diff --git a/src/openms/source/ANALYSIS/ID/VERSE/VerSEAlgorithm.cpp b/src/openms/source/ANALYSIS/ID/VERSE/VerSEAlgorithm.cpp
+index eb30cd9426..5f04bcdc6c 100644
+--- a/src/openms/source/ANALYSIS/ID/VERSE/VerSEAlgorithm.cpp
++++ b/src/openms/source/ANALYSIS/ID/VERSE/VerSEAlgorithm.cpp
+@@ -1344,7 +1344,12 @@ namespace OpenMS
+       evidence_spectra = std::move(in_parts->evidence_spectra);
+       query_spectra = std::move(in_parts->query_spectra);
+     }
+-    else { preprocessSearchedSpectra_(spectra, "", ion_evidence, evidence_ptr, query_ptr, &peak_charges); }
++    else
++    {
++      pgTrace("prep_in", pg_file);
++      preprocessSearchedSpectra_(spectra, "", ion_evidence, evidence_ptr, query_ptr, &peak_charges);
++      pgTrace("prep_out", pg_file);
++    }
+     endProgress();
+     if (context_ready_) { context_ready_(); }
+ 
+@@ -1400,6 +1405,7 @@ namespace OpenMS
+     if (calibration_enabled_ && !open_search)
+     {
+       startProgress(0, 1, "Running calibration pass...");
++      pgTrace("cal_in", pg_file);
+       StopWatch sw_cal; sw_cal.start();
+       {
+         OnScopeExit end_progress([this]() { endProgress(); }); // also when the calibration loop rethrows
+@@ -1443,6 +1449,7 @@ namespace OpenMS
+ 
+         if (!in_parts) { applyRecalibration_(cal, spectra, query_ptr, evidence_ptr, &ion_evidence, &peak_charges); }
+       }
++      pgTrace("cal_out", pg_file);
+     }
+ 
+     // Capture the mod-match tolerance reflecting the current (post-calibration)
+@@ -2130,6 +2137,7 @@ namespace OpenMS
+         // start (measured on three Orbitrap files at 16 threads without rescoring: from the end of the scoring on, 3%
+         // slower, as more of the read is left for get()). The reader then registers the names of the file's meta values
+         // after the protein mapping of the file before (see the registry order above).
++        next_spectra.pg_file_ = long(i); // (time log; a deferred read as well)
+         if (i == 0) { next_spectra.start(in_spectra_locations[i], wait_for_first_spectra, 0, chimericSearch_()); }
+         else if (rescore_ && threads_started >= 12 && !overlap_files) { next_spectra.startDeferred(in_spectra_locations[i], chimericSearch_()); }
+         else { next_spectra.start(in_spectra_locations[i], false, readerThreads(true, false), chimericSearch_()); }
+@@ -2971,7 +2979,13 @@ namespace OpenMS
+                           : first_spectra_taken ? std::move(first_spectra)
+                           : next_spectra.valid() ? next_spectra.get()
+                           : reads_ahead && reads_ahead->next(i) ? reads_ahead->take()
+-                          : loadMS2Spectra(in_spectra_locations[i], readerThreads(false), nullptr, 0, chimericSearch_());
++                          : [&]()
++                            {
++                              pgTrace("read_in", long(i));
++                              PeakMap read = loadMS2Spectra(in_spectra_locations[i], readerThreads(false), nullptr, 0, chimericSearch_());
++                              pgTrace("read_out", long(i));
++                              return read;
++                            }();
+         first_spectra_taken = false;
+         std::function<const PeakMap*(Size)> searched_spectra;
+         if (restrict_index) { searched_spectra = [&spectra](Size) { return &spectra; }; }
+@@ -3133,6 +3147,7 @@ namespace OpenMS
+             j->algo->post_serial_ = [j, &order, &close_check](const StringList* names)
+             {
+               close_check(*j);
++              pgTrace("perc_wait", long(j->i));
+               if (names != nullptr) { order.await(order.entered, j->i); }
+               // the whole rescoring, or a PIN column name registered for the first time: also after the write-back of the
+               // file before (its names first)
+@@ -3142,6 +3157,7 @@ namespace OpenMS
+               {
+                 order.await(order.applied, j->i);
+               }
++              pgTrace("perc_in", long(j->i));
+               Internal::countMetaNamesOfThread(true);
+               if (names != nullptr)
+               {
+@@ -3180,8 +3196,10 @@ namespace OpenMS
+           {
+             j->turn.emplace(order, j->i);
+             setThreadsOfHelper(start_threads);
++            pg_file = long(j->i); // (time log)
+             try { j->result.exit_code = j->algo->search(j->spectra, ctx, j->result.protein_ids, j->result.peptide_ids); }
+             catch (...) { j->error = std::current_exception(); }
++            pgTrace("search_out", long(j->i));
+             close_check(*j);
+             // A search that ended (or failed) before its point waits below for the files before: front and kept first (the
+             // main thread may wait for kept, and the files before may wait for the main thread: order.taken); front before
+@@ -3239,7 +3257,9 @@ namespace OpenMS
+           before_index_release_ = nullptr;
+           batch_counted_ = nullptr;
+         });
++        pg_file = long(i); // (time log)
+         result.exit_code = search(spectra, ctx, result.protein_ids, result.peptide_ids);
++        pgTrace("search_out", long(i));
+         finish_file(i, result, spectra, *this);
+       }
+ #ifdef _OPENMP
+diff --git a/src/openms/source/ANALYSIS/ID/VERSE/VerSEImpl.h b/src/openms/source/ANALYSIS/ID/VERSE/VerSEImpl.h
+index effdca1726..49f1c74969 100644
+--- a/src/openms/source/ANALYSIS/ID/VERSE/VerSEImpl.h
++++ b/src/openms/source/ANALYSIS/ID/VERSE/VerSEImpl.h
+@@ -12,6 +12,7 @@
+ #pragma once
+ 
+ #include "OmpRootThread.h"
++#include "TimeLog.h"
+ #include <OpenMS/ANALYSIS/ID/VERSE/VerSEAlgorithm.h>
+ 
+ #include <OpenMS/ANALYSIS/ID/FragmentIndex.h>
+@@ -372,8 +373,9 @@ inline int parallelLevel()
+ #ifdef _OPENMP
+       threads = omp_get_max_threads();
+ #endif
+-      return OmpRootThread([query, threads, &error]()
++      return OmpRootThread([query, threads, &error, file = pg_file]()
+       {
++        pg_file = file; // (time log)
+         setThreadsOfHelper(threads); // (as the calling thread; feederThreads() of them run)
+         try { query(); }
+         catch (...) { error = std::current_exception(); } // (it must not leave the thread)
+@@ -632,6 +634,7 @@ inline int parallelLevel()
+     class BackgroundSpectra
+     {
+     public:
++      long pg_file_ = -1; ///< (time log) the input file of the next start()
+       BackgroundSpectra() = default;
+ 
+       /// @p survey_scans: the MS1 spectra too (chimeric:enabled, see loadMS2Spectra())
+@@ -666,14 +669,17 @@ inline int parallelLevel()
+         spectra_ = std::future<PeakMap>();
+         help_ = std::make_shared<ChunkHelp>();
+         help_->setLent(borrow);
+-        auto task = std::make_shared<std::packaged_task<PeakMap()>>([&filename, threads, chunk_threads, survey_scans, help = help_]()
++        auto task = std::make_shared<std::packaged_task<PeakMap()>>([&filename, threads, chunk_threads, survey_scans, help = help_, file = pg_file_]()
+         {
+           const OnScopeExit done([&help]() { help->close(); }); // get() waits no longer for chunks to parse
+           // the regions of the read take their threads from their clauses; a global number stays the process's
+           setThreadsOfHelper(threads);
+           Internal::countMetaNamesOfThread(true); // (as in ReadAhead)
+           const OnScopeExit uncounted([]() { Internal::countMetaNamesOfThread(false); });
+-          return loadMS2Spectra(filename, threads, help.get(), chunk_threads, survey_scans);
++          pgTrace("read_in", file);
++          PeakMap spectra = loadMS2Spectra(filename, threads, help.get(), chunk_threads, survey_scans);
++          pgTrace("read_out", file);
++          return spectra;
+         });
+         spectra_ = task->get_future();
+         thread_ = OmpRootThread([task]() { (*task)(); }, threads);
+@@ -786,7 +792,9 @@ inline int parallelLevel()
+               const OnScopeExit done([this, k]() { help_[k].close(); }); // take() waits no longer for chunks to parse
+               try
+               {
++                pgTrace("read_in", long(files_[k]));
+                 PeakMap spectra = loadMS2Spectra(locations[files_[k]], threads, &help_[k], chunk_threads, survey_scans);
++                pgTrace("read_out", long(files_[k]));
+                 const size_t bytes = VerSEResources::spectraMemory(spectra);
+                 {
+                   const std::lock_guard<std::mutex> lock(mutex_);
+@@ -986,7 +994,9 @@ inline int parallelLevel()
+           }
+           running_[0] = false; // no thread: here
+         }
++        pgTrace("write_in", long(index));
+         try { consumer(index, result); } catch (...) {}
++        pgTrace("write_out", long(index));
+       }
+ 
+       /// Gives this thread its threads back if the consumer has ended (at the top level only)
+@@ -1032,7 +1042,9 @@ inline int parallelLevel()
+             {
+               if (next.consumer != nullptr)
+               {
++                pgTrace("write_in", long(next.index));
+                 try { (*next.consumer)(next.index, *next.result); } catch (...) {} // (the consumer handles its errors)
++                pgTrace("write_out", long(next.index));
+               }
+               std::unique_lock<std::mutex> lock(queue_mutex_);
+               if (queue_.empty())
+diff --git a/src/topp/VerSE.cpp b/src/topp/VerSE.cpp
+index 69967c4750..e0ad59f073 100644
+--- a/src/topp/VerSE.cpp
++++ b/src/topp/VerSE.cpp
+@@ -108,6 +108,8 @@
+ #include <unordered_set>
+ #include <utility>
+ 
++namespace OpenMS { __attribute__((visibility("default"))) void pgTrace(const char* what, long file, long batch = -1); } // time log (ANALYSIS/ID/VERSE/TimeLog.h)
++
+ using namespace OpenMS;
+ using namespace std;
+ 
+@@ -1802,6 +1804,7 @@ class VerSE :
+       // Single-shot multi-file search: builds the fragment index once and iterates over -in.
+       // Timer spans search (incl. Percolator and PSM FDR) + protein FDR + output writing (stopped at report time).
+       StopWatch sw_total; sw_total.start();
++      pgTrace("run_in", -1);
+       // Several inputs: the pooled evaluation (below) with FDR:protein > 0 (the run is the whole experiment, and every
+       // output is its final result) or for -out_merged. With FDR:protein > 0 it pools the PSMs of the files by moving
+       // them (each file gets its part back), which needs no copy; -out_merged without the protein FDR leaves the files
+@@ -2600,7 +2603,9 @@ class VerSE :
+           try
+           {
+             const FileTypes::Type id_type = identificationOutputType_(out_id_list[i]);
++            pgTrace("write_in", long(i));
+             FileHandler().storeIdentifications(out_id_list[i], result.protein_ids, result.peptide_ids, {id_type});
++            pgTrace("write_out", long(i));
+             (id_type == FileTypes::IDPARQUET ? written_idparquet : written_idxml).push_back(out_id_list[i]);
+           }
+           catch (const Exception::BaseException& e)
+@@ -3010,6 +3015,7 @@ class VerSE :
+       // =====================================================================
+       {
+         sw_total.stop();
++        pgTrace("run_out", -1);
+         mfres.shared.seconds_total = sw_total.getClockTime();
+         mfres.shared.seconds_output = mfres.shared.seconds_total - seconds_searching;
+         mfres.shared.seconds_qpx_extended = sw_qpx_extended.getClockTime();

@@ -1,7 +1,0 @@
-# Machines. threads: number of threads of both programs in all searches of the note. M3 Ultra: CPU and GPU share the memory.
-machine	gpu	gpu_memory_GB	cpu	threads	main_memory_GiB	os	compiler	nvidia_driver
-H200	NVIDIA H200 NVL	141	2 × AMD EPYC 9555	96	1510	Linux	GCC 13.3, CUDA 12.8	620.70
-H100	NVIDIA H100 PCIe	80	2 × AMD EPYC 9654	64	2267	Linux	GCC 13.3, CUDA 12.8	580.196
-A30	NVIDIA A30	24	2 × AMD EPYC 7543	64	503	Linux	GCC 13.3, CUDA 12.8	620.70
-RTX 5070	NVIDIA GeForce RTX 5070	12	AMD Ryzen 9 7900X	12	63	Windows 11	MSVC 14.44, CUDA 12.8	610.88
-M3 Ultra	Apple M3 Ultra (Mac Studio)	256	Apple M3 Ultra	32	256	macOS 27.2	Apple clang 21	

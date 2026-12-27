@@ -1,0 +1,159 @@
+# All 353 HLA class II runs (mzPeak) on the H200 machine, mass calibration on: kernels on the GPU and CPU samples, recorded with NVIDIA Nsight Systems.
+# Written by scripts/reduce_gpu_trace.py from the recording. Times in s from the start of the program. The program carried its earlier name, ProSE.
+kernels (name, s, calls, first s, last s)
+  indexKernel                                 19.05    17549     3.53    33.98
+  scoreKernel                                  3.26    17548     3.60    33.98
+  selectKernel                                 1.39    17548     3.60    33.98
+  binFillKernel                                0.56       16     2.83     3.52
+  binCountKernel                               0.11       16     2.82     3.48
+  decodeKernel                                 0.02        1     3.53     3.55
+wall (samples) 36.03 s; search phase 3.50 to 33.96 s = 30.46 s, after it 2.07 s; GPU busy 19.15 s in all, 18.48 s in the search phase = 61 %
+gaps without a kernel > 0.05 s in the search phase: 8, 0.82 s, longest 0.22 s
+copy kind 1: 52796 copies, 145.68 GB, 4.18 s
+copy kind 2: 52678 copies, 15.23 GB, 0.54 s
+== start: 27496 samples = 440 CPU s at one per 16 ms
+  51.8 %  index, GPU host
+        12.27  auto OpenMS::FragmentIndex::buildImpl_
+        11.90  OpenMS::FragmentIndex::enumerate_
+         6.94  long ips4o::detail::Sorter > >, OpenMS::FragmentIndex::sortGenerated_
+         6.17  void ips4o::detail::insertionSort > >, OpenMS::FragmentIndex::sortGenerated_
+  19.8 %  system, libc
+         1.92  - 0x1500b96b59d2
+         1.76  - 0x1500b96b597f
+         1.28  - 0x1500b95c17e3
+         0.73  - 0x1500b95c1803
+   9.6 %  read
+         1.20  OpenMS::toSpectrum
+         0.73  MzPeak::Data::Signals::points
+         0.69  parquet::internal::GreaterThanBitmapAvx2
+         0.68  ternal::UnreachableBitRunReader const, arrow::util::internal::AllSetBitRun, int>
+   8.4 %  wait
+         3.97  - gomp_team_barrier_wait_end
+         3.77  - gomp_barrier_wait_end
+         0.37  - gomp_mutex_lock_slow
+   7.6 %  other
+         2.61  - libat_fetch_add_16_i1
+         1.80  OpenMS::MSSpectrum::updateRanges
+         1.29  OpenMS::MSSpectrum::sortByPosition
+         0.36  - std::_Hash_bytes
+   1.2 %  preprocess
+         0.57  OpenMS::Deisotoper::deisotopeAndSingleCharge
+         0.39  OpenMS::ProSEAlgorithm::filterLocalPeaks_
+   0.9 %  ion priors
+   0.6 %  free memory
+         0.51  - std::_Sp_counted_base::_M_release
+   0.1 %  percolator
+   0.1 %  results, sorting
+== search: 370499 samples = 5928 CPU s at one per 16 ms
+  28.5 %  system, libc
+         4.01  - 0x1500b95c17e3
+         2.64  - 0x1500b95c1803
+         1.77  - 0x1500b95bf3ed
+         0.97  - 0x1500b95c0178
+         0.95  - 0x1500b95bf51e
+         0.90  - 0x1500b95bf8b5
+         0.81  - 0x1500b95bf8e0
+         0.67  - 0x1500b95bff50
+         0.65  - 0x1500b96b597f
+         0.59  - 0x1500b95bdce6
+         0.58  - 0x1500b95bf50c
+         0.56  - 0x1500b95c0612
+  16.1 %  ion priors
+         2.57  OpenMS::ProSEAlgorithm::applyRecalibration_
+         2.43  OpenMS::Deisotoper::deisotopeAndSingleCharge
+         2.01  OpenMS::FragmentIonLikelihoodModel::PeakLists::findNearest
+         1.96  OpenMS::FragmentIonLikelihoodModel::PeakLists::assign
+         1.40  OpenMS::ProSEAlgorithm::filterLocalPeaks_
+         1.24  OpenMS::ProSEAlgorithm::preprocessSpectra_
+         1.02  OpenMS::markEnvelopeStarts
+         0.85  OpenMS::FragmentIonLikelihoodModel::matchIons
+         0.63  OpenMS::ProSEAlgorithm::localFragmentEvidence_
+         0.40  OpenMS::FragmentIonLikelihoodModel::score
+  14.2 %  preprocess
+         6.98  OpenMS::Deisotoper::deisotopeAndSingleCharge
+         4.12  OpenMS::ProSEAlgorithm::filterLocalPeaks_
+         3.11  OpenMS::markEnvelopeStarts
+   9.2 %  other
+         1.25  OpenMS::MSSpectrum::sortByPosition
+         1.03  OpenMS::MSSpectrum::updateRanges
+         0.73  OpenMS::MSSpectrum::MZBegin
+         0.53  void OpenMS::SpectrumAlignment::getSpectrumAlignment
+         0.37  ntainerHelpers::selectByIndices >, std::vector >, std::vector >, std::vector > >
+         0.37  OpenMS::ProSEAlgorithm::localPeakDensity_
+         0.37  OpenMS::ProSEAlgorithm::isElectronActivated_
+         0.31  OpenMS::MSSpectrum::isSorted
+         0.31  OpenMS::Precursor::getCharge
+   6.7 %  percolator
+         1.11  OpenMS::Internal::Percolator::newtonSvm
+         0.80  OpenMS::Normalizer::filterPeakSpectrum
+         0.57  OpenMS::Internal::Percolator::Scores::countTargetsBelowFdr
+         0.53  void std::__introsort_loop > >, long, __gnu_cxx::__ops::_Iter_comp_iter > >
+         0.38  OpenMS::Internal::Percolator::Scores::calcScores
+   5.8 %  read
+         0.86  OpenMS::toSpectrum
+         0.43  MzPeak::Data::Signals::points
+         0.37  MzPeak::Spectra::fetch_
+         0.34  parquet::internal::GreaterThanBitmapAvx2
+         0.33  ternal::UnreachableBitRunReader const, arrow::util::internal::AllSetBitRun, int>
+   5.4 %  results, sorting
+         1.81  OpenMS::MetaInfo::find_
+         0.36  OpenMS::MetaInfo::setValue
+         0.36  OpenMS::MetaInfo::exists
+         0.32  - void std::__introsort_loop > >, long, __gnu_cxx::__ops::_Iter_less_iter>
+   4.5 %  scoring
+         1.56  OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_
+         1.13  OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum_
+         0.44  OpenMS::HyperScore::computeMassAccuracy
+   3.9 %  index, GPU host
+         2.32  OpenMS::FragmentIndex::querySpectraWithoutFragmentsOnGPU_
+         0.57  OpenMS::FragmentIndex::getPeptidesInMassWindow
+         0.51  OpenMS::ProSEAlgorithm::runCalibrationPass_
+   2.3 %  peak annotation
+         0.46  OpenMS::ProSEAlgorithm::postProcessHits_
+   2.1 %  free memory
+         0.77  OpenMS::DataValue::clear_
+         0.35  OpenMS::MSSpectrum::~MSSpectrum
+   0.8 %  protein mapping
+         0.35  OpenMS::ProSEAlgorithm::applyProteinMapping_
+   0.4 %  write idXML
+   0.3 %  wait
+== end: 2016 samples = 32 CPU s at one per 16 ms
+  42.4 %  percolator
+         6.94  OpenMS::Internal::Percolator::newtonSvm
+         4.22  void std::__introsort_loop > >, long, __gnu_cxx::__ops::_Iter_comp_iter > >
+         3.47  OpenMS::Internal::Percolator::Scores::countTargetsBelowFdr
+         3.37  void OpenMS::Internal::Percolator::forEachBlock
+  22.5 %  system, libc
+         2.83  - 0x1500b95bf3ed
+         1.39  - 0x1500b95c17e3
+         1.29  - 0x1500b95bf51e
+         0.79  - 0x1500b95b5ba4
+  12.8 %  results, sorting
+         6.45  OpenMS::MetaInfo::find_
+         1.09  OpenMS::MetaInfo::exists
+         0.99  - void std::__introsort_loop > >, long, __gnu_cxx::__ops::_Iter_comp_iter > >
+         0.69  OpenMS::DataValue::DataValue
+   7.7 %  other
+         1.04  - void std::nth_element > > >
+         0.84  void OpenMS::SpectrumAlignment::getSpectrumAlignment
+         0.55  - ryu::d2fixed_buffered_n
+         0.50  - std::vector >::push_back
+   4.2 %  scoring
+         1.39  OpenMS::ProSEAlgorithm::scoreSpectraAgainstIndex_
+         0.99  OpenMS::AASequence::toUnmodifiedString[abi:cxx11]
+         0.40  OpenMS::TheoreticalSpectrumGenerator::getIonSeriesSpectrum_
+         0.35  OpenMS::AASequence::getMonoWeight
+   3.4 %  free memory
+         1.14  OpenMS::MSSpectrum::~MSSpectrum
+         0.89  OpenMS::DataValue::clear_
+         0.35  OpenMS::PeptideHit::~PeptideHit
+   1.9 %  peak annotation
+   1.5 %  write idXML
+         0.40  OpenMS::StringUtils::appendToStr
+         0.35  OpenMS::Internal::XMLHandler::appendXMLEscape
+   1.5 %  wait
+         0.64  - gomp_mutex_lock_slow
+   1.4 %  ion priors
+         0.64  OpenMS::FragmentIonLikelihoodModel::PeakLists::findNearest
+   0.4 %  index, GPU host
+   0.1 %  protein mapping

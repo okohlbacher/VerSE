@@ -1,0 +1,18 @@
+# Sizes of the data sets and of the searches, from the log files of the searches unless noted.
+quantity	value	note
+hla2_ms2_spectra	32050210	353 runs
+hla2_ms2_spectra_searched	20123215	353 runs; precursor charge 2 to 5 or not recorded
+hla2_mzpeak_bytes	107535339794	size of the 353 mzPeak files (raw/input-files.tsv)
+hla2_proteins	20416	without decoys
+hla2_peptides	533896813	with decoys and oxidized forms; 353 runs
+hla2_index_entries	13130089966	fragments in the index; 353 runs
+bytes_per_index_entry	4	constant of the source code
+astrocyte_ms2_spectra	226750	1 run
+ocean_proteins_1/16	2422587	without decoys
+ocean_peptides_1/16	256683677	with decoys and modified forms; searches of two or more runs
+ocean_proteins_1/4	9690350	without decoys
+ocean_peptides_1/4	876089684	with decoys and modified forms; searches of two or more runs
+ocean87_mzpeak_bytes	938067499849	size of the 87 mzPeak files, MS1 and MS2 spectra (raw/input-files.tsv)
+ocean87_ms2_spectra	44971019	87 runs
+sage_test_spectra	144153	3 runs of the set sage_test, mzML
+sage_test_spectra_searched	143035	of these, searched by Sage: length of its search step multiplied by its spectra per second, both from its log (accuracy about 0.01%)

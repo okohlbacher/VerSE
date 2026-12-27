@@ -2,9 +2,9 @@
 
 **VERy fast peptide Search Engine**
 
-VerSE identifies peptides in mass spectra (MS/MS). It searches on the GPU, on NVIDIA cards (CUDA) and on Apple silicon (Metal), or on the CPU. VerSE continues ProSE, the peptide search engine of [OpenMS](https://www.openms.org/): it runs the same search with the same options and gives the same results, but faster, also without a GPU.
+VerSE identifies peptides in mass spectra (MS/MS). It searches on the GPU, on NVIDIA cards (CUDA) and on Apple silicon (Metal), or on the CPU. VerSE continues ProSE, the peptide search engine of [OpenMS](https://www.openms.org/): it runs the same search with the same options and gives the same results as the version of ProSE it is based on, but faster. Searches of many files are faster without a GPU as well.
 
-The repository contains the development version of OpenMS (commit [`9a411ee438`](https://github.com/OpenMS/OpenMS/commit/9a411ee438)) with VerSE in place of ProSE. It is not an official OpenMS release.
+The repository contains the development version of OpenMS (commit [`9a411ee438`](https://github.com/OpenMS/OpenMS/commit/9a411ee438)) of 24 December 2026 with VerSE in place of ProSE. Versions of ProSE from 27 December 2026 on calculate one rescoring feature, the delta score, differently, so their results differ from those of VerSE 1.0.0. This is not an official OpenMS release.
 
 ## Speed
 
@@ -20,7 +20,7 @@ The repository contains the development version of OpenMS (commit [`9a411ee438`]
 | Windows PC | NVIDIA RTX 5070, 12 GB | 12 | 8,119 | 274 | 30× |
 | Server | none | 64 | 3,253 | 138 | 24× |
 
-353 such runs take 35 s instead of 56 min on the H200. Searches of a few files, tryptic searches, and searches of small databases gain less: without a GPU, ten tryptic files are searched 2 to 3 times as fast as with ProSE, and a single small file gains little. All measurements, parameters, and scripts are in [`benchmarks/verse`](benchmarks/verse/README.md).
+353 such runs take 35 s instead of 56 min on the H200. Searches of a few files, tryptic searches, and searches of small databases gain less: without a GPU, ten tryptic files are searched 2 to 3 times as fast as with ProSE, and a single small file gains little. Without a GPU, an unspecific search of a single file can take longer than with ProSE if the free memory does not hold the whole index (see *Memory* below). All measurements, parameters, and scripts are in [`benchmarks/verse`](benchmarks/verse/README.md).
 
 ## Install
 

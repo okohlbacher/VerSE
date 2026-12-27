@@ -1,0 +1,10 @@
+# The 353 HLA class II runs as mzML files on the H200 machine: Tables 1, S1, S2, S4.
+record	program	build	machine	node	date	search	dataset	runs	input	database	mass_calibration	gpu	threads	repeat	exit_code	wall_s	user_s	sys_s	max_rss_kB	ms2_spectra	ms2_searched	proteins	peptides	fragments	psms
+ProSE-hla2-353runs-cal-off-96threads-1	ProSE	e408622280	H200	gpunode1	2026-12-24	hla2	hla2	353	mzML	human-swissprot.fasta	false		96	1	0	2911.81	255142.26	272.16	145729808	20123215	20123215	20416	533896813	13130089966	
+ProSE-hla2-353runs-cal-on-96threads-1	ProSE	9a411ee438	H200	gpunode1	2026-12-24	hla2	hla2	353	mzML	human-swissprot.fasta	true		96	1	0	3258.29	278990.22	283.17	145732872	20123215	20123215	20416	533896813	13130089966	
+VerSE-hla2-353runs-cal-off-gpu-auto-96threads-1	VerSE	5ea5a55773	H200	gpunode1	2026-12-27	hla2	hla2	353	mzML	human-swissprot.fasta	false	auto	96	1	0	35.11	2722.36	89.55	125190804	20123215	20123215	20416	533896813	13130089966	2823250
+VerSE-hla2-353runs-cal-off-gpu-auto-96threads-2	VerSE	5ea5a55773	H200	gpunode1	2026-12-27	hla2	hla2	353	mzML	human-swissprot.fasta	false	auto	96	2	0	34.86	2722.18	88.26	124531504	20123215	20123215	20416	533896813	13130089966	2823250
+VerSE-hla2-353runs-cal-off-gpu-off-96threads-1	VerSE	5ea5a55773	H200	gpunode1	2026-12-27	hla2	hla2	353	mzML	human-swissprot.fasta	false	off	96	1	0	249.72	17825.81	331.64	183363948	20123215	20123215	20416	533896813	13130089966	2823250
+VerSE-hla2-353runs-cal-on-gpu-auto-96threads-1	VerSE	5ea5a55773	H200	gpunode1	2026-12-27	hla2	hla2	353	mzML	human-swissprot.fasta	true	auto	96	1	0	37.53	2881.61	93.16	129144892	20123215	20123215	20416	533896813	13130089966	2835248
+VerSE-hla2-353runs-cal-on-gpu-auto-96threads-2	VerSE	5ea5a55773	H200	gpunode1	2026-12-27	hla2	hla2	353	mzML	human-swissprot.fasta	true	auto	96	2	0	37.85	2907.60	94.80	130183652	20123215	20123215	20416	533896813	13130089966	2835248
+VerSE-hla2-353runs-cal-on-gpu-off-96threads-1	VerSE	5ea5a55773	H200	gpunode1	2026-12-27	hla2	hla2	353	mzML	human-swissprot.fasta	true	off	96	1	0	284.88	20553.07	326.11	183971056	20123215	20123215	20416	533896813	13130089966	2835248

@@ -1,0 +1,13 @@
+# Table S7: the same search with other output formats; HLA class II runs (mzPeak) with mass calibration.
+# output_MB: size of all output files (1 MB = 2^20 bytes), output_files: number of files.
+machine	runs	build	output	repeat	wall_s	cpu_time_s	peak_memory_GiB	output_MB	output_files
+H100	90	5ea5a55773	idXML	1	21.95	899	79.227	2587	90
+H100	90	5ea5a55773	idXML	2	21.19	889	77.328	2587	90
+H100	90	5ea5a55773	idparquet	1	29.99	908	78.254	225	360
+H100	90	5ea5a55773	idparquet	2	29.51	893	77.173	225	360
+H100	90	5ea5a55773	parquet	1	39.43	919	78.483	434	364
+H100	90	5ea5a55773	parquet	2	39.88	917	78.956	434	364
+H100	90	531ed23b2e	idXML	1	21.20	887	77.981	2587	90
+H100	90	531ed23b2e	idXML	2	21.29	894	79.565	2587	90
+H100	90	531ed23b2e	QPX	1	25.26	902	78.840	213	91
+H100	90	531ed23b2e	QPX	2	24.82	882	78.972	213	91
