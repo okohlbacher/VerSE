@@ -6,18 +6,18 @@ The repository contains the development version of OpenMS (commit [`9a411ee438`]
 
 ## Speed
 
-90 HLA class II runs, unspecific search of the human proteome with default settings (mass calibration on). Both sides ran on the same machine, or on one with the same processors, with the same number of CPU cores. The CPU version is ProSE of the OpenMS development version.
+90 HLA class II runs, unspecific search of the human proteome (peptides of 8 to 25 residues) with mass calibration, which is on by default. Both sides ran on the same machine, or on one with the same processors, with the same number of CPU cores. The CPU version is ProSE of the OpenMS development version.
 
 | Computer | GPU | CPU cores | CPU version (s) | ProSE-GPU (s) | Speedup |
 |---|---|---|---|---|---|
 | Server | NVIDIA H200, 141 GB | 96 | 813 | 12.3 | 66× |
-| Server | NVIDIA H100, 80 GB | 64 | 1,039 | 21.4 | 49× |
+| Server | NVIDIA H100, 80 GB | 64 | 1,039 | 21.2 | 49× |
 | Server | NVIDIA A30, 24 GB | 32 | 3,821 | 60.2 | 64× |
 | Mac Studio | Apple M3 Ultra | 32 | 1,567 | 44.6 | 35× |
 | Windows PC | NVIDIA RTX 5070, 12 GB | 12 | 8,119 | 267 | 30× |
 | Server | none | 32 | 3,821 | 200 | 19× |
 
-353 such runs take 35 s instead of 56 min on the H200. Searches of a few files, tryptic searches, and searches of small databases gain less: ten tryptic files are 2 to 3 times as fast on the CPU alone, and a single small file gains little.
+353 such runs take 35 s instead of 56 min on the H200. Searches of a few files, tryptic searches, and searches of small databases gain less: without a GPU, ten tryptic files are searched 2 to 3 times as fast as with the CPU version, and a single small file gains little.
 
 ## Install
 
@@ -32,6 +32,11 @@ The [releases](https://github.com/okohlbacher/OpenMS-prose-gpu/releases) contain
 
 Tested with NVIDIA A30, H100, H200, and RTX 5070 and with Apple M3 Ultra and M4 Max. The CUDA toolkit is needed only to build the program. Without a usable GPU, ProSE searches on the CPU.
 
+Unpack the archive; the program is `bin/ProSE` in the folder `prose`.
+
+- On macOS, a browser marks downloaded programs as unsafe: `xattr -dr com.apple.quarantine prose` removes the mark.
+- To read Thermo `.raw` files, set the environment variable `DOTNET_ROOT` to the path of the folder `prose/dotnet`.
+
 ## Use
 
     ProSE -in run1.mzML run2.mzML -out run1.idXML run2.idXML -database human.fasta -threads 0
@@ -39,8 +44,8 @@ Tested with NVIDIA A30, H100, H200, and RTX 5070 and with Apple M3 Ultra and M4 
 - **Give all files of a study to one call.** The fragment index is then built once, and the files are read, searched, and rescored at the same time.
 - **`-threads 0`** uses all CPU cores; the default is one thread. The CPU cores still do the reading, the final scoring, and the rescoring, so their number matters with a GPU as well.
 - **`-Search:gpu auto`** is the default: open searches and large closed searches use the GPU, small ones the CPU. `always` uses the GPU for every search and stops with an error if there is none; `off` searches on the CPU.
-- **Several GPUs** are used together. `CUDA_VISIBLE_DEVICES` selects cards.
-- **Memory:** ProSE splits the database into parts if the main memory or the GPU does not hold its index. The log states the plan and the reason. For one or two files on a computer with little memory, `-Search:low_memory true` can be faster.
+- **Several GPUs:** by default, ProSE uses one NVIDIA card, the one with the most free memory. To use several cards for a closed search, list them in `CUDA_VISIBLE_DEVICES`; cards whose memory another program uses are left out.
+- **Memory:** ProSE splits the database into parts if the main memory does not hold its index and, for three or more files, also if the GPU does not hold it. With fewer files, the GPU searches without an index. The log states the plan and the reason. For an unspecific search of one or two files on a computer with little memory, `-Search:low_memory true` can be faster; it searches on the CPU only.
 - **On Windows,** set the environment variable `OMP_WAIT_POLICY=PASSIVE`.
 
 `ProSE --helphelp` lists all options.
@@ -56,7 +61,7 @@ As for [OpenMS](https://openms.readthedocs.io), with two additional CMake option
 
 ## Limits
 
-- The GPU finds and preselects the candidates; the CPU computes the final scores. Calibration and rescoring of many small files can therefore take longer than the search itself.
+- The GPU finds and preselects the candidates; the CPU computes the final scores and rescores the hits. For many small files, this can take longer than the search itself.
 - If the database is split into more than 8 parts, the masses are calibrated on a sample of the database, which changes about 1 % of the identifications.
 - AMD and Intel GPUs are not supported.
 
