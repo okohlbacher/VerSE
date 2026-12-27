@@ -1,3 +1,73 @@
+# ProSE-GPU
+
+ProSE is the peptide search engine of [OpenMS](https://www.openms.org/). This version searches on the GPU, on NVIDIA cards (CUDA) and on Apple silicon (Metal), and its CPU search is faster, too. The results are those of the CPU version.
+
+The repository contains the development version of OpenMS (commit [`9a411ee438`](https://github.com/OpenMS/OpenMS/commit/9a411ee438)) with the GPU version of ProSE on top. It is not an official OpenMS release.
+
+## Speed
+
+90 HLA class II runs, unspecific search of the human proteome with default settings (mass calibration on). Both sides ran on the same machine, or on one with the same processors, with the same number of CPU cores. The CPU version is ProSE of the OpenMS development version.
+
+| Computer | GPU | CPU cores | CPU version (s) | ProSE-GPU (s) | Speedup |
+|---|---|---|---|---|---|
+| Server | NVIDIA H200, 141 GB | 96 | 813 | 12.3 | 66× |
+| Server | NVIDIA H100, 80 GB | 64 | 1,039 | 21.4 | 49× |
+| Server | NVIDIA A30, 24 GB | 32 | 3,821 | 60.2 | 64× |
+| Mac Studio | Apple M3 Ultra | 32 | 1,567 | 44.6 | 35× |
+| Windows PC | NVIDIA RTX 5070, 12 GB | 12 | 8,119 | 267 | 30× |
+| Server | none | 32 | 3,821 | 200 | 19× |
+
+353 such runs take 35 s instead of 56 min on the H200. Searches of a few files, tryptic searches, and searches of small databases gain less: ten tryptic files are 2 to 3 times as fast on the CPU alone, and a single small file gains little.
+
+## Install
+
+The [releases](https://github.com/okohlbacher/OpenMS-prose-gpu/releases) contain the program for the command line. [ProSE desktop](https://github.com/okohlbacher/prose-gui/releases) is an application with a graphical user interface that includes it.
+
+| System | GPU | Needs |
+|---|---|---|
+| Linux, x86-64 (Ubuntu 22.04 or later, or another system with glibc 2.35 or later) | NVIDIA | driver 570 or later |
+| Windows 10 or 11, x86-64 | NVIDIA | driver 572 or later |
+| macOS 15 or later, Apple silicon | the GPU of the processor | nothing else |
+| Linux, ARM (as above) | none, searches on the CPU | nothing else |
+
+Tested with NVIDIA A30, H100, H200, and RTX 5070 and with Apple M3 Ultra and M4 Max. The CUDA toolkit is needed only to build the program. Without a usable GPU, ProSE searches on the CPU.
+
+## Use
+
+    ProSE -in run1.mzML run2.mzML -out run1.idXML run2.idXML -database human.fasta -threads 0
+
+- **Give all files of a study to one call.** The fragment index is then built once, and the files are read, searched, and rescored at the same time.
+- **`-threads 0`** uses all CPU cores; the default is one thread. The CPU cores still do the reading, the final scoring, and the rescoring, so their number matters with a GPU as well.
+- **`-Search:gpu auto`** is the default: open searches and large closed searches use the GPU, small ones the CPU. `always` uses the GPU for every search and stops with an error if there is none; `off` searches on the CPU.
+- **Several GPUs** are used together. `CUDA_VISIBLE_DEVICES` selects cards.
+- **Memory:** ProSE splits the database into parts if the main memory or the GPU does not hold its index. The log states the plan and the reason. For one or two files on a computer with little memory, `-Search:low_memory true` can be faster.
+- **On Windows,** set the environment variable `OMP_WAIT_POLICY=PASSIVE`.
+
+`ProSE --helphelp` lists all options.
+
+## Build
+
+As for [OpenMS](https://openms.readthedocs.io), with two additional CMake options:
+
+| Option | Default | |
+|---|---|---|
+| `WITH_CUDA` | on if a working CUDA toolkit (12 or later) is found | Linux and Windows |
+| `WITH_METAL` | on for Apple silicon | needs no additional software |
+
+## Limits
+
+- The GPU finds and preselects the candidates; the CPU computes the final scores. Calibration and rescoring of many small files can therefore take longer than the search itself.
+- If the database is split into more than 8 parts, the masses are calibrated on a sample of the database, which changes about 1 % of the identifications.
+- AMD and Intel GPUs are not supported.
+
+## Licence and citation
+
+OpenMS and this version are free software under the three-clause BSD licence. Please cite OpenMS: Pfeuffer, J., Bielow, C., Wein, S. *et al.* OpenMS 3 enables reproducible analysis of large-scale mass spectrometry data. *Nat Methods* (2024), [doi:10.1038/s41592-024-02197-7](https://doi.org/10.1038/s41592-024-02197-7).
+
+The original README of OpenMS follows.
+
+---
+
 OpenMS
 =======
 
