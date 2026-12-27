@@ -18,7 +18,7 @@
 #include <OpenMS/ANALYSIS/ID/MetaboliteSpectralMatching.h>
 #include <OpenMS/ANALYSIS/ID/PeptideIndexing.h>
 #include <OpenMS/ANALYSIS/ID/OpenSearchModificationAnalysis.h>
-#include <OpenMS/ANALYSIS/ID/PROSE/ProSEAlgorithm.h>
+#include <OpenMS/ANALYSIS/ID/VERSE/VerSEAlgorithm.h>
 #include <OpenMS/ANALYSIS/ID/SimpleSearchEngineAlgorithm.h>
 #include <OpenMS/ANALYSIS/ID/SiriusExportAlgorithm.h>
 #include <OpenMS/ANALYSIS/MAPMATCHING/BaseGroupFinder.h>
@@ -3875,36 +3875,36 @@ only in decoy proteins, or in both. The target/decoy information is crucial for 
         ;
 
     // -----------------------------------------------------------------------
-    // ProSEAlgorithm
+    // VerSEAlgorithm
     // -----------------------------------------------------------------------
-    // PercolatorRescoring struct (nested in ProSEAlgorithm)
-    nb::class_<OpenMS::ProSEAlgorithm::PercolatorRescoring>(m, "PercolatorRescoring",
+    // PercolatorRescoring struct (nested in VerSEAlgorithm)
+    nb::class_<OpenMS::VerSEAlgorithm::PercolatorRescoring>(m, "PercolatorRescoring",
         "Outcome of the Percolator rescoring of one search run (parameter 'rescore'): whether the PSMs were rescored and, if not, why")
         .def(nb::init<>())
-        .def(nb::init<const OpenMS::ProSEAlgorithm::PercolatorRescoring&>())
-        .def("__copy__", [](const OpenMS::ProSEAlgorithm::PercolatorRescoring& self) { return OpenMS::ProSEAlgorithm::PercolatorRescoring(self); })
-        .def("__deepcopy__", [](const OpenMS::ProSEAlgorithm::PercolatorRescoring& self, nb::dict) { return OpenMS::ProSEAlgorithm::PercolatorRescoring(self); }, "memo"_a)
-        .def_rw("applied", &OpenMS::ProSEAlgorithm::PercolatorRescoring::applied)
-        .def_rw("skipped_reason", &OpenMS::ProSEAlgorithm::PercolatorRescoring::skipped_reason)
-        .def_rw("warning", &OpenMS::ProSEAlgorithm::PercolatorRescoring::warning)
+        .def(nb::init<const OpenMS::VerSEAlgorithm::PercolatorRescoring&>())
+        .def("__copy__", [](const OpenMS::VerSEAlgorithm::PercolatorRescoring& self) { return OpenMS::VerSEAlgorithm::PercolatorRescoring(self); })
+        .def("__deepcopy__", [](const OpenMS::VerSEAlgorithm::PercolatorRescoring& self, nb::dict) { return OpenMS::VerSEAlgorithm::PercolatorRescoring(self); }, "memo"_a)
+        .def_rw("applied", &OpenMS::VerSEAlgorithm::PercolatorRescoring::applied)
+        .def_rw("skipped_reason", &OpenMS::VerSEAlgorithm::PercolatorRescoring::skipped_reason)
+        .def_rw("warning", &OpenMS::VerSEAlgorithm::PercolatorRescoring::warning)
         ;
 
-    // SearchResult struct (nested in ProSEAlgorithm)
-    nb::class_<OpenMS::ProSEAlgorithm::SearchResult>(m, "SearchResult",
+    // SearchResult struct (nested in VerSEAlgorithm)
+    nb::class_<OpenMS::VerSEAlgorithm::SearchResult>(m, "SearchResult",
         "Comprehensive search result including modification analysis")
         .def(nb::init<>())
-        .def(nb::init<const OpenMS::ProSEAlgorithm::SearchResult&>())
-        .def("__copy__", [](const OpenMS::ProSEAlgorithm::SearchResult& self) { return OpenMS::ProSEAlgorithm::SearchResult(self); })
-        .def("__deepcopy__", [](const OpenMS::ProSEAlgorithm::SearchResult& self, nb::dict) { return OpenMS::ProSEAlgorithm::SearchResult(self); }, "memo"_a)
-        .def_rw("exit_code", &OpenMS::ProSEAlgorithm::SearchResult::exit_code)
-        .def_rw("protein_ids", &OpenMS::ProSEAlgorithm::SearchResult::protein_ids)
-        .def_rw("peptide_ids", &OpenMS::ProSEAlgorithm::SearchResult::peptide_ids)
-        .def_rw("modification_analysis", &OpenMS::ProSEAlgorithm::SearchResult::modification_analysis)
-        .def_rw("is_open_search", &OpenMS::ProSEAlgorithm::SearchResult::is_open_search)
-        .def_rw("percolator", &OpenMS::ProSEAlgorithm::SearchResult::percolator)
+        .def(nb::init<const OpenMS::VerSEAlgorithm::SearchResult&>())
+        .def("__copy__", [](const OpenMS::VerSEAlgorithm::SearchResult& self) { return OpenMS::VerSEAlgorithm::SearchResult(self); })
+        .def("__deepcopy__", [](const OpenMS::VerSEAlgorithm::SearchResult& self, nb::dict) { return OpenMS::VerSEAlgorithm::SearchResult(self); }, "memo"_a)
+        .def_rw("exit_code", &OpenMS::VerSEAlgorithm::SearchResult::exit_code)
+        .def_rw("protein_ids", &OpenMS::VerSEAlgorithm::SearchResult::protein_ids)
+        .def_rw("peptide_ids", &OpenMS::VerSEAlgorithm::SearchResult::peptide_ids)
+        .def_rw("modification_analysis", &OpenMS::VerSEAlgorithm::SearchResult::modification_analysis)
+        .def_rw("is_open_search", &OpenMS::VerSEAlgorithm::SearchResult::is_open_search)
+        .def_rw("percolator", &OpenMS::VerSEAlgorithm::SearchResult::percolator)
         ;
 
-    auto prosealgorithm_class = nb::class_<OpenMS::ProSEAlgorithm, OpenMS::DefaultParamHandler>(m, "ProSEAlgorithm",
+    auto versealgorithm_class = nb::class_<OpenMS::VerSEAlgorithm, OpenMS::DefaultParamHandler>(m, "VerSEAlgorithm",
         R"doc(
 Fragment-index-based peptide database search algorithm (experimental).
 
@@ -3918,7 +3918,7 @@ database using an FI (Fragment Index). Typical usage:
 )doc")
         .def(nb::init<>())
         // in-memory search with prot_ids output parameter (4-arg, most specific — must be first)
-        .def("search", [](const OpenMS::ProSEAlgorithm& self, OpenMS::PeakMap& spectra, const std::vector<OpenMS::FASTAFile::FASTAEntry>& fasta_db, nb::list prot_ids_out, OpenMS::PeptideIdentificationList& pep_ids) {
+        .def("search", [](const OpenMS::VerSEAlgorithm& self, OpenMS::PeakMap& spectra, const std::vector<OpenMS::FASTAFile::FASTAEntry>& fasta_db, nb::list prot_ids_out, OpenMS::PeptideIdentificationList& pep_ids) {
             std::vector<OpenMS::ProteinIdentification> prot_ids;
             auto result = self.search(spectra, fasta_db, prot_ids, pep_ids);
             for (auto& p : prot_ids) {
@@ -3928,14 +3928,14 @@ database using an FI (Fragment Index). Typical usage:
         }, "spectra"_a, "fasta_db"_a, "prot_ids"_a, "pep_ids"_a,
            "In-memory search. Populates prot_ids list and returns ExitCodes")
         // in-memory search overload (PeakMap + FASTAEntry vector, 3-arg returns tuple)
-        .def("search", [](const OpenMS::ProSEAlgorithm& self, OpenMS::PeakMap& spectra, const std::vector<OpenMS::FASTAFile::FASTAEntry>& fasta_db, OpenMS::PeptideIdentificationList& pep_ids) {
+        .def("search", [](const OpenMS::VerSEAlgorithm& self, OpenMS::PeakMap& spectra, const std::vector<OpenMS::FASTAFile::FASTAEntry>& fasta_db, OpenMS::PeptideIdentificationList& pep_ids) {
             std::vector<OpenMS::ProteinIdentification> prot_ids;
             auto result = self.search(spectra, fasta_db, prot_ids, pep_ids);
             return nb::make_tuple(result, prot_ids);
         }, "spectra"_a, "fasta_db"_a, "pep_ids"_a,
            "In-memory search. Returns (ExitCodes, list[ProteinIdentification])")
         // file-based search with prot_ids output parameter (4-arg)
-        .def("search", [](const OpenMS::ProSEAlgorithm& self, const std::string& in_mzML, const std::string& in_db, nb::list prot_ids_out, OpenMS::PeptideIdentificationList& pep_ids) {
+        .def("search", [](const OpenMS::VerSEAlgorithm& self, const std::string& in_mzML, const std::string& in_db, nb::list prot_ids_out, OpenMS::PeptideIdentificationList& pep_ids) {
             std::vector<OpenMS::ProteinIdentification> prot_ids;
             auto result = self.search(in_mzML, in_db, prot_ids, pep_ids);
             for (auto& p : prot_ids) {
@@ -3945,7 +3945,7 @@ database using an FI (Fragment Index). Typical usage:
         }, "in_mzML"_a, "in_db"_a, "prot_ids"_a, "pep_ids"_a,
            "File-based search. Populates prot_ids list and returns ExitCodes")
         // file-based search (3-arg returns tuple)
-        .def("search", [](const OpenMS::ProSEAlgorithm& self, const std::string& in_mzML, const std::string& in_db, OpenMS::PeptideIdentificationList& pep_ids) {
+        .def("search", [](const OpenMS::VerSEAlgorithm& self, const std::string& in_mzML, const std::string& in_db, OpenMS::PeptideIdentificationList& pep_ids) {
             std::vector<OpenMS::ProteinIdentification> prot_ids;
             auto result = self.search(in_mzML, in_db, prot_ids, pep_ids);
             return nb::make_tuple(result, prot_ids);
@@ -3953,25 +3953,25 @@ database using an FI (Fragment Index). Typical usage:
            "File-based search. Returns (ExitCodes, list[ProteinIdentification])")
         // in-memory searchWithModificationAnalysis (more specific types — must be first)
         .def("searchWithModificationAnalysis",
-            static_cast<OpenMS::ProSEAlgorithm::SearchResult (OpenMS::ProSEAlgorithm::*)(OpenMS::PeakMap&, const std::vector<OpenMS::FASTAFile::FASTAEntry>&, const std::string&) const>(
-                &OpenMS::ProSEAlgorithm::searchWithModificationAnalysis),
+            static_cast<OpenMS::VerSEAlgorithm::SearchResult (OpenMS::VerSEAlgorithm::*)(OpenMS::PeakMap&, const std::vector<OpenMS::FASTAFile::FASTAEntry>&, const std::string&) const>(
+                &OpenMS::VerSEAlgorithm::searchWithModificationAnalysis),
             "spectra"_a, "fasta_db"_a, "output_base_name"_a = std::string(""),
             "In-memory search with modification analysis. Returns SearchResult")
         // file-based searchWithModificationAnalysis
         .def("searchWithModificationAnalysis",
-            static_cast<OpenMS::ProSEAlgorithm::SearchResult (OpenMS::ProSEAlgorithm::*)(const std::string&, const std::string&, const std::string&) const>(
-                &OpenMS::ProSEAlgorithm::searchWithModificationAnalysis),
+            static_cast<OpenMS::VerSEAlgorithm::SearchResult (OpenMS::VerSEAlgorithm::*)(const std::string&, const std::string&, const std::string&) const>(
+                &OpenMS::VerSEAlgorithm::searchWithModificationAnalysis),
             "in_mzML"_a, "in_db"_a, "output_base_name"_a = std::string(""),
             "File-based search with modification analysis. Returns SearchResult")
         ;
-    def_ProgressLogger<OpenMS::ProSEAlgorithm>(prosealgorithm_class);
-    // ProSEAlgorithm_ExitCodes enum nested under ProSEAlgorithm
-    nb::enum_<OpenMS::ProSEAlgorithm::ExitCodes>(prosealgorithm_class, "ProSEAlgorithm_ExitCodes", nb::is_arithmetic())
-        .value("EXECUTION_OK", OpenMS::ProSEAlgorithm::ExitCodes::EXECUTION_OK)
-        .value("INPUT_FILE_EMPTY", OpenMS::ProSEAlgorithm::ExitCodes::INPUT_FILE_EMPTY)
-        .value("UNEXPECTED_RESULT", OpenMS::ProSEAlgorithm::ExitCodes::UNEXPECTED_RESULT)
-        .value("UNKNOWN_ERROR", OpenMS::ProSEAlgorithm::ExitCodes::UNKNOWN_ERROR)
-        .value("ILLEGAL_PARAMETERS", OpenMS::ProSEAlgorithm::ExitCodes::ILLEGAL_PARAMETERS)
+    def_ProgressLogger<OpenMS::VerSEAlgorithm>(versealgorithm_class);
+    // VerSEAlgorithm_ExitCodes enum nested under VerSEAlgorithm
+    nb::enum_<OpenMS::VerSEAlgorithm::ExitCodes>(versealgorithm_class, "VerSEAlgorithm_ExitCodes", nb::is_arithmetic())
+        .value("EXECUTION_OK", OpenMS::VerSEAlgorithm::ExitCodes::EXECUTION_OK)
+        .value("INPUT_FILE_EMPTY", OpenMS::VerSEAlgorithm::ExitCodes::INPUT_FILE_EMPTY)
+        .value("UNEXPECTED_RESULT", OpenMS::VerSEAlgorithm::ExitCodes::UNEXPECTED_RESULT)
+        .value("UNKNOWN_ERROR", OpenMS::VerSEAlgorithm::ExitCodes::UNKNOWN_ERROR)
+        .value("ILLEGAL_PARAMETERS", OpenMS::VerSEAlgorithm::ExitCodes::ILLEGAL_PARAMETERS)
         .export_values();
 
     // -----------------------------------------------------------------------

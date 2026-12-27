@@ -30,7 +30,7 @@ namespace OpenMS
 /**
   @brief The parts of a QPX dataset that a search engine adds to the views of QPXFile
 
-  A tool that writes a QPX dataset (e.g. ProSE with @c -out_qpx) takes the mandatory columns of the psm view from
+  A tool that writes a QPX dataset (e.g. VerSE with @c -out_qpx) takes the mandatory columns of the psm view from
   QPXFile and adds the optional ones of this class with ArrowIOHelpers::withColumns(). It writes the mz view of its
   identified spectra with mzView(), the run, sample and provenance views with runView(), sampleView() and
   provenanceView(), and all views of the dataset with writeDataset(). Columns are ArrowIOHelpers::ParquetColumn and
@@ -97,7 +97,7 @@ public:
     double window = 100.0;
     /// The most intense peaks kept per window; 0: all peaks
     Size top = 100;
-    /// The fragment annotation is of deisotoped spectra (e.g. ProSE's 'Search:fragment:deisotope' with a
+    /// The fragment annotation is of deisotoped spectra (e.g. VerSE's 'Search:fragment:deisotope' with a
     /// high-resolution fragment tolerance): the deisotoper moved each fragment of charge z (up to @p max_charge, or the
     /// precursor's charge with @p cap_at_precursor) to its 1+ m/z, which is no peak of the spectrum as the file has it.
     bool deisotoped = false;
@@ -236,7 +236,7 @@ public:
     std::string category;
     /// The @c step_name (e.g. "peptide_search")
     std::string name;
-    /// The @c tool_name (e.g. "ProSE")
+    /// The @c tool_name (e.g. "VerSE")
     std::string tool;
     /// The @c parameters, as key and value, in this order
     std::vector<std::pair<std::string, std::string>> parameters;

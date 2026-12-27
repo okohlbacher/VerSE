@@ -20,7 +20,7 @@
 namespace OpenMS
 {
   /**
-    @brief Self-trained fragment ion likelihood for protein-nucleic acid cross-links (after ProSE's ion priors).
+    @brief Self-trained fragment ion likelihood for protein-nucleic acid cross-links (after VerSE's ion priors).
 
     Every b and y ion of a hit is matched against its spectrum (closest peak within the fragment tolerance) and gets
     an outcome: absent, or intensity-rank bin x mass-error bin (see FragmentIonLikelihoodModel, RICH contexts).

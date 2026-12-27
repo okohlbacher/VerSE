@@ -10,7 +10,7 @@
 #include <OpenMS/test_config.h>
 
 #include <OpenMS/FORMAT/DATAACCESS/HTTPInputSource.h>
-#include <OpenMS/ANALYSIS/ID/PROSE/ProSEAlgorithm.h>
+#include <OpenMS/ANALYSIS/ID/VERSE/VerSEAlgorithm.h>
 #include <OpenMS/CONCEPT/Exception.h>
 #include <OpenMS/DATASTRUCTURES/ListUtils.h>
 #include <OpenMS/METADATA/PeptideIdentification.h>
@@ -559,9 +559,9 @@ START_SECTION(([EXTRA] errors while decoding remote binary data do not show cred
 }
 END_SECTION
 
-START_SECTION(([EXTRA] ProSEAlgorithm searches a remote mzML location like the local file and names it without credentials and query))
+START_SECTION(([EXTRA] VerSEAlgorithm searches a remote mzML location like the local file and names it without credentials and query))
 {
-  // ProSE -in https://... or s3://...: the searches read the location as given (here with user info and the query of a
+  // VerSE -in https://... or s3://...: the searches read the location as given (here with user info and the query of a
   // presigned URL) and store and report its name without them (FileHandler::displayName())
   const std::string mzml = OPENMS_GET_TEST_DATA_PATH("../../../topp/SimpleSearchEngine_1.mzML");
   const std::string fasta = OPENMS_GET_TEST_DATA_PATH("../../../topp/SimpleSearchEngine_1.fasta");
@@ -569,8 +569,8 @@ START_SECTION(([EXTRA] ProSEAlgorithm searches a remote mzML location like the l
   const std::string location = "http://user:secret@127.0.0.1:" + std::to_string(remote_server.port()) + "/data/run.mzML?X-Amz-Signature=SIGNATURE";
   const std::string name = remote_server.url("/data/run.mzML");
 
-  // the settings of TOPP_ProSE_11 (ProSE_6_fdr.ini), without rescoring and FDR filters
-  ProSEAlgorithm algo;
+  // the settings of TOPP_VerSE_11 (VerSE_6_fdr.ini), without rescoring and FDR filters
+  VerSEAlgorithm algo;
   Param p = algo.getParameters();
   p.setValue("decoys", "generate");
   p.setValue("precursor:mass_tolerance_lower", 20.0);
@@ -610,26 +610,26 @@ START_SECTION(([EXTRA] ProSEAlgorithm searches a remote mzML location like the l
   // one file: search(file, database)
   std::vector<ProteinIdentification> local_proteins, remote_proteins;
   PeptideIdentificationList local_peptides, remote_peptides;
-  TEST_TRUE(algo.search(mzml, fasta, local_proteins, local_peptides) == ProSEAlgorithm::ExitCodes::EXECUTION_OK)
-  TEST_TRUE(algo.search(location, fasta, remote_proteins, remote_peptides) == ProSEAlgorithm::ExitCodes::EXECUTION_OK)
+  TEST_TRUE(algo.search(mzml, fasta, local_proteins, local_peptides) == VerSEAlgorithm::ExitCodes::EXECUTION_OK)
+  TEST_TRUE(algo.search(location, fasta, remote_proteins, remote_peptides) == VerSEAlgorithm::ExitCodes::EXECUTION_OK)
   TEST_FALSE(psms(local_peptides).empty())
   TEST_TRUE(psms(remote_peptides) == psms(local_peptides))
   TEST_STRING_EQUAL(run_path(remote_proteins), name)
 
   // several files, remote and local: one is read in the background while the other is searched
-  const ProSEAlgorithm::MultiFileSearchResult multi =
+  const VerSEAlgorithm::MultiFileSearchResult multi =
     algo.searchWithModificationAnalysis(std::vector<std::string>{location, mzml}, fasta);
   ABORT_IF(multi.per_file.size() != 2)
-  TEST_TRUE(multi.per_file[0].exit_code == ProSEAlgorithm::ExitCodes::EXECUTION_OK)
+  TEST_TRUE(multi.per_file[0].exit_code == VerSEAlgorithm::ExitCodes::EXECUTION_OK)
   TEST_TRUE(psms(multi.per_file[0].peptide_ids) == psms(multi.per_file[1].peptide_ids))
   TEST_TRUE(psms(multi.per_file[0].peptide_ids) == psms(local_peptides))
   TEST_STRING_EQUAL(run_path(multi.per_file[0].protein_ids), name)
   TEST_STRING_EQUAL(multi.per_file[0].stats.input_file, "run.mzML")
 
-  // the spectra read again by the location (ProSE -qpx_extended)
+  // the spectra read again by the location (VerSE -qpx_extended)
   const auto ms2 = [](const MSSpectrum& spectrum) { return spectrum.getMSLevel() == 2; };
-  const PeakMap local_spectra = ProSEAlgorithm::loadSpectra(mzml, ms2);
-  const PeakMap remote_spectra = ProSEAlgorithm::loadSpectra(location, ms2);
+  const PeakMap local_spectra = VerSEAlgorithm::loadSpectra(mzml, ms2);
+  const PeakMap remote_spectra = VerSEAlgorithm::loadSpectra(location, ms2);
   TEST_FALSE(local_spectra.empty())
   ABORT_IF(remote_spectra.size() != local_spectra.size())
   for (Size i = 0; i < local_spectra.size(); ++i)

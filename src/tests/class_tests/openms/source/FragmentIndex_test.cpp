@@ -536,7 +536,7 @@ START_SECTION([EXTRA] peptide:enzyme_specificity (full / semi / none))
 END_SECTION
 
 // Stop codons ('*') and other symbols have no residue mass. A peptide containing one used to be
-// indexed, and scoring it aborted ProSE, because AASequence parses '*' as a weightless X.
+// indexed, and scoring it aborted VerSE, because AASequence parses '*' as a weightless X.
 START_SECTION([EXTRA] build() skips peptides containing stop codons or other symbols)
 {
   // Tryptic products: "ACDEFGR", "HIL*MNPQK" (stop codon), "STVWYGHIK", "LMNP#QR" (other symbol)
@@ -7166,9 +7166,9 @@ START_SECTION(([EXTRA] startGPUContext(): the device is chosen on a thread of it
 }
 END_SECTION
 
-START_SECTION((Size databaseParts(const std::function<ProSEResources::SearchSize(Size)>& largest_part, size_t memory_whole, size_t memory_parts, size_t& index_memory, size_t* by_total = nullptr, size_t reserve = 0, bool parts_for_index = true) const))
+START_SECTION((Size databaseParts(const std::function<VerSEResources::SearchSize(Size)>& largest_part, size_t memory_whole, size_t memory_parts, size_t& index_memory, size_t* by_total = nullptr, size_t reserve = 0, bool parts_for_index = true) const))
 {
-  using R = ProSEResources;
+  using R = VerSEResources;
   const size_t GiB = size_t(1) << 30;
   // A closed search whose index takes 26.6 GB on the CPU (above the 8 GiB that are decided without asking the GPU) and
   // that needs 6.1 GiB on a device; its parts are alike
@@ -7249,7 +7249,7 @@ START_SECTION((Size databaseParts(const std::function<ProSEResources::SearchSize
     size_t total = 0;
     // by the total memory, one part (the build then finds that it does not fit, below); the host holds the index of the
     // device, not that of the CPU (26.6 GB)
-    if (!R::GPU_SHARES_MEMORY) FragmentIndex_test::hooks().device_index = -1; // (the fragment index that ProSEResources decides)
+    if (!R::GPU_SHARES_MEMORY) FragmentIndex_test::hooks().device_index = -1; // (the fragment index that VerSEResources decides)
     TEST_EQUAL(taken.databaseParts(part, 20 * GiB, 20 * GiB, index_memory, &total), 1)
     FragmentIndex_test::hooks().device_index = 0;
     TEST_EQUAL(total > 0, true)
@@ -7327,7 +7327,7 @@ START_SECTION((Size databaseParts(const std::function<ProSEResources::SearchSize
     FragmentIndex_test::resetHooks();
 
     // A device that takes its memory from the host's (Metal) and builds a fragment index: the parts are planned so that the
-    // main memory holds that index as well (ProSEResources::databaseParts(), gpu_index_in_memory). A device with memory of
+    // main memory holds that index as well (VerSEResources::databaseParts(), gpu_index_in_memory). A device with memory of
     // its own (CUDA) has to hold it itself. Not where the device builds no index: the hook of this test, c and z ions, or
     // a tolerance that no index takes.
     {
@@ -7340,7 +7340,7 @@ START_SECTION((Size databaseParts(const std::function<ProSEResources::SearchSize
       TEST_EQUAL(planned.databaseParts(part, 19 * GiB, 19 * GiB, index_memory, &total), 1)
       // (parts are planned by the free memory of the device: one of a small Mac does not hold half of this search)
       const bool holds_half = planned.databaseParts(part, 19 * GiB, 19 * GiB, index_memory) <= 2;
-      FragmentIndex_test::hooks().device_index = -1; // (the index that ProSEResources decides)
+      FragmentIndex_test::hooks().device_index = -1; // (the index that VerSEResources decides)
       if (!shared || holds_half)
       {
         TEST_EQUAL(planned.databaseParts(part, 19 * GiB, 19 * GiB, index_memory, &total), shared ? 2 : 1)
@@ -7360,7 +7360,7 @@ START_SECTION((Size databaseParts(const std::function<ProSEResources::SearchSize
       planned.setParameters(p);
       FragmentIndex_test::resetHooks();
 
-      // The Mac Studio on 26 Dec (the numbers: ProSEAlgorithm_test, ProSEResources::databaseParts()): 84.6 GiB next to
+      // The Mac Studio on 26 Dec (the numbers: VerSEAlgorithm_test, VerSEResources::databaseParts()): 84.6 GiB next to
       // the spectra, 'gpu' 'always'. (a) a quarter of the ocean database, one part, killed at 222 GiB: two parts.
       // (b) the whole database, four parts, each searched without the index: ten that keep it.
       // On a device that holds the peptides of these parts (20.8 GiB free).
@@ -7493,7 +7493,7 @@ START_SECTION(([EXTRA] build() with 'gpu' 'auto', a device whose setup fails and
     TEST_EQUAL(index.getNumFragments(), 0)
     TEST_EQUAL(index.querySpectraOnGPU(spectra, db, electron_ions, sms, done), 0)
     if (gives_up) { TEST_EQUAL(log.str().find("GPU context of device") != std::string::npos, true) }
-    // A rebuild (ProSE: for the ions of electron-activated spectra) asks for a device again, whose setup works now: the
+    // A rebuild (VerSE: for the ions of electron-activated spectra) asks for a device again, whose setup works now: the
     // fragments are not indexed on the CPU, which holds them no better than before
     FragmentIndex_test::hooks().setup_fault = false;
     index.clear();
@@ -7944,7 +7944,7 @@ END_SECTION
 
 START_SECTION(([EXTRA] databaseParts() asks the GPU for its memory without choosing a device: the GPU context of a search that then stays on the CPU is still given up))
 {
-  using R = ProSEResources;
+  using R = VerSEResources;
   const std::vector<FASTAFile::FASTAEntry> db{
     {"P1", "", "MKACDEFMGNRHILNPQSTVWYAKMLDENQRT"},
     {"P2", "", "GSAMTNPEDLRKVEACDEFMGNRHYSQLKDWM"}};
@@ -8881,7 +8881,7 @@ START_SECTION(([EXTRA] querySpectraOnGPU() in an open search: the hits of queryS
 }
 END_SECTION
 
-START_SECTION((ProSEResources::SearchSize estimateSize(const std::vector<FASTAFile::FASTAEntry>& db)))
+START_SECTION((VerSEResources::SearchSize estimateSize(const std::vector<FASTAFile::FASTAEntry>& db)))
 {
   // 30,000 different proteins of 200 residues, each twice: estimated from about every 48th sequence
   std::vector<FASTAFile::FASTAEntry> db;

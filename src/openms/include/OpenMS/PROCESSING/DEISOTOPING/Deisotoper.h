@@ -55,7 +55,7 @@ class MSSpectrum;
 
   Typical use cases (in order of frequency in OpenMS):
     - MS/MS pre-processing before peptide spectrum matching
-      (SimpleSearchEngineAlgorithm, ProSEAlgorithm, NuXLDeisotoper,
+      (SimpleSearchEngineAlgorithm, VerSEAlgorithm, NuXLDeisotoper,
       OPXLSpectrumProcessingAlgorithms).
     - DIA fragment-ion cleanup before scoring (TargetedSpectraExtractor,
       SwathQC).

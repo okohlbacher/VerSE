@@ -125,7 +125,7 @@ std::vector<std::vector<float>> PeptDeepMS2Inference::predictMS2(
             // too few rows would leave the last cleavage positions without a prediction (a shorter result). This
             // depends on the peptide (a model with a fixed number of rows predicts the shorter ones), so it is an
             // IllegalArgument, as a peptide too long for the input is, not an InvalidValue (unusable for any peptide):
-            // callers such as ProSE keep the predictions of the other peptides.
+            // callers such as VerSE keep the predictions of the other peptides.
             if (actual_rows < valid_fragments)
             {
               throw Exception::IllegalArgument(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION,
@@ -230,7 +230,7 @@ MSSpectrum PeptDeepMS2Inference::toSpectrum(const AASequence& peptide, int charg
             "), as predictMS2() returns it.", std::to_string(prediction.size()));
     }
 
-    // The b and y ions, with m/z and names as TheoreticalSpectrumGenerator makes them (the values ProSE exports): of
+    // The b and y ions, with m/z and names as TheoreticalSpectrumGenerator makes them (the values VerSE exports): of
     // charge 1 and, for precursors of charge 2 or more, 2 (peptdeep masks fragment charges above the precursor's). One
     // generator per thread: its masses are summed residue by residue, once per peptide.
     thread_local const TheoreticalSpectrumGenerator generator = []() {
@@ -282,7 +282,7 @@ MSSpectrum PeptDeepMS2Inference::toSpectrum(const AASequence& peptide, int charg
     }
 
     // relative to the most intense emitted fragment (predictMS2() normalises over all channels, including those not
-    // emitted); those at or below min_intensity are left out (as ProSE does, with 0.01)
+    // emitted); those at or below min_intensity are left out (as VerSE does, with 0.01)
     float apex = 0.0f;
     for (const Fragment& fragment : fragments) { apex = std::max(apex, fragment.value); }
     std::vector<Fragment> kept;

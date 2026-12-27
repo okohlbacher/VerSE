@@ -665,7 +665,7 @@ START_SECTION([EXTRA] subset_mode out_of_fold: no row is scored by a model that 
     par.setValue("subset_mode", mode);
     par.setValue("num_threads", threads);
     par.setValue("post_processing_tdc", tdc);
-    // as ProSE (the 'logistic_regression' PEPs differ slightly with one OpenMP thread, also without a cap)
+    // as VerSE (the 'logistic_regression' PEPs differ slightly with one OpenMP thread, also without a cap)
     par.setValue("pep_method", "nonparametric");
     if (tweak) tweak(par);
     p.setParameters(par);
@@ -1766,7 +1766,7 @@ START_SECTION([EXTRA] nonparametric PEP with fewer than 4 distinct scores)
   // values yields fewer than 4 PEP bins, which are padded to 4 for the PEP
   // spline. They used to be padded with tied scores, so the spline asserted
   // (dx > 0) in Debug builds and divided by zero in Release builds (Percolator
-  // before upstream #408). Seen with ProSE -rescore, which uses these settings.
+  // before upstream #408). Seen with VerSE -rescore, which uses these settings.
   RescoreInput input;
   input.feature_names = StringList{"f0"};
   for (size_t i = 0; i < 200; ++i)

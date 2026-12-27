@@ -756,7 +756,7 @@ if(WITH_ONNX)
     source/ML/PEPTDEEP/PeptDeepMS2Inference.cpp
     source/ANALYSIS/ID/PeptDeepRescoring.cpp
   )
-  # Lets dependent code (e.g. ProSEAlgorithm) compile out the PeptDeep calls when the
+  # Lets dependent code (e.g. VerSEAlgorithm) compile out the PeptDeep calls when the
   # runtime is absent, the same way WITH_OPENTIMS / WITH_THERMO_RAW are handled.
   target_compile_definitions(OpenMS PUBLIC WITH_ONNX=1)
 endif()

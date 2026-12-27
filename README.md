@@ -1,14 +1,16 @@
-# ProSE-GPU
+# VerSE
 
-ProSE is the peptide search engine of [OpenMS](https://www.openms.org/). This version searches on the GPU, on NVIDIA cards (CUDA) and on Apple silicon (Metal), and its CPU search is faster, too. The results are those of the CPU version.
+**VERy fast peptide Search Engine**
 
-The repository contains the development version of OpenMS (commit [`9a411ee438`](https://github.com/OpenMS/OpenMS/commit/9a411ee438)) with the GPU version of ProSE on top. It is not an official OpenMS release.
+VerSE identifies peptides in mass spectra (MS/MS). It searches on the GPU, on NVIDIA cards (CUDA) and on Apple silicon (Metal), or on the CPU. VerSE continues ProSE, the peptide search engine of [OpenMS](https://www.openms.org/): it runs the same search with the same options and gives the same results, but faster, also without a GPU.
+
+The repository contains the development version of OpenMS (commit [`9a411ee438`](https://github.com/OpenMS/OpenMS/commit/9a411ee438)) with VerSE in place of ProSE. It is not an official OpenMS release.
 
 ## Speed
 
-90 HLA class II runs, unspecific search of the human proteome (peptides of 8 to 25 residues) with mass calibration, which is on by default. Both sides ran on the same machine, or on one with the same processors, with the same number of CPU cores. The CPU version is ProSE of the OpenMS development version.
+90 HLA class II runs, unspecific search of the human proteome (peptides of 8 to 25 residues) with mass calibration, which is on by default. Both sides ran on the same machine, or on one with the same processors, with the same number of CPU cores. ProSE is that of the OpenMS development version, which searches on the CPU only.
 
-| Computer | GPU | CPU cores | CPU version (s) | ProSE-GPU (s) | Speedup |
+| Computer | GPU | CPU cores | ProSE (s) | VerSE (s) | Speedup |
 |---|---|---|---|---|---|
 | Server | NVIDIA H200, 141 GB | 96 | 813 | 12.3 | 66× |
 | Server | NVIDIA H100, 80 GB | 64 | 1,039 | 21.2 | 49× |
@@ -17,11 +19,11 @@ The repository contains the development version of OpenMS (commit [`9a411ee438`]
 | Windows PC | NVIDIA RTX 5070, 12 GB | 12 | 8,119 | 274 | 30× |
 | Server | none | 64 | 3,253 | 138 | 24× |
 
-353 such runs take 35 s instead of 56 min on the H200. Searches of a few files, tryptic searches, and searches of small databases gain less: without a GPU, ten tryptic files are searched 2 to 3 times as fast as with the CPU version, and a single small file gains little. All measurements, parameters, and scripts are in [`benchmarks/prose-gpu`](benchmarks/prose-gpu/README.md).
+353 such runs take 35 s instead of 56 min on the H200. Searches of a few files, tryptic searches, and searches of small databases gain less: without a GPU, ten tryptic files are searched 2 to 3 times as fast as with ProSE, and a single small file gains little. All measurements, parameters, and scripts are in [`benchmarks/verse`](benchmarks/verse/README.md).
 
 ## Install
 
-The [releases](https://github.com/okohlbacher/OpenMS-prose-gpu/releases) contain the program for the command line. [ProSE desktop](https://github.com/okohlbacher/prose-gui/releases) is an application with a graphical user interface that includes it.
+The [releases](https://github.com/okohlbacher/VerSE/releases) contain the program for the command line. [VerSE desktop](https://github.com/okohlbacher/VerSE-gui/releases) is an application with a graphical user interface that includes it.
 
 | System | GPU | Needs |
 |---|---|---|
@@ -30,26 +32,27 @@ The [releases](https://github.com/okohlbacher/OpenMS-prose-gpu/releases) contain
 | macOS 15 or later, Apple silicon | the GPU of the processor | nothing else |
 | Linux, ARM (as above) | none, searches on the CPU | nothing else |
 
-Tested with NVIDIA A30, H100, H200, and RTX 5070 and with Apple M3 Ultra and M4 Max. The CUDA toolkit is needed only to build the program. Without a usable GPU, ProSE searches on the CPU.
+Tested with NVIDIA A30, H100, H200, and RTX 5070 and with Apple M3 Ultra and M4 Max. The CUDA toolkit is needed only to build the program. Without a usable GPU, VerSE searches on the CPU.
 
-Unpack the archive; the program is `bin/ProSE` in the folder `prose`.
+Unpack the archive; the program is `bin/VerSE` in the folder `verse`.
 
-- On macOS, a browser marks downloaded programs as unsafe: `xattr -dr com.apple.quarantine prose` removes the mark.
-- To read Thermo `.raw` files, set the environment variable `DOTNET_ROOT` to the path of the folder `prose/dotnet`.
+- On macOS, a browser marks downloaded programs as unsafe: `xattr -dr com.apple.quarantine verse` removes the mark.
+- To read Thermo `.raw` files, set the environment variable `DOTNET_ROOT` to the path of the folder `verse/dotnet`.
 
 ## Use
 
-    ProSE -in run1.mzML run2.mzML -out run1.idXML run2.idXML -database human.fasta -threads 0
+    VerSE -in run1.mzML run2.mzML -out run1.idXML run2.idXML -database human.fasta -threads 0
 
 - **Give all files of a study to one call.** The fragment index is then built once, and the next file is read during a search; with 12 or more threads, several files are also searched and rescored at the same time.
 - **`-threads 0`** uses all CPU cores; the default is one thread. The CPU cores still do the reading, the final scoring, and the rescoring, so their number matters with a GPU as well.
+- **Coming from ProSE:** replace `ProSE` by `VerSE` in the command. The options are the same, and VerSE takes parameter files (`-ini`) of ProSE. In the results, the search engine is named VerSE.
 - **Output:** `-out` writes one idXML file per run. `-out_qpx DIR` writes the results as Parquet tables in the [QPX](https://github.com/bigbio/qpx) format instead, in less than a tenth of the space.
 - **`-Search:gpu auto`** is the default: open searches and large closed searches use the GPU, small closed searches the CPU. NVIDIA cards of the GTX and RTX 20 series cannot run open searches; the CPU does these. `always` uses the GPU for every search and stops with an error if there is none; `off` searches on the CPU.
-- **Several GPUs:** by default, ProSE uses one NVIDIA card, the one with the most free memory. To use several cards for a closed search, list them in `CUDA_VISIBLE_DEVICES`; cards whose memory another program uses are left out.
-- **Memory:** ProSE splits the database into parts if the main memory does not hold its index. If only the GPU does not hold it, ProSE splits the database if there are enough files: at least three, and five for 8 parts, the most with mass calibration. Otherwise, the GPU searches without an index. The log states the plan and the reason. For an unspecific search of one or two files on a computer with little memory, `-Search:low_memory true` can be faster; it searches on the CPU only.
+- **Several GPUs:** by default, VerSE uses one NVIDIA card, the one with the most free memory. To use several cards for a closed search, list them in `CUDA_VISIBLE_DEVICES`; cards whose memory another program uses are left out.
+- **Memory:** VerSE splits the database into parts if the main memory does not hold its index. If only the GPU does not hold it, VerSE splits the database if there are enough files: at least three, and five for 8 parts, the most with mass calibration. Otherwise, the GPU searches without an index. The log states the plan and the reason. For an unspecific search of one or two files on a computer with little memory, `-Search:low_memory true` can be faster; it searches on the CPU only.
 - **On Windows,** set the environment variable `OMP_WAIT_POLICY=PASSIVE`.
 
-`ProSE --helphelp` lists all options.
+`VerSE --helphelp` lists all options.
 
 ## Build
 

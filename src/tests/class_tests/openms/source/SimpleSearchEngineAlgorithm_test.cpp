@@ -149,7 +149,7 @@ END_SECTION
 
 START_SECTION(([EXTRA] preprocessSpectra_ keeps a fragment ion that has a small peak one isotope spacing below it))
 {
-  // b2 of TMTpro-YMATQLLAK-TMTpro (see the same section in ProSEAlgorithm_test): the TMTpro label's
+  // b2 of TMTpro-YMATQLLAK-TMTpro (see the same section in VerSEAlgorithm_test): the TMTpro label's
   // isotope impurity puts a 5% peak 1.00335 Da below the ion. That peak must not become the
   // monoisotopic peak of the envelope; previously the ion and its +1 isotope were removed as its
   // isotopes. Regular envelopes are still deisotoped: a 1+ envelope keeps its monoisotopic peak

@@ -142,7 +142,7 @@ namespace OpenMS
        *
        * The search engine's features are the meta value 'extra_features' of @p search_parameters (a comma-separated
        * list of meta values of the hits, as the search engines and PSMFeatureExtractor annotate them); without it, the
-       * main score ("score"). PercolatorAdapter, ProSE and OpenNuXL rescore their PSMs on this feature set (store(),
+       * main score ("score"). PercolatorAdapter, VerSE and OpenNuXL rescore their PSMs on this feature set (store(),
        * Percolator::rescorePSMs()).
        */
       static StringList getFeatureSet(const ProteinIdentification::SearchParameters& search_parameters,

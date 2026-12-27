@@ -270,9 +270,9 @@ namespace
   /// The steps of the provenanceView() and writeDataset() sections
   vector<QPXDatasetExport::ProvenanceStep> provenanceSteps()
   {
-    QPXDatasetExport::ProvenanceStep search{"database_search", "peptide_search", "ProSE",
+    QPXDatasetExport::ProvenanceStep search{"database_search", "peptide_search", "VerSE",
                                             {{"precursor_mass_tolerance", "10"}, {"enzyme", "Trypsin"}}, "{\"a\":1}", {"psm"}};
-    QPXDatasetExport::ProvenanceStep fdr{"fdr_filtering", "psm_fdr", "ProSE", {}, "", {}};
+    QPXDatasetExport::ProvenanceStep fdr{"fdr_filtering", "psm_fdr", "VerSE", {}, "", {}};
     return {search, fdr};
   }
 }
@@ -741,7 +741,7 @@ START_SECTION((static std::shared_ptr<arrow::Table> provenanceView(const std::ve
   TEST_EQUAL(ArrowIOHelpers::getInt32Value(order, 1), 2)
   TEST_STRING_EQUAL(ArrowIOHelpers::getStringValue(ArrowIOHelpers::getColumn(table, "step_category"), 0), "database_search")
   TEST_STRING_EQUAL(ArrowIOHelpers::getStringValue(ArrowIOHelpers::getColumn(table, "step_name"), 1), "psm_fdr")
-  TEST_STRING_EQUAL(ArrowIOHelpers::getStringValue(ArrowIOHelpers::getColumn(table, "tool_name"), 0), "ProSE")
+  TEST_STRING_EQUAL(ArrowIOHelpers::getStringValue(ArrowIOHelpers::getColumn(table, "tool_name"), 0), "VerSE")
   const auto version = ArrowIOHelpers::getColumn(table, "tool_version");
   TEST_STRING_EQUAL(ArrowIOHelpers::getStringValue(version, 0), VersionInfo::getVersion())
   TEST_STRING_EQUAL(ArrowIOHelpers::getStringValue(version, 1), VersionInfo::getVersion())

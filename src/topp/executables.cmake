@@ -113,7 +113,7 @@ openms_topp_tool(PeakPickerHiRes                  "Spectrum processing: Centroid
 openms_topp_tool(PeakPickerIterative              "Spectrum processing: Centroiding")
 openms_topp_tool(PeakPickerIM                     "Spectrum processing: Centroiding")
 openms_topp_tool(PeptideIndexer                   "Identification Processing")
-openms_topp_tool(ProSE                            "Identification of Proteins and Peptides (SearchEngines)")
+openms_topp_tool(VerSE                            "Identification of Proteins and Peptides (SearchEngines)")
 openms_topp_tool(PercolatorAdapter                "Identification Processing")
 openms_topp_tool(PhosphoScoring                   "Identification Processing")
 openms_topp_tool(ProteinInference                 "Identification Processing")

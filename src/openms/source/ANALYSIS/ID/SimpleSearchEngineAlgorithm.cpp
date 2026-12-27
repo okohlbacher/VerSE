@@ -275,7 +275,7 @@ namespace OpenMS
       // With the library default of 2, a small peak one isotope spacing below a fragment ion
       // became the envelope's monoisotopic peak and the ion itself was removed as its isotope.
       // TMT/TMTpro-labelled fragments carry such a peak (reagent isotope impurity), and dense
-      // spectra often hold one by chance. ProSE makes the same call (OpenMS#10391).
+      // spectra often hold one by chance. VerSE makes the same call (OpenMS#10391).
       if (do_deisotope)
       {
         Deisotoper::deisotopeAndSingleCharge(exp[exp_index],
@@ -497,7 +497,7 @@ void SimpleSearchEngineAlgorithm::postProcessHits_(const PeakMap& exp,
 
               if (annotation_matched_ion_current)
               {
-                // See ProSEAlgorithm.cpp for the 1-to-1 alignment assumption.
+                // See VerSEAlgorithm.cpp for the 1-to-1 alignment assumption.
                 matched_ion_current += spec[exp_idx].getIntensity();
               }
 

@@ -52,7 +52,7 @@ namespace OpenMS
     credited, absent ions debited by what the run has taught about them), the fraction of the predicted ion presence
     that was observed, and the fraction of the ions most likely to be present that were observed. The model carries no
     pre-trained tables; it is meant to be trained on the run it scores, with the PSMs it scores held out from its
-    training data (see ProSEAlgorithm, annotate:self_trained_ion_priors, which trains one model per half of the
+    training data (see VerSEAlgorithm, annotate:self_trained_ion_priors, which trains one model per half of the
     spectra and scores each half with the model of the other half).
 
     The peaks are read from PeakLists, a compact copy of the spectra (m/z and intensity-rank bin per peak). Matching
@@ -137,7 +137,7 @@ namespace OpenMS
       Size memoryUsage() const;
 
     private:
-      friend class ProSEAlgorithm;
+      friend class VerSEAlgorithm;
       /// Spill to a process-local scratch file and release the resident lists.
       void spill(const std::string& path);
       /// Restore the exact m/z values and ranks written by spill().

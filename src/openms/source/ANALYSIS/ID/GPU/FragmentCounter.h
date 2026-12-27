@@ -169,7 +169,7 @@ namespace OpenMS::Internal::GPU
     Modification modifications[MAX_MODIFICATIONS];
   };
 
-  /// What FragmentIndex tells a PeptideCounter about a fragment index on the device (ProSEResources decides where it is built)
+  /// What FragmentIndex tells a PeptideCounter about a fragment index on the device (VerSEResources decides where it is built)
   struct IndexRequest
   {
     /// NONE: count without an index; DEVICE: the GPU builds it; HOST: the CPU builds it (Metal only, else as DEVICE)

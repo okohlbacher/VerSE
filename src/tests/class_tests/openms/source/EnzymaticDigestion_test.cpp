@@ -362,7 +362,7 @@ START_SECTION([EXTRA] digestUnmodified on a fully empty sequence must not crash 
   // any min_length >= 1 is already caught by the pre-existing "too short" guard):
   //  1) digestAfterTokenize_()'s "no cleavage site" branch computed `sequence.size() - 1` as the
   //     *length* of the one reported span. For an empty sequence (size() == 0), that underflowed to
-  //     SIZE_MAX. Real caller impact: OpenMS::FragmentIndex (used by the ProSE TOPP tool) takes the
+  //     SIZE_MAX. Real caller impact: OpenMS::FragmentIndex (used by the VerSE TOPP tool) takes the
   //     reported (start, length) span and constructs
   //     std::string_view(protein.sequence.data() + start, length) directly from it (FragmentIndex.cpp,
   //     the digestUnmodified() call in its "else" branch for proteins with an empty sequence) - an

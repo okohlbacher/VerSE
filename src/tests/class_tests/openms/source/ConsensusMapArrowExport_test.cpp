@@ -1552,7 +1552,7 @@ END_SECTION
 START_SECTION(([EXTRA] a psm view exported without a feature view leaves feature_id null))
 {
   // The spec's answer for an unlinked PSM is null, not a fabricated reference. Every psm-only
-  // producer (ProSE, any search engine) takes this path.
+  // producer (VerSE, any search engine) takes this path.
   ConsensusMap cmap = createTestConsensusMap();
   PeptideIdentificationList all_pepids;
   for (const auto& cf : cmap)

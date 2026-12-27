@@ -191,7 +191,7 @@ END_SECTION
 
 START_SECTION((static void store(const std::string& pin_file, const PeptideIdentificationList& peptide_ids, const StringList& feature_set, const std::string& enz, int min_charge, int max_charge)))
 {
-  // Validates the -out_pin output that PercolatorAdapter/ProSE/OpenNuXL emit:
+  // Validates the -out_pin output that PercolatorAdapter/VerSE/OpenNuXL emit:
   // the header line must be the exact column contract Percolator parses
   // (SpecId Label ScanNr ... Peptide Proteins) and store() must compute and
   // write the standard per-PSM features (stampPinFeaturesOnHits). Build one
@@ -468,7 +468,7 @@ START_SECTION(([EXTRA] stampPinFeaturesOnHits: the enzyme features with Protease
     return std::make_tuple(static_cast<int>(stamped.getMetaValue("enzN")), static_cast<int>(stamped.getMetaValue("enzC")),
                            static_cast<int>(stamped.getMetaValue("enzInt")));
   };
-  // ProSE -out_pin passed 'Trypsin/P', which used to count every site (1, 1, 8)
+  // VerSE -out_pin passed 'Trypsin/P', which used to count every site (1, 1, 8)
   for (const std::string enzyme : {"Trypsin/P", "trypsinp", "Trypsin", "trypsin"})
   {
     TEST_TRUE(stamp(enzyme) == std::make_tuple(0, 1, 1))

@@ -61,7 +61,7 @@ START_TEST(PercolatorPosteriorEstimator, "$Id$")
 
 // The PEP spline needs strictly increasing bin medians: in the Percolator before
 // upstream #408 (a9783ee8), tied medians asserted in Debug builds (dx > 0) and
-// divided by zero in Release builds (seen with ProSE -rescore: nonparametric PEP,
+// divided by zero in Release builds (seen with VerSE -rescore: nonparametric PEP,
 // no-terminate flag set). Upstream now merges equal knots and pads distinctly.
 Globals::getInstance()->setNoTerminate(true);
 

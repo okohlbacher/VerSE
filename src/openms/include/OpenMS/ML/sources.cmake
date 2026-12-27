@@ -4,7 +4,7 @@ set(directory include/OpenMS/ML)
 ### list all header files of the directory here
 set(sources_list_h
     # Constants mirrored from peptdeep plus small helpers over them. Header-only and free of
-    # ONNX, and ProSE registers the same 'peptdeep:instrument' values with and without ONNX
+    # ONNX, and VerSE registers the same 'peptdeep:instrument' values with and without ONNX
     # support, so an ini file stays portable between the two builds.
     PEPTDEEP/PeptDeepUtils.h
 )

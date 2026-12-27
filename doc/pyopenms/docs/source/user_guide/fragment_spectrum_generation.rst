@@ -270,7 +270,7 @@ of the :py:class:`~.TheoreticalSpectrumGenerator` (b and y ions of charge 1 and 
     y7+     831.4094 0.06
 
 The model also predicts the loss of phosphoric acid from fragments that contain a phosphorylated
-serine or threonine. Like AlphaPeptDeep's own defaults (and OpenMS' ProSE), :py:meth:`~.PeptDeepMS2Inference.predictSpectra`
+serine or threonine. Like AlphaPeptDeep's own defaults (and OpenMS' VerSE), :py:meth:`~.PeptDeepMS2Inference.predictSpectra`
 leaves these neutral-loss peaks out unless you pass ``modloss=True``; they are then named like
 ``y7-H3O4P1+``, and for phosphopeptides they are often the most intense peaks. No other modification
 gets such a peak.

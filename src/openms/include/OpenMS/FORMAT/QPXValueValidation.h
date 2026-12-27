@@ -37,7 +37,7 @@ namespace OpenMS
     <b>The contract this class enforces</b>
 
     This is the single place the QPX input contract is written down; the tools that offer
-    @c -out_qpx (ProteinQuantifier, ProteomicsLFQ, IsobaricWorkflow, ProSE) point here rather than
+    @c -out_qpx (ProteinQuantifier, ProteomicsLFQ, IsobaricWorkflow, VerSE) point here rather than
     restating it, so it cannot drift from the code. A table that violates it is refused outright:
     the export writes nothing, rather than emitting rows that will not join.
 

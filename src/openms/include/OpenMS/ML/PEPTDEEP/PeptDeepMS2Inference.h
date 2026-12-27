@@ -93,12 +93,12 @@ public:
 
       Its peaks are the b and y ions of charge 1 and, for precursors of charge 2 or more, 2 (peptdeep masks fragment
       charges above the precursor charge), with their predicted intensity relative to the most intense of them (1.0);
-      those at or below @p min_intensity are left out. With the defaults these are the predicted ions ProSE exports.
+      those at or below @p min_intensity are left out. With the defaults these are the predicted ions VerSE exports.
 
       With @p modloss, the modification neutral losses of the model's modloss channels are added: a fragment containing
       a modification of ML::ALPHAPEPTDEEP_MOD_LOSSES (Phospho on S or T) gets a peak at its m/z minus that loss (H3PO4),
       named like TheoreticalSpectrumGenerator's loss peaks ("y7-H3O4P1+"), and the intensities are relative to the most
-      intense of all these peaks. peptdeep itself masks the modloss channels by default (mask_modloss), as do ProSE and
+      intense of all these peaks. peptdeep itself masks the modloss channels by default (mask_modloss), as do VerSE and
       PeptDeepRescoring, hence the default.
 
       Use this to decode predictions made once with predictMS2() (e.g. in batches); predictSpectra() is predictMS2()

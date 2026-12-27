@@ -72,7 +72,7 @@ namespace OpenMS
 {
   namespace Internal
   {
-    // (MetaInfoRegistry.cpp) counts the names that the calling thread registers, for ProSE's registry guard; returns the setting before
+    // (MetaInfoRegistry.cpp) counts the names that the calling thread registers, for VerSE's registry guard; returns the setting before
     bool countMetaNamesOfThread(bool on);
   }
 

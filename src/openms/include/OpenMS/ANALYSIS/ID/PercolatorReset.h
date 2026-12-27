@@ -28,7 +28,7 @@ namespace OpenMS
     1. PSM-level competition: per spectrum (Input::spectrum) the hit with the best search engine score.
     2. Stem reduction: per stem (unmodified sequence; Input::stems) the best of these PSMs by search engine score; it
        carries that PSM's features and label (label-blind: a sequence with target and decoy PSMs is one stem). Every
-       stem is considered ("PSM-only" protocol of the paper: ProSE's decoys are reversed proteins, which give no fixed
+       stem is considered ("PSM-only" protocol of the paper: VerSE's decoys are reversed proteins, which give no fixed
        target-decoy peptide pairing).
     3. Coin: every decoy stem is a training decoy or an estimating decoy, by an independent Bernoulli(1/2) coin:
        bit 0 of a 64-bit hash of (salt, stem). Pseudo-targets = targets + estimating decoys.
@@ -58,7 +58,7 @@ namespace OpenMS
     decoy with probability 1/2 instead of 2/3; such stems count twice in the positive-set and final estimates (training
     and estimating decoy 1/4 each against 1/2 for the null target), and the final estimate's offset is then the largest
     weight, (sum of the weights + 2) / max(T, 1) (with + 1, a block of shared null hypotheses is anti-conservative). The detection needs the complete protein evidence of every decoy hit (all proteins that contain its
-    sequence, as ProSE reports them): a shared sequence reported with the proteins of one set only counts once and its
+    sequence, as VerSE reports them): a shared sequence reported with the proteins of one set only counts once and its
     hypotheses are then under-estimated. Equal shares do not prove
     exchangeability: the two sets must be built so that a null hypothesis really has two independent decoys of the
     target's distribution (e.g. no sequences shared between the sets, the same multiplicity of sequences in both).

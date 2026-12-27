@@ -302,7 +302,7 @@ namespace OpenMS
     {
       throw Exception::MissingInformation(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION,
         "No PSM carries peak annotations, so every MS2 feature would be zero. Re-run the "
-        "search with fragment annotation enabled (ProSE: annotate:PSM contains 'ALL' or "
+        "search with fragment annotation enabled (VerSE: annotate:PSM contains 'ALL' or "
         "'fragment_annotation').");
     }
     if (!unannotated_runs.empty())

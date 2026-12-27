@@ -55,7 +55,7 @@ using namespace std;
 Posterior error probabilities (PEPs) are estimated separately for each search engine (and charge state, if @p split_charge is set,
 and MS run, if @p split_run is set).
 The search engine scores are transformed such that higher scores are better (e.g. -log10 of e-values).
-X! Tandem, Mascot, MyriMatch, OMSSA, MS-GF+, Comet, MSFragger, SpectraST, Sage, SimpleSearchEngine and ProSE have a dedicated score selection.
+X! Tandem, Mascot, MyriMatch, OMSSA, MS-GF+, Comet, MSFragger, SpectraST, Sage, SimpleSearchEngine, ProSE and VerSE have a dedicated score selection.
 For other search engines, the main score of the identifications is used, unless it is already a probability (e.g. a q-value or PEP).
 
 <B>Target-decoy based estimation (recommended)</B>

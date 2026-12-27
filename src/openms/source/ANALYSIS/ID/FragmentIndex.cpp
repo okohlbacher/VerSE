@@ -7,7 +7,7 @@
 // --------------------------------------------------------------------------
 
 #include <OpenMS/ANALYSIS/ID/FragmentIndex.h>
-#include <OpenMS/ANALYSIS/ID/PROSE/ProSEResources.h>
+#include <OpenMS/ANALYSIS/ID/VERSE/VerSEResources.h>
 #include "../../DATASTRUCTURES/RegularExpressionInternal.h"
 #include <OpenMS/CHEMISTRY/AAIndex.h>
 #include <OpenMS/CHEMISTRY/AASequence.h>
@@ -1955,12 +1955,12 @@ namespace OpenMS
     }
   }
 
-  ProSEResources::SearchSize FragmentIndex::estimateSize(const std::vector<FASTAFile::FASTAEntry>& db, const Size first, Size last)
+  VerSEResources::SearchSize FragmentIndex::estimateSize(const std::vector<FASTAFile::FASTAEntry>& db, const Size first, Size last)
   {
     constexpr size_t SAMPLED_RESIDUES = 250'000; // the peptides of about so many are generated
     constexpr size_t SAMPLED_PEPTIDES = 100'000; // the fragments of about so many of these are counted
     clear();
-    ProSEResources::SearchSize size;
+    VerSEResources::SearchSize size;
     last = std::min(last, db.size());
     for (Size i = first; i < last; ++i) size.residues += db[i].sequence.size();
     estimate_stride_ = std::max<size_t>(1, size.residues / SAMPLED_RESIDUES);
@@ -1992,24 +1992,24 @@ namespace OpenMS
     bool deviceIndexInMemory([[maybe_unused]] const size_t test_memory)
     {
 #if defined(WITH_CUDA) || defined(WITH_METAL)
-      if constexpr (ProSEResources::GPU_SHARES_MEMORY)
+      if constexpr (VerSEResources::GPU_SHARES_MEMORY)
       {
         const size_t memory = test_memory != std::numeric_limits<size_t>::max() ? test_memory : Internal::GPU::FragmentCounter::freeMemory(0);
-        return memory > ProSEResources::GPU_INDEX_KEEP_FREE;
+        return memory > VerSEResources::GPU_INDEX_KEEP_FREE;
       }
 #endif
       return false;
     }
   }
 
-  Size FragmentIndex::databaseParts(const std::function<ProSEResources::SearchSize(Size)>& largest_part, const size_t memory_whole, const size_t memory_parts,
+  Size FragmentIndex::databaseParts(const std::function<VerSEResources::SearchSize(Size)>& largest_part, const size_t memory_whole, const size_t memory_parts,
                                     size_t& index_memory, size_t* by_total, const size_t reserve, const bool parts_for_index) const
   {
     if (by_total != nullptr) *by_total = 0;
     // A small index fits the CPU at least: decided without a GPU call (startGPUContext() makes the context meanwhile)
-    const ProSEResources::SearchSize size = largest_part(1);
+    const VerSEResources::SearchSize size = largest_part(1);
     const bool always = param_.getValue("gpu") == "always";
-    const size_t host_memory = ProSEResources::indexMemory(size, false);
+    const size_t host_memory = VerSEResources::indexMemory(size, false);
     index_memory = host_memory;
     if (!always && index_memory <= std::min(memory_whole, size_t(8) << 30)) return 1;
     const auto parts = [&](size_t* const total)
@@ -2017,10 +2017,10 @@ namespace OpenMS
       const bool device_index = !isOpenSearchMode_() && gpuTestHooks_().device_index != 0 && unsuitedForGPUIndex_().empty();
       // More parts than the memory asks for only where each then has a fragment index on the device
       const bool for_index = parts_for_index && device_index;
-      std::function<bool(const ProSEResources::SearchSize&)> index_fits;
-      const std::function<bool(const ProSEResources::SearchSize&)> gpu_holds = gpuHolds_(size, total, for_index ? &index_fits : nullptr);
-      index_memory = !isOpenSearchMode_() && gpu_holds && gpu_holds(size) ? ProSEResources::indexMemory(size, true) : host_memory;
-      return ProSEResources::databaseParts(largest_part, memory_whole, memory_parts, !isOpenSearchMode_(), gpu_holds, always,
+      std::function<bool(const VerSEResources::SearchSize&)> index_fits;
+      const std::function<bool(const VerSEResources::SearchSize&)> gpu_holds = gpuHolds_(size, total, for_index ? &index_fits : nullptr);
+      index_memory = !isOpenSearchMode_() && gpu_holds && gpu_holds(size) ? VerSEResources::indexMemory(size, true) : host_memory;
+      return VerSEResources::databaseParts(largest_part, memory_whole, memory_parts, !isOpenSearchMode_(), gpu_holds, always,
                                            device_index && deviceIndexInMemory(gpuTestHooks_().total_memory), reserve, index_fits); // (the main memory holds it in any case)
     };
     const Size by_quarter = parts(by_total);
@@ -2031,13 +2031,13 @@ namespace OpenMS
     return parts(nullptr);
   }
 
-  size_t FragmentIndex::partMemory(const ProSEResources::SearchSize& part, bool& on_gpu) const
+  size_t FragmentIndex::partMemory(const VerSEResources::SearchSize& part, bool& on_gpu) const
   {
-    const std::function<bool(const ProSEResources::SearchSize&)> gpu_holds = gpuHolds_(part, nullptr, nullptr);
+    const std::function<bool(const VerSEResources::SearchSize&)> gpu_holds = gpuHolds_(part, nullptr, nullptr);
     on_gpu = !isOpenSearchMode_() && gpu_holds && gpu_holds(part);
-    if (!on_gpu) return ProSEResources::indexMemory(part, false);
+    if (!on_gpu) return VerSEResources::indexMemory(part, false);
     const bool device_index = gpuTestHooks_().device_index != 0 && unsuitedForGPUIndex_().empty() && deviceIndexInMemory(gpuTestHooks_().total_memory); // (as in databaseParts())
-    return ProSEResources::indexMemory(part, true) + (device_index ? ProSEResources::deviceIndexMemory(part) : 0);
+    return VerSEResources::indexMemory(part, true) + (device_index ? VerSEResources::deviceIndexMemory(part) : 0);
   }
 
   void FragmentIndex::enumerate_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
@@ -3376,12 +3376,12 @@ namespace OpenMS
       // Peptide-mass mode: the mothers all stay (the entries refer to them by index); the entries no spectrum can reach
       // are left out instead (entry_reach below).
       // The windows are those of @p reach if given: the search is open or not by the parameters, also where the reach is
-      // wider than the limit of a closed search (a calibration pass and the shift it finds, ProSEAlgorithm).
+      // wider than the limit of a closed search (a calibration pass and the shift it finds, VerSEAlgorithm).
       const MSExperiment* spectra = nullptr;
       const Tolerances reach_tolerances = reach != nullptr ? *reach : getTolerances();
       if (searched_spectra && !isOpenSearchMode_()) { spectra = searched_spectra(fi_peptides_.size() + span_repeat_entries_); }
       if (spectra && !is_peptide_mass_mode_) { keepPeptidesInPrecursorWindows_(*spectra, reach_tolerances); }
-      // After searched_spectra(), which may change the threads of this thread (ProSE gives back the threads of a spectra
+      // After searched_spectra(), which may change the threads of this thread (VerSE gives back the threads of a spectra
       // reader that it waited for)
 #ifdef _OPENMP
       const int num_threads = omp_get_max_threads();
@@ -6364,13 +6364,13 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     early_context_ = std::move(early);
   }
 
-  std::function<bool(const ProSEResources::SearchSize&)> FragmentIndex::gpuHolds_(const ProSEResources::SearchSize& size, size_t* const by_total,
-                                                                                  std::function<bool(const ProSEResources::SearchSize&)>* const index_fits) const
+  std::function<bool(const VerSEResources::SearchSize&)> FragmentIndex::gpuHolds_(const VerSEResources::SearchSize& size, size_t* const by_total,
+                                                                                  std::function<bool(const VerSEResources::SearchSize&)>* const index_fits) const
   {
-    using SearchSize = ProSEResources::SearchSize;
+    using SearchSize = VerSEResources::SearchSize;
     const std::string gpu = param_.getValue("gpu").toString();
     const bool open = isOpenSearchMode_();
-    const size_t least = gpu == "auto" && !open ? ProSEResources::gpuMinFragments(num_files_) : 0; // (a smaller part is searched on the CPU)
+    const size_t least = gpu == "auto" && !open ? VerSEResources::gpuMinFragments(num_files_) : 0; // (a smaller part is searched on the CPU)
     if (gpu == "off" || is_peptide_mass_mode_ || size.fragments < least) return {};
     const auto holds = [open, least, bucketsize = size_t(4096)](const size_t memory)
     {
@@ -6383,13 +6383,13 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     };
     const GPUTestHooks_& hooks = gpuTestHooks_();
     // The fragment index: within the memory of the device (CUDA), or by whom Metal builds it, whose main memory holds it
-    // (ProSEResources::databaseParts()): by the CPU, it took three times the CPU time and was no faster than two parts
+    // (VerSEResources::databaseParts()): by the CPU, it took three times the CPU time and was no faster than two parts
     const auto holds_index = [](const size_t memory)
     {
       return std::function<bool(const SearchSize&)>([memory](const SearchSize& s)
       {
-        if (!ProSEResources::GPU_SHARES_MEMORY) return ProSEResources::deviceIndexMemory(s) + ProSEResources::GPU_INDEX_KEEP_FREE <= memory;
-        return !ProSEResources::indexOnGPU() || s.peptides <= Internal::GPU::GPU_BUILD_MAX_BYTES / Internal::GPU::GPU_BUILD_PEPTIDE_BYTES;
+        if (!VerSEResources::GPU_SHARES_MEMORY) return VerSEResources::deviceIndexMemory(s) + VerSEResources::GPU_INDEX_KEEP_FREE <= memory;
+        return !VerSEResources::indexOnGPU() || s.peptides <= Internal::GPU::GPU_BUILD_MAX_BYTES / Internal::GPU::GPU_BUILD_PEPTIDE_BYTES;
       });
     };
     if (!open && by_total != nullptr)
@@ -6407,7 +6407,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
         if (index_fits != nullptr) *index_fits = holds_index(total / 4 * 3);
         OPENMS_LOG_DEBUG << "[FragmentIndex] The search fits a quarter of the GPU's " << (total >> 20) << " MiB: its parts are decided without a GPU context." << std::endl;
         // (what this counts on, for leaveOutFragments_())
-        *by_total = index_fits != nullptr && !ProSEResources::GPU_SHARES_MEMORY ? ProSEResources::deviceIndexMemory(size) + ProSEResources::GPU_INDEX_KEEP_FREE
+        *by_total = index_fits != nullptr && !VerSEResources::GPU_SHARES_MEMORY ? VerSEResources::deviceIndexMemory(size) + VerSEResources::GPU_INDEX_KEEP_FREE
                                                                                 : Internal::GPU::PeptideCounter::requiredMemory(size.peptides, size.residues);
         return quarter_holds;
       }
@@ -6445,7 +6445,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     const auto on_cpu = [this](const std::string& why) { plan_ = "on the CPU (" + why + ")."; };
     // gpu 'auto': a closed search from an upper bound of its fragments, which counts (length - 1) ions per series and
     // peptide, more than an index holds. The number of spectra is not asked, only that of the files: a single one gains nothing.
-    const size_t least = ProSEResources::gpuMinFragments(num_files_);
+    const size_t least = VerSEResources::gpuMinFragments(num_files_);
     const bool too_few = gpu == "auto" && !is_peptide_mass_mode_ && !isOpenSearchMode_() && num_fragments < least
                          && !gpuTestHooks_().small_auto;
     size_t num_residues = 0;
@@ -6528,8 +6528,8 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     std::vector<size_t> free;
     const int device = takeGPU("auto", required, FragmentCounter::chooseDevice(required, free, false), free);
     // (Metal: the main memory holds the index a second time, beside that of the CPU)
-    const size_t memory = ProSEResources::GPU_SHARES_MEMORY ? ProSEResources::availableMemory() : 0;
-    const bool held = memory == 0 || required <= memory - ProSEResources::reserve(memory);
+    const size_t memory = VerSEResources::GPU_SHARES_MEMORY ? VerSEResources::availableMemory() : 0;
+    const bool held = memory == 0 || required <= memory - VerSEResources::reserve(memory);
     if (device >= 0 && held && FragmentCounter::countsOn(device)) return;
     open_search_on_cpu_.on = true;
     const std::string needs = " the " + std::to_string(required >> 20) + " MiB of free memory that the index of the open search needs";
@@ -6539,8 +6539,8 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
 
   bool FragmentIndex::hostHolds_(const size_t num_fragments)
   {
-    const size_t memory = ProSEResources::availableMemory();
-    return !gpuTestHooks_().no_host_index && (memory == 0 || ProSEResources::hostIndexFits(num_fragments, 0, 0, memory));
+    const size_t memory = VerSEResources::availableMemory();
+    return !gpuTestHooks_().no_host_index && (memory == 0 || VerSEResources::hostIndexFits(num_fragments, 0, 0, memory));
   }
 
   void FragmentIndex::replaceLostGPU_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries)
@@ -6678,14 +6678,14 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
         const GPUTestHooks_& hooks = gpuTestHooks_();
         IndexRequest request;
         request.build = hooks.device_index == 0 ? IndexRequest::NONE
-                        : hooks.device_index == 1 || ProSEResources::indexOnGPU() ? IndexRequest::DEVICE : IndexRequest::HOST;
+                        : hooks.device_index == 1 || VerSEResources::indexOnGPU() ? IndexRequest::DEVICE : IndexRequest::HOST;
         request.top_n = static_cast<uint32_t>(max_processed_hits_);
         int max_threads = 1;
 #ifdef _OPENMP
         max_threads = omp_get_max_threads();
 #endif
         request.threads = static_cast<uint32_t>(max_threads);
-        request.keep_free = ProSEResources::GPU_INDEX_KEEP_FREE;
+        request.keep_free = VerSEResources::GPU_INDEX_KEEP_FREE;
         request.most_fragments = bonds * (m.num_prefix_electron + m.num_suffix_electron);
         request.unsuited = unsuitedForGPUIndex_();
         request.fault = hooks.index_fault;
@@ -6893,7 +6893,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     {
 #ifdef _OPENMP
       const int all = omp_get_max_threads();
-      return shared != nullptr ? all : ProSEResources::feederThreads(all);
+      return shared != nullptr ? all : VerSEResources::feederThreads(all);
 #else
       return 1;
 #endif
@@ -7565,8 +7565,8 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
 
   void FragmentIndex::planOpenSearch_() {}
 
-  std::function<bool(const ProSEResources::SearchSize&)> FragmentIndex::gpuHolds_(const ProSEResources::SearchSize& /*size*/, size_t* /*by_total*/,
-                                                                                  std::function<bool(const ProSEResources::SearchSize&)>* /*index_fits*/) const { return {}; }
+  std::function<bool(const VerSEResources::SearchSize&)> FragmentIndex::gpuHolds_(const VerSEResources::SearchSize& /*size*/, size_t* /*by_total*/,
+                                                                                  std::function<bool(const VerSEResources::SearchSize&)>* /*index_fits*/) const { return {}; }
 
   bool FragmentIndex::setUpDeviceInBuild_(const std::vector<FASTAFile::FASTAEntry>& /*fasta_entries*/, size_t /*num_fragments*/) { return true; }
 
@@ -7728,8 +7728,8 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     defaults_.setValue("decoys", "false", "Should decoys be generated?");
     defaults_.setValidStrings("decoys", {"true","false"} );
     defaults_.setValue("annotate:PSM",  std::vector<std::string>{"ALL"}, "Annotations added to each PSM.");
-    // Kept in sync with ProSEAlgorithm's own "annotate:PSM" valid-strings list
-    // (ProSEAlgorithm.cpp) — both declare this parameter since the merged Search:
+    // Kept in sync with VerSEAlgorithm's own "annotate:PSM" valid-strings list
+    // (VerSEAlgorithm.cpp) — both declare this parameter since the merged Search:
     // subtree is passed down to FragmentIndex as well.
     defaults_.setValidStrings("annotate:PSM",
                               std::vector<std::string>{

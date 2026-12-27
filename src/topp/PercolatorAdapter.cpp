@@ -342,7 +342,7 @@ protected:
       {"decoy_pattern",       getStringOption_("decoy_pattern")},
       {"post_processing_tdc", static_cast<int>(getFlag_("post_processing_tdc"))},
       {"train_best_positive", static_cast<int>(getFlag_("train_best_positive"))},
-      // the training schedule of the in-process backend ("true" or "false", explicitly: its default differs from ProSE's)
+      // the training schedule of the in-process backend ("true" or "false", explicitly: its default differs from VerSE's)
       {"classic_training",    in_process ? DataValue(getStringOption_("classic_training")) : DataValue::EMPTY}};
     Percolator::markRescoredRuns(prot_ids, "PercolatorAdapter", settings, version_string);
   }
@@ -664,10 +664,10 @@ protected:
       // PercolatorInfile removes the precursor isotope error as observed minus theoretical. ProSE before
       // report:isotope_error_convention (and with its setting 'theoretical_minus_observed') wrote the opposite sign
       // and no 'isotope_error_convention' search parameter.
-      if (protein_ids.front().getSearchEngine() == "ProSE"
+      if ((protein_ids.front().getSearchEngine() == "ProSE" || protein_ids.front().getSearchEngine() == "VerSE")
           && !protein_ids.front().getSearchParameters().metaValueExists("isotope_error_convention"))
       {
-        OPENMS_LOG_WARN << "Warning: '" << in << "' comes from a ProSE search without the search parameter "
+        OPENMS_LOG_WARN << "Warning: '" << in << "' comes from a search with " << protein_ids.front().getSearchEngine() << " without the search parameter "
                         << "'isotope_error_convention' (ProSE before OpenMS 3.7, or report:isotope_error_convention="
                         << "theoretical_minus_observed). Its 'isotope_error' has the opposite sign, so dm and absdm of "
                         << "PSMs with a nonzero isotope error contain twice the isotope offset instead of none. Search "

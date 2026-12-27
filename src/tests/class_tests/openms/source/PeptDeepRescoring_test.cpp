@@ -270,7 +270,7 @@ START_SECTION((void annotate(const PeakMap& spectra, std::vector<ProteinIdentifi
   }
   else
   {
-    // A caller that loads the models once for all its inputs (ProSE, for the files of a search): the same features and
+    // A caller that loads the models once for all its inputs (VerSE, for the files of a search): the same features and
     // NCE as annotate() with sessions of its own, bit for bit, also when several threads annotate at the same time.
     const std::vector<std::pair<std::string, double>> peaks =
       {{"b2", 400.0}, {"y3", 900.0}, {"y4", 650.0}, {"b3", 280.0}, {"y5", 520.0}};
@@ -428,7 +428,7 @@ START_SECTION([EXTRA] a singly charged PSM whose peaks are the predicted charge 
   }
   else
   {
-    // The case ProSE produces: it annotates fragments up to charge (precursor charge - 1), at least 1, so a singly
+    // The case VerSE produces: it annotates fragments up to charge (precursor charge - 1), at least 1, so a singly
     // charged PSM carries charge 1 annotations only. Its observed intensities are the model's own charge 1
     // prediction, the best possible match. For peptides like QYDGRPLEEGIAR the model puts most of the b/y intensity
     // into the charge 2 channels; compared against observed zeros, these would lower the cosine (to about 0.27).

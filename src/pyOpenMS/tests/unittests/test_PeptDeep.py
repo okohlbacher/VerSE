@@ -321,7 +321,7 @@ def test_predict_spectra_modloss(ms2):
     # no modloss for oxidised M (as in peptdeep) or unmodified peptides
     for pep in ("PEPTM(Oxidation)IDEK", "PEPTIDEK"):
         assert not any("-" in n for n in ms2.predictSpectra(pep, 2, min_intensity=0, modloss=True)[0].getStringDataArrays()[0])
-    # off by default (as in peptdeep, ProSE and its rescoring)
+    # off by default (as in peptdeep, VerSE and its rescoring)
     default, = ms2.predictSpectra("PEPS(Phospho)TIDEK", 2, instrument="Lumos", min_intensity=0)
     assert list(default.getStringDataArrays()[0]) == list(plain.getStringDataArrays()[0])
 
@@ -403,7 +403,7 @@ def test_to_spectrum_checks_the_shape(ms2):
 
 @needs_onnx
 def test_min_intensity_is_exclusive():
-    """Ions at exactly min_intensity are left out, as ProSE leaves out those at 0.01."""
+    """Ions at exactly min_intensity are left out, as VerSE leaves out those at 0.01."""
     pred = np.zeros((7, 8), dtype=np.float32)
     pred[5, 2] = 1.0   # y2+ (cleavage position 5 of 7), the base peak
     pred[0, 0] = 0.5   # b1+

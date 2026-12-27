@@ -1933,13 +1933,13 @@ if (WITH_THERMO_RAW AND THERMO_RAW_TEST_DATA)
   set_tests_properties("TOPP_IsobaricWorkflow_raw_out1" PROPERTIES DEPENDS "TOPP_IsobaricWorkflow_raw;TOPP_IsobaricWorkflow_raw_mzML")
 endif()
 
-# ProSE on Thermo .raw input, read natively, and on the same run in a ZIP archive (.raw.zip). The fixture is
+# VerSE on Thermo .raw input, read natively, and on the same run in a ZIP archive (.raw.zip). The fixture is
 # Angiotensin I, a synthetic standard, searched against its own entry plus 41 human proteins (one of them its precursor
 # angiotensinogen, P01019, in which DRVYIHPFHL is not tryptic). Without decoy PSMs Percolator cannot train, so without
 # rescoring. The archive has to give the PSMs of the .raw file.
 if (WITH_THERMO_RAW AND THERMO_RAW_TEST_DATA)
-  set(_prose_raw_args -Search:rescore false
-    -database ${DATA_DIR_TOPP}/ProSE_raw_database.fasta
+  set(_verse_raw_args -Search:rescore false
+    -database ${DATA_DIR_TOPP}/VerSE_raw_database.fasta
     -Search:precursor:mass_tolerance_lower 10
     -Search:precursor:mass_tolerance_upper 10
     -Search:precursor:mass_tolerance_unit ppm
@@ -1947,43 +1947,43 @@ if (WITH_THERMO_RAW AND THERMO_RAW_TEST_DATA)
     -Search:fragment:mass_tolerance_unit ppm
     -Search:enzyme Trypsin/P
     -Search:decoys auto)
-  add_test("TOPP_ProSE_raw" ${TOPP_BIN_PATH}/ProSE -test -in ${THERMO_RAW_TEST_DATA} ${_prose_raw_args}
-    -out_idxml ${TESTS_TEMP_DIR}/ProSE_raw_out.tmp.idXML)
-  add_test("TOPP_ProSE_raw_check" ${CMAKE_COMMAND}
-    -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_raw_out.tmp.idXML
+  add_test("TOPP_VerSE_raw" ${TOPP_BIN_PATH}/VerSE -test -in ${THERMO_RAW_TEST_DATA} ${_verse_raw_args}
+    -out_idxml ${TESTS_TEMP_DIR}/VerSE_raw_out.tmp.idXML)
+  add_test("TOPP_VerSE_raw_check" ${CMAKE_COMMAND}
+    -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_raw_out.tmp.idXML
     "-DEXPECTED=sequence=\"DRVYIHPFHL\";spectrum_reference=\"controllerType=0 controllerNumber=1 scan="
     -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-  set_tests_properties("TOPP_ProSE_raw_check" PROPERTIES DEPENDS "TOPP_ProSE_raw")
+  set_tests_properties("TOPP_VerSE_raw_check" PROPERTIES DEPENDS "TOPP_VerSE_raw")
   # Floor: 672 PSMs current (588 DRVYIHPFHL, 84 VYIHPFHL); guard ~0.5% below.
-  add_test(NAME "TOPP_ProSE_raw_psm_count"
+  add_test(NAME "TOPP_VerSE_raw_psm_count"
     COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/check_psm_floor.cmake
-      ${TESTS_TEMP_DIR}/ProSE_raw_out.tmp.idXML 668)
-  set_tests_properties("TOPP_ProSE_raw_psm_count" PROPERTIES DEPENDS "TOPP_ProSE_raw")
+      ${TESTS_TEMP_DIR}/VerSE_raw_out.tmp.idXML 668)
+  set_tests_properties("TOPP_VerSE_raw_psm_count" PROPERTIES DEPENDS "TOPP_VerSE_raw")
 
-  get_filename_component(_prose_raw_dir ${THERMO_RAW_TEST_DATA} DIRECTORY)
-  get_filename_component(_prose_raw_name ${THERMO_RAW_TEST_DATA} NAME)
-  add_test(NAME "TOPP_ProSE_raw_zip_prepare"
-    COMMAND ${CMAKE_COMMAND} -E tar cf ${TESTS_TEMP_DIR}/ProSE_raw_zip.tmp.raw.zip --format=zip ${_prose_raw_name}
-    WORKING_DIRECTORY ${_prose_raw_dir})
-  add_test("TOPP_ProSE_raw_zip" ${TOPP_BIN_PATH}/ProSE -test -in ${TESTS_TEMP_DIR}/ProSE_raw_zip.tmp.raw.zip ${_prose_raw_args}
-    -out_idxml ${TESTS_TEMP_DIR}/ProSE_raw_zip_out.tmp.idXML)
-  set_tests_properties("TOPP_ProSE_raw_zip" PROPERTIES DEPENDS "TOPP_ProSE_raw_zip_prepare")
-  add_test("TOPP_ProSE_raw_zip_out1" ${DIFF} -whitelist "spectra_data" "date=" "db=" "db_version="
-    -in1 ${TESTS_TEMP_DIR}/ProSE_raw_zip_out.tmp.idXML -in2 ${TESTS_TEMP_DIR}/ProSE_raw_out.tmp.idXML)
-  set_tests_properties("TOPP_ProSE_raw_zip_out1" PROPERTIES DEPENDS "TOPP_ProSE_raw_zip;TOPP_ProSE_raw")
+  get_filename_component(_verse_raw_dir ${THERMO_RAW_TEST_DATA} DIRECTORY)
+  get_filename_component(_verse_raw_name ${THERMO_RAW_TEST_DATA} NAME)
+  add_test(NAME "TOPP_VerSE_raw_zip_prepare"
+    COMMAND ${CMAKE_COMMAND} -E tar cf ${TESTS_TEMP_DIR}/VerSE_raw_zip.tmp.raw.zip --format=zip ${_verse_raw_name}
+    WORKING_DIRECTORY ${_verse_raw_dir})
+  add_test("TOPP_VerSE_raw_zip" ${TOPP_BIN_PATH}/VerSE -test -in ${TESTS_TEMP_DIR}/VerSE_raw_zip.tmp.raw.zip ${_verse_raw_args}
+    -out_idxml ${TESTS_TEMP_DIR}/VerSE_raw_zip_out.tmp.idXML)
+  set_tests_properties("TOPP_VerSE_raw_zip" PROPERTIES DEPENDS "TOPP_VerSE_raw_zip_prepare")
+  add_test("TOPP_VerSE_raw_zip_out1" ${DIFF} -whitelist "spectra_data" "date=" "db=" "db_version="
+    -in1 ${TESTS_TEMP_DIR}/VerSE_raw_zip_out.tmp.idXML -in2 ${TESTS_TEMP_DIR}/VerSE_raw_out.tmp.idXML)
+  set_tests_properties("TOPP_VerSE_raw_zip_out1" PROPERTIES DEPENDS "TOPP_VerSE_raw_zip;TOPP_VerSE_raw")
 endif()
 
-# ProSE -> ProteomicsLFQ on a FAIMS-DDA LC run with three compensation voltages (FAIMS_DDA_TEST_DATA, see the
-# top-level CMakeLists.txt), searched against the E. coli K12 target-decoy database of the examples. ProSE has to
+# VerSE -> ProteomicsLFQ on a FAIMS-DDA LC run with three compensation voltages (FAIMS_DDA_TEST_DATA, see the
+# top-level CMakeLists.txt), searched against the E. coli K12 target-decoy database of the examples. VerSE has to
 # annotate the compensation voltage of each PSM as FAIMS_CV (not as ion mobility, IM), for each of the three voltages.
 # ProteomicsLFQ splits the run by voltage, quantifies each on its own and merges them. Percolator rescoring (the
 # default) keeps the PEP that ProteomicsLFQ needs.
 if (FAIMS_DDA_TEST_DATA)
   set(_faims_dda_fasta ${DATA_DIR_SHARE}/examples/TOPPAS/data/Identification/target_decoy_Ecoli_K12_TaxID_83333.proteomes.fasta)
-  add_test("TOPP_ProSE_FAIMS_DDA" ${TOPP_BIN_PATH}/ProSE -test
+  add_test("TOPP_VerSE_FAIMS_DDA" ${TOPP_BIN_PATH}/VerSE -test
     -in ${FAIMS_DDA_TEST_DATA}
     -database ${_faims_dda_fasta}
-    -out_idxml ${TESTS_TEMP_DIR}/ProSE_FAIMS_DDA_out.tmp.idXML
+    -out_idxml ${TESTS_TEMP_DIR}/VerSE_FAIMS_DDA_out.tmp.idXML
     -Search:precursor:mass_tolerance_lower 20
     -Search:precursor:mass_tolerance_upper 20
     -Search:precursor:mass_tolerance_unit ppm
@@ -1994,44 +1994,44 @@ if (FAIMS_DDA_TEST_DATA)
     "-Search:modifications:variable" "Oxidation (M)"
     -Search:decoys auto
     -threads 4)
-  set_tests_properties("TOPP_ProSE_FAIMS_DDA" PROPERTIES TIMEOUT 3600)
-  add_test("TOPP_ProSE_FAIMS_DDA_check" ${CMAKE_COMMAND}
-    -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_FAIMS_DDA_out.tmp.idXML
+  set_tests_properties("TOPP_VerSE_FAIMS_DDA" PROPERTIES TIMEOUT 3600)
+  add_test("TOPP_VerSE_FAIMS_DDA_check" ${CMAKE_COMMAND}
+    -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_FAIMS_DDA_out.tmp.idXML
     "-DEXPECTED=name=\"FAIMS_CV\" value=\"-45.0\";name=\"FAIMS_CV\" value=\"-55.0\";name=\"FAIMS_CV\" value=\"-65.0\""
     "-DFORBIDDEN=name=\"IM\""
     -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-  set_tests_properties("TOPP_ProSE_FAIMS_DDA_check" PROPERTIES DEPENDS "TOPP_ProSE_FAIMS_DDA")
+  set_tests_properties("TOPP_VerSE_FAIMS_DDA_check" PROPERTIES DEPENDS "TOPP_VerSE_FAIMS_DDA")
   # Floor on the PSMs at 1% FDR: 26107 current (8697 at -45 V, 8526 at -55 V, 8884 at -65 V); guard ~0.5% below.
-  add_test("TOPP_FalseDiscoveryRate_ProSE_FAIMS_DDA" ${TOPP_BIN_PATH}/FalseDiscoveryRate -test
-    -in ${TESTS_TEMP_DIR}/ProSE_FAIMS_DDA_out.tmp.idXML
-    -out ${TESTS_TEMP_DIR}/ProSE_FAIMS_DDA_fdr.tmp.idXML
+  add_test("TOPP_FalseDiscoveryRate_VerSE_FAIMS_DDA" ${TOPP_BIN_PATH}/FalseDiscoveryRate -test
+    -in ${TESTS_TEMP_DIR}/VerSE_FAIMS_DDA_out.tmp.idXML
+    -out ${TESTS_TEMP_DIR}/VerSE_FAIMS_DDA_fdr.tmp.idXML
     -FDR:PSM 0.01
     -protein false)
-  set_tests_properties("TOPP_FalseDiscoveryRate_ProSE_FAIMS_DDA" PROPERTIES DEPENDS "TOPP_ProSE_FAIMS_DDA")
-  add_test(NAME "TOPP_FalseDiscoveryRate_ProSE_FAIMS_DDA_psm_count"
+  set_tests_properties("TOPP_FalseDiscoveryRate_VerSE_FAIMS_DDA" PROPERTIES DEPENDS "TOPP_VerSE_FAIMS_DDA")
+  add_test(NAME "TOPP_FalseDiscoveryRate_VerSE_FAIMS_DDA_psm_count"
     COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/check_psm_floor.cmake
-      ${TESTS_TEMP_DIR}/ProSE_FAIMS_DDA_fdr.tmp.idXML 25970)
-  set_tests_properties("TOPP_FalseDiscoveryRate_ProSE_FAIMS_DDA_psm_count"
-    PROPERTIES DEPENDS "TOPP_FalseDiscoveryRate_ProSE_FAIMS_DDA")
+      ${TESTS_TEMP_DIR}/VerSE_FAIMS_DDA_fdr.tmp.idXML 25970)
+  set_tests_properties("TOPP_FalseDiscoveryRate_VerSE_FAIMS_DDA_psm_count"
+    PROPERTIES DEPENDS "TOPP_FalseDiscoveryRate_VerSE_FAIMS_DDA")
 
-  add_test("TOPP_ProteomicsLFQ_FAIMS_DDA_ProSE" ${TOPP_BIN_PATH}/ProteomicsLFQ -test
+  add_test("TOPP_ProteomicsLFQ_FAIMS_DDA_VerSE" ${TOPP_BIN_PATH}/ProteomicsLFQ -test
     -in ${FAIMS_DDA_TEST_DATA}
-    -ids ${TESTS_TEMP_DIR}/ProSE_FAIMS_DDA_out.tmp.idXML
+    -ids ${TESTS_TEMP_DIR}/VerSE_FAIMS_DDA_out.tmp.idXML
     -fasta ${_faims_dda_fasta}
     -targeted_only true
     -mass_recalibration false
-    -out ${TESTS_TEMP_DIR}/ProteomicsLFQ_FAIMS_DDA_ProSE.tmp.mzTab
-    -out_cxml ${TESTS_TEMP_DIR}/ProteomicsLFQ_FAIMS_DDA_ProSE.tmp.consensusXML
+    -out ${TESTS_TEMP_DIR}/ProteomicsLFQ_FAIMS_DDA_VerSE.tmp.mzTab
+    -out_cxml ${TESTS_TEMP_DIR}/ProteomicsLFQ_FAIMS_DDA_VerSE.tmp.consensusXML
     -proteinFDR 1.0
     -threads 4)
-  set_tests_properties("TOPP_ProteomicsLFQ_FAIMS_DDA_ProSE" PROPERTIES DEPENDS "TOPP_ProSE_FAIMS_DDA" TIMEOUT 3600)
+  set_tests_properties("TOPP_ProteomicsLFQ_FAIMS_DDA_VerSE" PROPERTIES DEPENDS "TOPP_VerSE_FAIMS_DDA" TIMEOUT 3600)
   # Floor on the quantified PSMs, i.e. the consensus features, after the features of the three voltages are merged:
   # 15574 current; guard ~0.5% below.
-  add_test(NAME "TOPP_ProteomicsLFQ_FAIMS_DDA_ProSE_psm_count"
+  add_test(NAME "TOPP_ProteomicsLFQ_FAIMS_DDA_VerSE_psm_count"
     COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/check_psm_floor.cmake
-      ${TESTS_TEMP_DIR}/ProteomicsLFQ_FAIMS_DDA_ProSE.tmp.consensusXML 15490 "<consensusElement ")
-  set_tests_properties("TOPP_ProteomicsLFQ_FAIMS_DDA_ProSE_psm_count"
-    PROPERTIES DEPENDS "TOPP_ProteomicsLFQ_FAIMS_DDA_ProSE")
+      ${TESTS_TEMP_DIR}/ProteomicsLFQ_FAIMS_DDA_VerSE.tmp.consensusXML 15490 "<consensusElement ")
+  set_tests_properties("TOPP_ProteomicsLFQ_FAIMS_DDA_VerSE_psm_count"
+    PROPERTIES DEPENDS "TOPP_ProteomicsLFQ_FAIMS_DDA_VerSE")
 endif()
 
 #add_test("TOPP_IsobaricAnalyzer_1" ${TOPP_BIN_PATH}/IsobaricAnalyzer -test -in ${DATA_DIR_TOPP}/IsobaricAnalyzer_input_1.mzML ${DATA_DIR_TOPP}/IsobaricAnalyzer_input_1.mzML -ini ${DATA_DIR_TOPP}/IsobaricAnalyzer.ini -out ${TESTS_TEMP_DIR}/IsobaricAnalyzer_output_1.tmp.consensusXML)
@@ -3918,10 +3918,10 @@ set_tests_properties("TOPP_OpenNuXL_legacy_mass_delta_check" PROPERTIES DEPENDS 
 # converted to mzML: both have to give the same identifications. OpenNuXL writes '<input>.ambiguous_masses.csv' next to
 # its input, so the .raw is searched as a copy in the temporary directory, not in the fetched fixture's directory. The
 # fixture is Angiotensin I (DRVYIHPFHL), a synthetic standard without cross-links, searched against its own entry plus
-# 41 human proteins (see TOPP_ProSE_raw).
+# 41 human proteins (see TOPP_VerSE_raw).
 # The Bruker timsTOF .d test is with the other OpenTIMS tests (TOPP_OpenNuXL_DDA), as it needs their symlinked fixture.
 if (WITH_THERMO_RAW AND THERMO_RAW_TEST_DATA)
-  set(_nuxl_raw_args -database ${DATA_DIR_TOPP}/ProSE_raw_database.fasta
+  set(_nuxl_raw_args -database ${DATA_DIR_TOPP}/VerSE_raw_database.fasta
     -precursor:mass_tolerance 10 -precursor:mass_tolerance_unit ppm
     -fragment:mass_tolerance 20 -fragment:mass_tolerance_unit ppm)
   add_test("TOPP_OpenNuXL_raw_prepare" ${CMAKE_COMMAND} -E copy ${THERMO_RAW_TEST_DATA} ${TESTS_TEMP_DIR}/OpenNuXL_raw.tmp.raw)
@@ -6616,160 +6616,164 @@ set_tests_properties("TOPP_SimpleSearchEngine_2_out" PROPERTIES DEPENDS
 "TOPP_SimpleSearchEngine_2")
 
 
-# ProSE:
+# VerSE:
 # Percolator rescoring (Search:rescore) is on by default. The tests of the search itself switch it off
-# ('-Search:rescore false') so they keep testing ProSE's own scores and FDR; Test 11 tests the rescoring.
+# ('-Search:rescore false') so they keep testing VerSE's own scores and FDR; Test 11 tests the rescoring.
 # The tool's configuration (int16: symmetric N-terminal decoys, 'Acetyl (Protein N-term)', terminal features, stratum
-# q-values) differs from ProSEAlgorithm's defaults, and the references of the tests below were made before #10717 (CalcMass
+# q-values) differs from VerSEAlgorithm's defaults, and the references of the tests below were made before #10717 (CalcMass
 # a training feature) and #10713 (recorded charges outside the range searched). The tests set all of these back
-# (_prose_library_defaults; their INIs fix 'decoys' and the variable modifications themselves); TOPP_ProSE_tool_defaults
+# (_verse_library_defaults; their INIs fix 'decoys' and the variable modifications themselves); TOPP_VerSE_tool_defaults
 # runs the tool's configuration.
-set(_prose_library_defaults -Search:decoy_method reverse -Search:rescoring:terminal_features false
+set(_verse_library_defaults -Search:decoy_method reverse -Search:rescoring:terminal_features false
   -Search:rescoring:stratum_q_values false -Search:rescoring:calc_mass_feature true
   -Search:precursor:recorded_charge_outside_range search -Search:precursor:isotope_error_min -1
   -Search:calibration:recalibrate none)
-# (calibration:enabled, the tool's other default, is skipped on these small inputs and tested by ProSE_4, with the
-# recalibration by ProSE_4_recalibrate; the run: exit code 0; the tool's defaults: written with -write_ini and checked,
+# (calibration:enabled, the tool's other default, is skipped on these small inputs and tested by VerSE_4, with the
+# recalibration by VerSE_4_recalibrate; the run: exit code 0; the tool's defaults: written with -write_ini and checked,
 # all ten)
-add_test(NAME "TOPP_ProSE_tool_defaults" COMMAND ${CMAKE_COMMAND}
-  "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;-test;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_idxml;${TESTS_TEMP_DIR}/ProSE_tool_defaults.tmp.idXML"
+add_test(NAME "TOPP_VerSE_tool_defaults" COMMAND ${CMAKE_COMMAND}
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_tool_defaults.tmp.idXML"
   -DEXPECTED_CODE=0 "-DEXPECTED_OUTPUT_REGEX=decoys=generate" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
-add_test("TOPP_ProSE_tool_defaults_ini" ${TOPP_BIN_PATH}/ProSE -write_ini ${TESTS_TEMP_DIR}/ProSE_tool_defaults.tmp.ini)
-add_test("TOPP_ProSE_tool_defaults_ini_check" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_tool_defaults.tmp.ini
+add_test("TOPP_VerSE_tool_defaults_ini" ${TOPP_BIN_PATH}/VerSE -write_ini ${TESTS_TEMP_DIR}/VerSE_tool_defaults.tmp.ini)
+add_test("TOPP_VerSE_tool_defaults_ini_check" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_tool_defaults.tmp.ini
   "-DEXPECTED=name=\"decoys\" value=\"generate\";name=\"decoy_method\" value=\"keep_termini\";LISTITEM value=\"Acetyl (Protein N-term)\";name=\"terminal_features\" value=\"true\";name=\"stratum_q_values\" value=\"true\";name=\"calc_mass_feature\" value=\"false\";name=\"recorded_charge_outside_range\" value=\"skip\";name=\"isotope_error_min\" value=\"-2\";name=\"recalibrate\" value=\"offset\";name=\"recalibrate_rt_chunks\" value=\"10\""
   -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-set_tests_properties("TOPP_ProSE_tool_defaults_ini_check" PROPERTIES DEPENDS "TOPP_ProSE_tool_defaults_ini")
+set_tests_properties("TOPP_VerSE_tool_defaults_ini_check" PROPERTIES DEPENDS "TOPP_VerSE_tool_defaults_ini")
 # Reused decoys that rarely start with M (whole-protein reversal, decoys 'auto'): the requested terminal features and
 # stratum q-values are switched off for the search, with a warning, and the output's search parameters record it.
-add_test(NAME "TOPP_ProSE_nterm_options_off" COMMAND ${CMAKE_COMMAND}
-  "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;-test;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/ProSE_reversed_decoys.fasta;-out_idxml;${TESTS_TEMP_DIR}/ProSE_nterm_options_off.tmp.idXML;-Search:decoys;auto;-Search:rescore;false;-Search:rescoring:terminal_features;true;-Search:rescoring:stratum_q_values;true"
+add_test(NAME "TOPP_VerSE_nterm_options_off" COMMAND ${CMAKE_COMMAND}
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/VerSE_reversed_decoys.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_nterm_options_off.tmp.idXML;-Search:decoys;auto;-Search:rescore;false;-Search:rescoring:terminal_features;true;-Search:rescoring:stratum_q_values;true"
   -DEXPECTED_CODE=0 "-DEXPECTED_OUTPUT_REGEX=switched off for this search" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
-add_test("TOPP_ProSE_nterm_options_off_recorded" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_nterm_options_off.tmp.idXML
+add_test("TOPP_VerSE_nterm_options_off_recorded" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_nterm_options_off.tmp.idXML
   "-DEXPECTED=name=\"rescoring:terminal_features\" value=\"false\";name=\"rescoring:stratum_q_values\" value=\"false\";name=\"rescoring:nterm_options_disabled\""
   -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-set_tests_properties("TOPP_ProSE_nterm_options_off_recorded" PROPERTIES DEPENDS "TOPP_ProSE_nterm_options_off")
+set_tests_properties("TOPP_VerSE_nterm_options_off_recorded" PROPERTIES DEPENDS "TOPP_VerSE_nterm_options_off")
 # Generated decoys (the tool's default) keep the options on: nothing is recorded as switched off.
-add_test(NAME "TOPP_ProSE_nterm_options_on" COMMAND ${CMAKE_COMMAND}
-  "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;-test;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/ProSE_reversed_decoys.fasta;-out_idxml;${TESTS_TEMP_DIR}/ProSE_nterm_options_on.tmp.idXML;-Search:rescore;false"
+add_test(NAME "TOPP_VerSE_nterm_options_on" COMMAND ${CMAKE_COMMAND}
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/VerSE_reversed_decoys.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_nterm_options_on.tmp.idXML;-Search:rescore;false"
   -DEXPECTED_CODE=0 -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
-add_test("TOPP_ProSE_nterm_options_on_recorded" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_nterm_options_on.tmp.idXML
+add_test("TOPP_VerSE_nterm_options_on_recorded" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_nterm_options_on.tmp.idXML
   -DFORBIDDEN=nterm_options_disabled -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-set_tests_properties("TOPP_ProSE_nterm_options_on_recorded" PROPERTIES DEPENDS "TOPP_ProSE_nterm_options_on")
+set_tests_properties("TOPP_VerSE_nterm_options_on_recorded" PROPERTIES DEPENDS "TOPP_VerSE_nterm_options_on")
 
-add_test("TOPP_ProSE_1" ${TOPP_BIN_PATH}/ProSE -test ${_prose_library_defaults} -Search:rescore false
--ini ${DATA_DIR_TOPP}/ProSE_1.ini -in
-${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML -out_idxml ${TESTS_TEMP_DIR}/ProSE_1_out.tmp.idXML
+add_test("TOPP_VerSE_1" ${TOPP_BIN_PATH}/VerSE -test ${_verse_library_defaults} -Search:rescore false
+-ini ${DATA_DIR_TOPP}/VerSE_1.ini -in
+${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML -out_idxml ${TESTS_TEMP_DIR}/VerSE_1_out.tmp.idXML
 -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta)
-add_test("TOPP_ProSE_1_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/ProSE_1_out.tmp.idXML -in2 ${DATA_DIR_TOPP}/ProSE_1_out.idXML -whitelist "IdentificationRun date" "SearchParameters id=\"SP_0\" db=" "name=\"fragment_annotation\"")
-set_tests_properties("TOPP_ProSE_1_out" PROPERTIES DEPENDS
-"TOPP_ProSE_1")
+add_test("TOPP_VerSE_1_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/VerSE_1_out.tmp.idXML -in2 ${DATA_DIR_TOPP}/VerSE_1_out.idXML -whitelist "IdentificationRun date" "SearchParameters id=\"SP_0\" db=" "name=\"fragment_annotation\"")
+set_tests_properties("TOPP_VerSE_1_out" PROPERTIES DEPENDS
+"TOPP_VerSE_1")
+# A parameter file of ProSE is taken as one of VerSE (its settings, not the defaults)
+add_test(NAME "TOPP_VerSE_ini_of_ProSE" COMMAND ${CMAKE_COMMAND}
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-ini;${DATA_DIR_TOPP}/VerSE_ini_of_ProSE.ini;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_ini_of_ProSE.tmp.idXML"
+  -DEXPECTED_CODE=0 "-DEXPECTED_OUTPUT_REGEX=Config +: Lys-C, 0 MC" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
 # Unspecific cleavage with generated decoys: each decoy is its reversed target (it used to be the concatenated
 # reversal of every subsequence of the target, far over the 65535 residues the fragment index takes)
-add_test("TOPP_ProSE_unspecific_decoys" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false
-  -ini ${DATA_DIR_TOPP}/ProSE_1.ini -in ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML
+add_test("TOPP_VerSE_unspecific_decoys" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false
+  -ini ${DATA_DIR_TOPP}/VerSE_1.ini -in ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML
   -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta
   -Search:enzyme "unspecific cleavage" -Search:decoys generate
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_unspecific_decoys_out.tmp.idXML)
-set_tests_properties("TOPP_ProSE_unspecific_decoys" PROPERTIES
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_unspecific_decoys_out.tmp.idXML)
+set_tests_properties("TOPP_VerSE_unspecific_decoys" PROPERTIES
   PASS_REGULAR_EXPRESSION "11 target \\+ 11 decoy proteins, decoys: generated\\).*Matched      : 3 / 3 spectra")
-add_test(NAME "TOPP_ProSE_unspecific_decoys_out"
+add_test(NAME "TOPP_VerSE_unspecific_decoys_out"
   COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/check_psm_floor.cmake
-    ${TESTS_TEMP_DIR}/ProSE_unspecific_decoys_out.tmp.idXML 3)
-set_tests_properties("TOPP_ProSE_unspecific_decoys_out" PROPERTIES DEPENDS "TOPP_ProSE_unspecific_decoys")
+    ${TESTS_TEMP_DIR}/VerSE_unspecific_decoys_out.tmp.idXML 3)
+set_tests_properties("TOPP_VerSE_unspecific_decoys_out" PROPERTIES DEPENDS "TOPP_VerSE_unspecific_decoys")
 
-add_test("TOPP_ProSE_2" ${TOPP_BIN_PATH}/ProSE -test ${_prose_library_defaults} -Search:rescore false
--ini ${DATA_DIR_TOPP}/ProSE_2.ini -in
-${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML -out_idxml ${TESTS_TEMP_DIR}/ProSE_2_out.tmp.idXML
+add_test("TOPP_VerSE_2" ${TOPP_BIN_PATH}/VerSE -test ${_verse_library_defaults} -Search:rescore false
+-ini ${DATA_DIR_TOPP}/VerSE_2.ini -in
+${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML -out_idxml ${TESTS_TEMP_DIR}/VerSE_2_out.tmp.idXML
 -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta)
-add_test("TOPP_ProSE_2_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/ProSE_2_out.tmp.idXML -in2 ${DATA_DIR_TOPP}/ProSE_2_out.idXML -whitelist "IdentificationRun date" "SearchParameters id=\"SP_0\" db=" "name=\"fragment_annotation\"")
-set_tests_properties("TOPP_ProSE_2_out" PROPERTIES DEPENDS
-"TOPP_ProSE_2")
+add_test("TOPP_VerSE_2_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/VerSE_2_out.tmp.idXML -in2 ${DATA_DIR_TOPP}/VerSE_2_out.idXML -whitelist "IdentificationRun date" "SearchParameters id=\"SP_0\" db=" "name=\"fragment_annotation\"")
+set_tests_properties("TOPP_VerSE_2_out" PROPERTIES DEPENDS
+"TOPP_VerSE_2")
 
 # Multi-file test: single-file idXML output
-add_test("TOPP_ProSE_3_multi" ${TOPP_BIN_PATH}/ProSE -test ${_prose_library_defaults} -Search:rescore false
-  -ini ${DATA_DIR_TOPP}/ProSE_1.ini
+add_test("TOPP_VerSE_3_multi" ${TOPP_BIN_PATH}/VerSE -test ${_verse_library_defaults} -Search:rescore false
+  -ini ${DATA_DIR_TOPP}/VerSE_1.ini
   -in ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_3_multi_a.tmp.idXML
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_3_multi_a.tmp.idXML
   -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta)
-add_test("TOPP_ProSE_3_multi_idXML_out" ${DIFF}
-  -in1 ${TESTS_TEMP_DIR}/ProSE_3_multi_a.tmp.idXML
-  -in2 ${DATA_DIR_TOPP}/ProSE_1_out.idXML
+add_test("TOPP_VerSE_3_multi_idXML_out" ${DIFF}
+  -in1 ${TESTS_TEMP_DIR}/VerSE_3_multi_a.tmp.idXML
+  -in2 ${DATA_DIR_TOPP}/VerSE_1_out.idXML
   -whitelist "IdentificationRun date" "SearchParameters id=\"SP_0\" db=" "name=\"fragment_annotation\"")
-set_tests_properties("TOPP_ProSE_3_multi_idXML_out" PROPERTIES DEPENDS "TOPP_ProSE_3_multi")
+set_tests_properties("TOPP_VerSE_3_multi_idXML_out" PROPERTIES DEPENDS "TOPP_VerSE_3_multi")
 
 # Test 3b: QPX directory output.
 #
 # No pg file is expected here, and the absence is the assertion. pg rows come only from
-# getIndistinguishableProteins(), and ProSE infers proteins in just two places: single-file
+# getIndistinguishableProteins(), and VerSE infers proteins in just two places: single-file
 # finalization, which needs 'FDR:protein' > 0 AND decoys, and the merged path, which needs
-# '-out_merged' with more than one input. ProSE_1.ini sets 'decoys=ignore' and leaves
+# '-out_merged' with more than one input. VerSE_1.ini sets 'decoys=ignore' and leaves
 # 'FDR:protein' at 0, and a single '-in' is passed, so neither gate opens and this run infers no
-# groups at all. ProSE therefore omits both pg files rather than writing a schema-valid table that
+# groups at all. VerSE therefore omits both pg files rather than writing a schema-valid table that
 # says "no protein groups" - which a consumer cannot tell apart from "inference ran and found
 # none".
 #
 # The absence checks are sha256sum + WILL_FAIL: sha256sum errors on a missing file, so a failing
-# hash is exactly "this file is not there". They would go red if ProSE started writing empty pg
+# hash is exactly "this file is not there". They would go red if VerSE started writing empty pg
 # files again, and equally if it started inferring groups here - either is a change worth noticing.
 # Clear the output directory first. ctest never cleans tmp_path, so without this a
 # producer that crashed - or that legitimately stopped writing a file - would leave the
 # previous run's output for the assertions below to read, and they would pass on it.
-add_test(NAME "TOPP_ProSE_3_qpx_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/ProSE_3_qpx_dir)
-add_test("TOPP_ProSE_3_qpx" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false
-  -ini ${DATA_DIR_TOPP}/ProSE_1.ini
+add_test(NAME "TOPP_VerSE_3_qpx_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/VerSE_3_qpx_dir)
+add_test("TOPP_VerSE_3_qpx" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false
+  -ini ${DATA_DIR_TOPP}/VerSE_1.ini
   -in ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML
-  -out_qpx ${TESTS_TEMP_DIR}/ProSE_3_qpx_dir
+  -out_qpx ${TESTS_TEMP_DIR}/VerSE_3_qpx_dir
   -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta)
-set_tests_properties("TOPP_ProSE_3_qpx" PROPERTIES DEPENDS "TOPP_ProSE_3_qpx_clean")
-add_test("TOPP_ProSE_3_qpx_psm_exists" ${TOPP_BIN_PATH}/ParquetDiff
-  -in1 ${TESTS_TEMP_DIR}/ProSE_3_qpx_dir/runs/SimpleSearchEngine_1.psm.parquet -schema psm -min_rows 3)
-set_tests_properties("TOPP_ProSE_3_qpx_psm_exists" PROPERTIES DEPENDS "TOPP_ProSE_3_qpx")
-add_test(NAME "TOPP_ProSE_3_qpx_pg_absent" COMMAND ${CMAKE_COMMAND} -E sha256sum
-  ${TESTS_TEMP_DIR}/ProSE_3_qpx_dir/runs/SimpleSearchEngine_1.pg.parquet)
-set_tests_properties("TOPP_ProSE_3_qpx_pg_absent" PROPERTIES DEPENDS "TOPP_ProSE_3_qpx" WILL_FAIL 1)
-add_test("TOPP_ProSE_3_qpx_merged_exists" ${TOPP_BIN_PATH}/ParquetDiff
-  -in1 ${TESTS_TEMP_DIR}/ProSE_3_qpx_dir/quantms.psm.parquet -schema psm -min_rows 3)
-set_tests_properties("TOPP_ProSE_3_qpx_merged_exists" PROPERTIES DEPENDS "TOPP_ProSE_3_qpx")
-add_test(NAME "TOPP_ProSE_3_qpx_merged_pg_absent" COMMAND ${CMAKE_COMMAND} -E sha256sum
-  ${TESTS_TEMP_DIR}/ProSE_3_qpx_dir/quantms.pg.parquet)
-set_tests_properties("TOPP_ProSE_3_qpx_merged_pg_absent" PROPERTIES DEPENDS "TOPP_ProSE_3_qpx" WILL_FAIL 1)
+set_tests_properties("TOPP_VerSE_3_qpx" PROPERTIES DEPENDS "TOPP_VerSE_3_qpx_clean")
+add_test("TOPP_VerSE_3_qpx_psm_exists" ${TOPP_BIN_PATH}/ParquetDiff
+  -in1 ${TESTS_TEMP_DIR}/VerSE_3_qpx_dir/runs/SimpleSearchEngine_1.psm.parquet -schema psm -min_rows 3)
+set_tests_properties("TOPP_VerSE_3_qpx_psm_exists" PROPERTIES DEPENDS "TOPP_VerSE_3_qpx")
+add_test(NAME "TOPP_VerSE_3_qpx_pg_absent" COMMAND ${CMAKE_COMMAND} -E sha256sum
+  ${TESTS_TEMP_DIR}/VerSE_3_qpx_dir/runs/SimpleSearchEngine_1.pg.parquet)
+set_tests_properties("TOPP_VerSE_3_qpx_pg_absent" PROPERTIES DEPENDS "TOPP_VerSE_3_qpx" WILL_FAIL 1)
+add_test("TOPP_VerSE_3_qpx_merged_exists" ${TOPP_BIN_PATH}/ParquetDiff
+  -in1 ${TESTS_TEMP_DIR}/VerSE_3_qpx_dir/quantms.psm.parquet -schema psm -min_rows 3)
+set_tests_properties("TOPP_VerSE_3_qpx_merged_exists" PROPERTIES DEPENDS "TOPP_VerSE_3_qpx")
+add_test(NAME "TOPP_VerSE_3_qpx_merged_pg_absent" COMMAND ${CMAKE_COMMAND} -E sha256sum
+  ${TESTS_TEMP_DIR}/VerSE_3_qpx_dir/quantms.pg.parquet)
+set_tests_properties("TOPP_VerSE_3_qpx_merged_pg_absent" PROPERTIES DEPENDS "TOPP_VerSE_3_qpx" WILL_FAIL 1)
 
 # Merging a single run must be the identity. The two psm checks above cover what are in fact
 # byte-identical tables, so assert that relationship rather than leaving it an unstated
 # coincidence. Produced-vs-produced, so it needs no reference file and cannot churn when the
 # numbers legitimately change.
-add_test("TOPP_ProSE_3_qpx_merged_identity" ${TOPP_BIN_PATH}/ParquetDiff
-  -in1 ${TESTS_TEMP_DIR}/ProSE_3_qpx_dir/runs/SimpleSearchEngine_1.psm.parquet
-  -in2 ${TESTS_TEMP_DIR}/ProSE_3_qpx_dir/quantms.psm.parquet
+add_test("TOPP_VerSE_3_qpx_merged_identity" ${TOPP_BIN_PATH}/ParquetDiff
+  -in1 ${TESTS_TEMP_DIR}/VerSE_3_qpx_dir/runs/SimpleSearchEngine_1.psm.parquet
+  -in2 ${TESTS_TEMP_DIR}/VerSE_3_qpx_dir/quantms.psm.parquet
   -min_rows 3)
-set_tests_properties("TOPP_ProSE_3_qpx_merged_identity" PROPERTIES DEPENDS "TOPP_ProSE_3_qpx")
+set_tests_properties("TOPP_VerSE_3_qpx_merged_identity" PROPERTIES DEPENDS "TOPP_VerSE_3_qpx")
 
 # Inputs named like the aggregate files (quantms, openms): their files are in runs/, the run's next to it.
-add_test(NAME "TOPP_ProSE_3_names_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/ProSE_3_names)
+add_test(NAME "TOPP_VerSE_3_names_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/VerSE_3_names)
 foreach(_part quantms openms)
-  add_test(NAME "TOPP_ProSE_3_names_input_${_part}" COMMAND ${CMAKE_COMMAND} -E copy
-    ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML ${TESTS_TEMP_DIR}/ProSE_3_names/in/${_part}.mzML)
-  set_tests_properties("TOPP_ProSE_3_names_input_${_part}" PROPERTIES DEPENDS "TOPP_ProSE_3_names_clean")
+  add_test(NAME "TOPP_VerSE_3_names_input_${_part}" COMMAND ${CMAKE_COMMAND} -E copy
+    ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML ${TESTS_TEMP_DIR}/VerSE_3_names/in/${_part}.mzML)
+  set_tests_properties("TOPP_VerSE_3_names_input_${_part}" PROPERTIES DEPENDS "TOPP_VerSE_3_names_clean")
 endforeach()
-add_test("TOPP_ProSE_3_names" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false
-  -ini ${DATA_DIR_TOPP}/ProSE_1.ini
-  -in ${TESTS_TEMP_DIR}/ProSE_3_names/in/quantms.mzML ${TESTS_TEMP_DIR}/ProSE_3_names/in/openms.mzML
-  -out_qpx ${TESTS_TEMP_DIR}/ProSE_3_names/qpx -out_parquet ${TESTS_TEMP_DIR}/ProSE_3_names/oms
+add_test("TOPP_VerSE_3_names" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false
+  -ini ${DATA_DIR_TOPP}/VerSE_1.ini
+  -in ${TESTS_TEMP_DIR}/VerSE_3_names/in/quantms.mzML ${TESTS_TEMP_DIR}/VerSE_3_names/in/openms.mzML
+  -out_qpx ${TESTS_TEMP_DIR}/VerSE_3_names/qpx -out_parquet ${TESTS_TEMP_DIR}/VerSE_3_names/oms
   -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta)
-set_tests_properties("TOPP_ProSE_3_names" PROPERTIES DEPENDS "TOPP_ProSE_3_names_input_quantms;TOPP_ProSE_3_names_input_openms")
+set_tests_properties("TOPP_VerSE_3_names" PROPERTIES DEPENDS "TOPP_VerSE_3_names_input_quantms;TOPP_VerSE_3_names_input_openms")
 foreach(_name quantms openms)
-  add_test("TOPP_ProSE_3_names_qpx_${_name}" ${TOPP_BIN_PATH}/ParquetDiff
-    -in1 ${TESTS_TEMP_DIR}/ProSE_3_names/qpx/runs/${_name}.psm.parquet -schema psm -min_rows 3)
-  set_tests_properties("TOPP_ProSE_3_names_qpx_${_name}" PROPERTIES DEPENDS "TOPP_ProSE_3_names")
+  add_test("TOPP_VerSE_3_names_qpx_${_name}" ${TOPP_BIN_PATH}/ParquetDiff
+    -in1 ${TESTS_TEMP_DIR}/VerSE_3_names/qpx/runs/${_name}.psm.parquet -schema psm -min_rows 3)
+  set_tests_properties("TOPP_VerSE_3_names_qpx_${_name}" PROPERTIES DEPENDS "TOPP_VerSE_3_names")
 endforeach()
-add_test("TOPP_ProSE_3_names_qpx_aggregate" ${TOPP_BIN_PATH}/ParquetDiff
-  -in1 ${TESTS_TEMP_DIR}/ProSE_3_names/qpx/quantms.psm.parquet -schema psm -min_rows 6)
-set_tests_properties("TOPP_ProSE_3_names_qpx_aggregate" PROPERTIES DEPENDS "TOPP_ProSE_3_names")
+add_test("TOPP_VerSE_3_names_qpx_aggregate" ${TOPP_BIN_PATH}/ParquetDiff
+  -in1 ${TESTS_TEMP_DIR}/VerSE_3_names/qpx/quantms.psm.parquet -schema psm -min_rows 6)
+set_tests_properties("TOPP_VerSE_3_names_qpx_aggregate" PROPERTIES DEPENDS "TOPP_VerSE_3_names")
 foreach(_file oms/runs/openms.psm oms/openms.psm)
   string(REPLACE "/" "_" _name ${_file})
-  add_test(NAME "TOPP_ProSE_3_names_${_name}" COMMAND ${CMAKE_COMMAND} -E sha256sum
-    ${TESTS_TEMP_DIR}/ProSE_3_names/${_file}.parquet)
-  set_tests_properties("TOPP_ProSE_3_names_${_name}" PROPERTIES DEPENDS "TOPP_ProSE_3_names")
+  add_test(NAME "TOPP_VerSE_3_names_${_name}" COMMAND ${CMAKE_COMMAND} -E sha256sum
+    ${TESTS_TEMP_DIR}/VerSE_3_names/${_file}.parquet)
+  set_tests_properties("TOPP_VerSE_3_names_${_name}" PROPERTIES DEPENDS "TOPP_VerSE_3_names")
 endforeach()
 
 # Asymmetric precursor window + calibration bias preservation end-to-end test.
@@ -6781,227 +6785,227 @@ endforeach()
 # (3 MS2 spectra) triggers the calibration pass, which detects shift ~ +7 ppm
 # as the signed median. With 3 tight residuals the |shift| >> spread check
 # routes the result through the extreme-bias path, preserving user bounds.
-add_test("TOPP_ProSE_4" ${TOPP_BIN_PATH}/ProSE -test ${_prose_library_defaults} -Search:rescore false
-  -ini ${DATA_DIR_TOPP}/ProSE_4.ini
+add_test("TOPP_VerSE_4" ${TOPP_BIN_PATH}/VerSE -test ${_verse_library_defaults} -Search:rescore false
+  -ini ${DATA_DIR_TOPP}/VerSE_4.ini
   -in ${DATA_DIR_TOPP}/SimpleSearchEngine_1_shifted_7ppm.mzML
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_4_out.tmp.idXML
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_4_out.tmp.idXML
   -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta)
-add_test("TOPP_ProSE_4_out" ${DIFF}
-  -in1 ${TESTS_TEMP_DIR}/ProSE_4_out.tmp.idXML
-  -in2 ${DATA_DIR_TOPP}/ProSE_4_out.idXML
+add_test("TOPP_VerSE_4_out" ${DIFF}
+  -in1 ${TESTS_TEMP_DIR}/VerSE_4_out.tmp.idXML
+  -in2 ${DATA_DIR_TOPP}/VerSE_4_out.idXML
   -whitelist "IdentificationRun date" "SearchParameters id=\"SP_0\" db=" "search_engine_version" "name=\"fragment_annotation\""
   -ratio 1.2 -absdiff 2.0)
-set_tests_properties("TOPP_ProSE_4_out" PROPERTIES DEPENDS
-  "TOPP_ProSE_4")
+set_tests_properties("TOPP_VerSE_4_out" PROPERTIES DEPENDS
+  "TOPP_VerSE_4")
 # The same with the tool's m/z recalibration (calibration:recalibrate offset; the other tests pin none, and the last
 # occurrence of an option counts): the +7 ppm offset is taken off the m/z the search uses, the models are recorded in
-# the search parameters, and the PSMs report the precursor m/z as observed (those of ProSE_4_out.idXML)
-add_test("TOPP_ProSE_4_recalibrate" ${TOPP_BIN_PATH}/ProSE -test ${_prose_library_defaults} -Search:rescore false
-  -ini ${DATA_DIR_TOPP}/ProSE_4.ini -Search:calibration:recalibrate offset
+# the search parameters, and the PSMs report the precursor m/z as observed (those of VerSE_4_out.idXML)
+add_test("TOPP_VerSE_4_recalibrate" ${TOPP_BIN_PATH}/VerSE -test ${_verse_library_defaults} -Search:rescore false
+  -ini ${DATA_DIR_TOPP}/VerSE_4.ini -Search:calibration:recalibrate offset
   -in ${DATA_DIR_TOPP}/SimpleSearchEngine_1_shifted_7ppm.mzML
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_4_recalibrate.tmp.idXML
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_4_recalibrate.tmp.idXML
   -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta)
-add_test("TOPP_ProSE_4_recalibrate_check" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_4_recalibrate.tmp.idXML
+add_test("TOPP_VerSE_4_recalibrate_check" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_4_recalibrate.tmp.idXML
   "-DEXPECTED=name=\"calibration:recalibrate\" value=\"offset\";name=\"calibration:precursor_model\" value=\"ppm;name=\"calibration:fragment_model\";MZ=\"520.266459222533967\";MZ=\"1063.217281336060068\";MZ=\"775.392634741698998\""
   -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-set_tests_properties("TOPP_ProSE_4_recalibrate_check" PROPERTIES DEPENDS "TOPP_ProSE_4_recalibrate")
-# ProSE_4's errors (offset ~ +7.5 ppm, sigma ~ 2.5) exceed its lower tolerance of 15 ppm on the high side: the calibration
+set_tests_properties("TOPP_VerSE_4_recalibrate_check" PROPERTIES DEPENDS "TOPP_VerSE_4_recalibrate")
+# VerSE_4's errors (offset ~ +7.5 ppm, sigma ~ 2.5) exceed its lower tolerance of 15 ppm on the high side: the calibration
 # warns, and names the parameter of that side (an error observed - theoretical > 0 needs mass_tolerance_lower)
-add_test(NAME "TOPP_ProSE_4_window_warning" COMMAND ${CMAKE_COMMAND}
-  "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;-test;${_prose_library_defaults};-Search:rescore;false;-ini;${DATA_DIR_TOPP}/ProSE_4.ini;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1_shifted_7ppm.mzML;-out_idxml;${TESTS_TEMP_DIR}/ProSE_4_window_warning.tmp.idXML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta"
+add_test(NAME "TOPP_VerSE_4_window_warning" COMMAND ${CMAKE_COMMAND}
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;${_verse_library_defaults};-Search:rescore;false;-ini;${DATA_DIR_TOPP}/VerSE_4.ini;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1_shifted_7ppm.mzML;-out_idxml;${TESTS_TEMP_DIR}/VerSE_4_window_warning.tmp.idXML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta"
   -DEXPECTED_CODE=0 "-DEXPECTED_OUTPUT_REGEX=precursor:mass_tolerance_lower 15\\.000 ppm is below the measured \\+1[5-9]\\."
   -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
-# ProSE_4_out's FuzzyDiff (-absdiff 2.0) cannot tell the fragment errors (~0.001-0.004 Da) from zero: their leading
+# VerSE_4_out's FuzzyDiff (-absdiff 2.0) cannot tell the fragment errors (~0.001-0.004 Da) from zero: their leading
 # digits, and whether each measurement is trusted (3 PSMs; precursor errors 5.58, 7.53, 9.25 ppm all within
 # 7.53 +/- 4 x 2.55; the fragment error covers less than 95 % of the peaks)
-add_test("TOPP_ProSE_4_calibration_records" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_4_out.tmp.idXML
+add_test("TOPP_VerSE_4_calibration_records" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_4_out.tmp.idXML
   "-DEXPECTED=name=\"calibration:precursor_error_offset\" value=\"7.53;name=\"calibration:precursor_error_sigma\" value=\"2.54;name=\"calibration:precursor_measured_error\" value=\"17.72;name=\"calibration:fragment_error_offset\" value=\"4.19;name=\"calibration:fragment_error_sigma\" value=\"9.57;name=\"calibration:fragment_measured_error\" value=\"4.24;name=\"calibration:psms\" value=\"3\";name=\"calibration:precursor_measurement_trusted\" value=\"true\";name=\"calibration:fragment_measurement_trusted\" value=\"false\""
   -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-set_tests_properties("TOPP_ProSE_4_calibration_records" PROPERTIES DEPENDS "TOPP_ProSE_4")
-# The fragment side: a fragment tolerance of 0.003 Da, below ProSE_4's measured fragment error (|offset| + 4 sigma
+set_tests_properties("TOPP_VerSE_4_calibration_records" PROPERTIES DEPENDS "TOPP_VerSE_4")
+# The fragment side: a fragment tolerance of 0.003 Da, below VerSE_4's measured fragment error (|offset| + 4 sigma
 # about 0.004 Da), warns
-add_test(NAME "TOPP_ProSE_4_fragment_window_warning" COMMAND ${CMAKE_COMMAND}
-  "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;-test;${_prose_library_defaults};-Search:rescore;false;-ini;${DATA_DIR_TOPP}/ProSE_4.ini;-Search:fragment:mass_tolerance;0.003;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1_shifted_7ppm.mzML;-out_idxml;${TESTS_TEMP_DIR}/ProSE_4_fragment_window_warning.tmp.idXML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta"
+add_test(NAME "TOPP_VerSE_4_fragment_window_warning" COMMAND ${CMAKE_COMMAND}
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;${_verse_library_defaults};-Search:rescore;false;-ini;${DATA_DIR_TOPP}/VerSE_4.ini;-Search:fragment:mass_tolerance;0.003;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1_shifted_7ppm.mzML;-out_idxml;${TESTS_TEMP_DIR}/VerSE_4_fragment_window_warning.tmp.idXML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta"
   -DEXPECTED_CODE=0 "-DEXPECTED_OUTPUT_REGEX=the fragment tolerance 0\\.003 Da is tighter than the errors the search sees"
   -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
 
 # Test 5: Database chunking — same inputs as test 1 but with chunk_size=5.
-# 11 proteins (decoys=false in ProSE_1.ini) → 3 chunks (5+5+1). Output
+# 11 proteins (decoys=false in VerSE_1.ini) → 3 chunks (5+5+1). Output
 # must match test 1 exactly (chunking must not change identification results).
-add_test("TOPP_ProSE_5_chunked" ${TOPP_BIN_PATH}/ProSE -test ${_prose_library_defaults} -Search:rescore false
-  -ini ${DATA_DIR_TOPP}/ProSE_1.ini -in
-  ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML -out_idxml ${TESTS_TEMP_DIR}/ProSE_5_chunked_out.tmp.idXML
+add_test("TOPP_VerSE_5_chunked" ${TOPP_BIN_PATH}/VerSE -test ${_verse_library_defaults} -Search:rescore false
+  -ini ${DATA_DIR_TOPP}/VerSE_1.ini -in
+  ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML -out_idxml ${TESTS_TEMP_DIR}/VerSE_5_chunked_out.tmp.idXML
   -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta
   -Search:database:chunk_size 5)
-add_test("TOPP_ProSE_5_chunked_out" ${DIFF}
-  -in1 ${TESTS_TEMP_DIR}/ProSE_5_chunked_out.tmp.idXML
-  -in2 ${DATA_DIR_TOPP}/ProSE_1_out.idXML
+add_test("TOPP_VerSE_5_chunked_out" ${DIFF}
+  -in1 ${TESTS_TEMP_DIR}/VerSE_5_chunked_out.tmp.idXML
+  -in2 ${DATA_DIR_TOPP}/VerSE_1_out.idXML
   -whitelist "IdentificationRun date" "SearchParameters id=\"SP_0\" db=" "name=\"fragment_annotation\"")
-set_tests_properties("TOPP_ProSE_5_chunked_out" PROPERTIES DEPENDS
-  "TOPP_ProSE_5_chunked")
+set_tests_properties("TOPP_VerSE_5_chunked_out" PROPERTIES DEPENDS
+  "TOPP_VerSE_5_chunked")
 
 # Test 6: single-file protein-FDR APPLICATION on a realistic search (DatabaseSuitability
 # spectra + 49-protein DB, decoys generated via -Search:decoys in the ini). The identified
 # decoy proteins are removed by picked-protein FDR and the surviving targets are reported
 # with protein q-values; the output must store as valid idXML (no dangling protein-group /
 # peptide-evidence references). The statistical contract (no per-file protein FDR) and the
-# in-memory vs single-file behaviour are pinned by ProSEAlgorithm_test.
-add_test("TOPP_ProSE_6_fdr" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false
-  -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini
+# in-memory vs single-file behaviour are pinned by VerSEAlgorithm_test.
+add_test("TOPP_VerSE_6_fdr" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false
+  -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini
   -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
   -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_6_fdr_out.tmp.idXML)
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_6_fdr_out.tmp.idXML)
 # Exact idXML diff is NOT portable for this FDR-thresholded realistic search: HyperScore uses libm
 # lgamma/log1p, whose last ULP differs across macOS/Windows/Linux, flipping ~1 target/decoy near-tie
 # and cascading every scan_index (issue #9640). So verify the END-TO-END result via FileInfo counts
 # with calibrated tolerance. The exact decoy-free + valid-idXML contract is pinned cross-platform by
-# ProSEAlgorithm_test.
-add_test("TOPP_ProSE_6_fdr_info" ${TOPP_BIN_PATH}/FileInfo -test
-  -in ${TESTS_TEMP_DIR}/ProSE_6_fdr_out.tmp.idXML
-  -out_tsv ${TESTS_TEMP_DIR}/ProSE_6_fdr_info.tmp.tsv)
-set_tests_properties("TOPP_ProSE_6_fdr_info" PROPERTIES DEPENDS "TOPP_ProSE_6_fdr")
+# VerSEAlgorithm_test.
+add_test("TOPP_VerSE_6_fdr_info" ${TOPP_BIN_PATH}/FileInfo -test
+  -in ${TESTS_TEMP_DIR}/VerSE_6_fdr_out.tmp.idXML
+  -out_tsv ${TESTS_TEMP_DIR}/VerSE_6_fdr_info.tmp.tsv)
+set_tests_properties("TOPP_VerSE_6_fdr_info" PROPERTIES DEPENDS "TOPP_VerSE_6_fdr")
 # (a) protein count = the FDR-controlled, decoy-free quantity: 47 targets (+/-1 for the <=1
 #     borderline-match jitter). A decoy-removal regression leaks 2 decoys -> 49 -> caught (diff 2 > 1).
-add_test("TOPP_ProSE_6_fdr_info_proteins" ${DIFF}
-  -in1 ${TESTS_TEMP_DIR}/ProSE_6_fdr_info.tmp.tsv
-  -in2 ${DATA_DIR_TOPP}/ProSE_6_fdr_info.tsv -absdiff 1
+add_test("TOPP_VerSE_6_fdr_info_proteins" ${DIFF}
+  -in1 ${TESTS_TEMP_DIR}/VerSE_6_fdr_info.tmp.tsv
+  -in2 ${DATA_DIR_TOPP}/VerSE_6_fdr_info.tsv -absdiff 1
   -whitelist "file name" "database" "search engine" "matched spectra" "peptide hits" "modified top-hits")
-set_tests_properties("TOPP_ProSE_6_fdr_info_proteins" PROPERTIES DEPENDS "TOPP_ProSE_6_fdr_info")
+set_tests_properties("TOPP_VerSE_6_fdr_info_proteins" PROPERTIES DEPENDS "TOPP_VerSE_6_fdr_info")
 # (b) matched-spectra / peptide-hit counts: ~895 (+/-3 for the borderline-match jitter); catches
 #     gross scoring/ID regressions while tolerating the platform FP noise.
-add_test("TOPP_ProSE_6_fdr_info_psms" ${DIFF}
-  -in1 ${TESTS_TEMP_DIR}/ProSE_6_fdr_info.tmp.tsv
-  -in2 ${DATA_DIR_TOPP}/ProSE_6_fdr_info.tsv -absdiff 3
+add_test("TOPP_VerSE_6_fdr_info_psms" ${DIFF}
+  -in1 ${TESTS_TEMP_DIR}/VerSE_6_fdr_info.tmp.tsv
+  -in2 ${DATA_DIR_TOPP}/VerSE_6_fdr_info.tsv -absdiff 3
   -whitelist "file name" "database" "search engine" "protein hits")
-set_tests_properties("TOPP_ProSE_6_fdr_info_psms" PROPERTIES DEPENDS "TOPP_ProSE_6_fdr_info")
+set_tests_properties("TOPP_VerSE_6_fdr_info_psms" PROPERTIES DEPENDS "TOPP_VerSE_6_fdr_info")
 # (c) the protein inference ranked the proteins by the search engine score of their PSMs, not by the PSM q-values: the
 #     picked-protein FDR keeps the score of the inference as '<score type>_score', which was 'q-value_score'.
-add_test("TOPP_ProSE_6_fdr_structure" ${CMAKE_COMMAND}
-  -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_6_fdr_out.tmp.idXML
+add_test("TOPP_VerSE_6_fdr_structure" ${CMAKE_COMMAND}
+  -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_6_fdr_out.tmp.idXML
   "-DEXPECTED=<ProteinIdentification score_type=\"q-value\"" "-DFORBIDDEN=name=\"q-value_score\";accession=\"DECOY_"
   -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-set_tests_properties("TOPP_ProSE_6_fdr_structure" PROPERTIES DEPENDS "TOPP_ProSE_6_fdr")
+set_tests_properties("TOPP_VerSE_6_fdr_structure" PROPERTIES DEPENDS "TOPP_VerSE_6_fdr")
 # Test 6b: chunked == non-chunked. Diff the chunked output against the SAME-RUN non-chunked output
-# (Test 6), NOT a committed golden: chunking is deterministic per platform (TOPP_ProSE_5_chunked
+# (Test 6), NOT a committed golden: chunking is deterministic per platform (TOPP_VerSE_5_chunked
 # proves it bit-identical), so this is immune to the cross-platform FP noise above while still
 # pinning that chunking does not perturb single-file protein-FDR finalization (issue #9640).
-add_test("TOPP_ProSE_6_fdr_chunked" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false
-  -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini
+add_test("TOPP_VerSE_6_fdr_chunked" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false
+  -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini
   -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
   -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
   -Search:database:chunk_size 20
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_6_fdr_chunked_out.tmp.idXML)
-add_test("TOPP_ProSE_6_fdr_chunked_out" ${DIFF}
-  -in1 ${TESTS_TEMP_DIR}/ProSE_6_fdr_chunked_out.tmp.idXML
-  -in2 ${TESTS_TEMP_DIR}/ProSE_6_fdr_out.tmp.idXML
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_6_fdr_chunked_out.tmp.idXML)
+add_test("TOPP_VerSE_6_fdr_chunked_out" ${DIFF}
+  -in1 ${TESTS_TEMP_DIR}/VerSE_6_fdr_chunked_out.tmp.idXML
+  -in2 ${TESTS_TEMP_DIR}/VerSE_6_fdr_out.tmp.idXML
   -whitelist "IdentificationRun date" "SearchParameters id=\"SP_0\" db=" "search_engine_version" "InferenceEngineVersion" "name=\"fragment_annotation\"")
-set_tests_properties("TOPP_ProSE_6_fdr_chunked_out" PROPERTIES DEPENDS
-  "TOPP_ProSE_6_fdr_chunked;TOPP_ProSE_6_fdr")
+set_tests_properties("TOPP_VerSE_6_fdr_chunked_out" PROPERTIES DEPENDS
+  "TOPP_VerSE_6_fdr_chunked;TOPP_VerSE_6_fdr")
 # Test 7: multi-file run with -out_merged (the tool-only cross-file merge path, not covered by
-# ProSEAlgorithm_test). Exercises IDMergerAlgorithm + BasicProteinInferenceAlgorithm + picked-
+# VerSEAlgorithm_test). Exercises IDMergerAlgorithm + BasicProteinInferenceAlgorithm + picked-
 # protein FDR on the pooled set (FDR:protein from the ini finalizes the merged result, removing
 # decoys). The same input is searched twice (replicate-merge). Rather than a large golden idXML,
 # diff a small FileInfo summary (protein/peptide/spectrum counts); env-dependent file-name/db/
-# version lines are whitelisted. The decoy-reporting contract itself is pinned by ProSEAlgorithm_test.
-add_test("TOPP_ProSE_7_merged" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false
-  -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini
+# version lines are whitelisted. The decoy-reporting contract itself is pinned by VerSEAlgorithm_test.
+add_test("TOPP_VerSE_7_merged" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false
+  -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini
   -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
       ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
   -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_7_merged_a.tmp.idXML ${TESTS_TEMP_DIR}/ProSE_7_merged_b.tmp.idXML
-  -out_merged ${TESTS_TEMP_DIR}/ProSE_7_merged.tmp.idXML)
-add_test("TOPP_ProSE_7_merged_info" ${TOPP_BIN_PATH}/FileInfo -test
-  -in ${TESTS_TEMP_DIR}/ProSE_7_merged.tmp.idXML
-  -out_tsv ${TESTS_TEMP_DIR}/ProSE_7_merged_info.tmp.tsv)
-set_tests_properties("TOPP_ProSE_7_merged_info" PROPERTIES DEPENDS "TOPP_ProSE_7_merged")
-add_test("TOPP_ProSE_7_merged_info_out" ${DIFF}
-  -in1 ${TESTS_TEMP_DIR}/ProSE_7_merged_info.tmp.tsv
-  -in2 ${DATA_DIR_TOPP}/ProSE_7_merged_info.tsv
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_7_merged_a.tmp.idXML ${TESTS_TEMP_DIR}/VerSE_7_merged_b.tmp.idXML
+  -out_merged ${TESTS_TEMP_DIR}/VerSE_7_merged.tmp.idXML)
+add_test("TOPP_VerSE_7_merged_info" ${TOPP_BIN_PATH}/FileInfo -test
+  -in ${TESTS_TEMP_DIR}/VerSE_7_merged.tmp.idXML
+  -out_tsv ${TESTS_TEMP_DIR}/VerSE_7_merged_info.tmp.tsv)
+set_tests_properties("TOPP_VerSE_7_merged_info" PROPERTIES DEPENDS "TOPP_VerSE_7_merged")
+add_test("TOPP_VerSE_7_merged_info_out" ${DIFF}
+  -in1 ${TESTS_TEMP_DIR}/VerSE_7_merged_info.tmp.tsv
+  -in2 ${DATA_DIR_TOPP}/VerSE_7_merged_info.tsv
   -whitelist "file name" "database" "search engine")
-set_tests_properties("TOPP_ProSE_7_merged_info_out" PROPERTIES DEPENDS "TOPP_ProSE_7_merged_info")
+set_tests_properties("TOPP_VerSE_7_merged_info_out" PROPERTIES DEPENDS "TOPP_VerSE_7_merged_info")
 
-# Test 8: decoys=auto (ProSEAlgorithm's default; the ProSE tool's default is 'generate') end-to-end, UNCONDITIONAL. The
+# Test 8: decoys=auto (VerSEAlgorithm's default; the VerSE tool's default is 'generate') end-to-end, UNCONDITIONAL. The
 # other auto tests live in the WITH_OPENTIMS block below, so without this the auto mode has no standard-CI golden coverage.
 # On a target-only FASTA, auto generates decoys -> result is identical to decoys=generate (Test 6),
 # so it diffs the same FileInfo golden (protein count exact-ish; a decoy-removal regression -> 49).
-add_test("TOPP_ProSE_8_auto" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false
-  -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini
+add_test("TOPP_VerSE_8_auto" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false
+  -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini
   -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
   -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
   -Search:decoys auto
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_8_auto_out.tmp.idXML)
-add_test("TOPP_ProSE_8_auto_info" ${TOPP_BIN_PATH}/FileInfo -test
-  -in ${TESTS_TEMP_DIR}/ProSE_8_auto_out.tmp.idXML
-  -out_tsv ${TESTS_TEMP_DIR}/ProSE_8_auto_info.tmp.tsv)
-set_tests_properties("TOPP_ProSE_8_auto_info" PROPERTIES DEPENDS "TOPP_ProSE_8_auto")
-add_test("TOPP_ProSE_8_auto_info_proteins" ${DIFF}
-  -in1 ${TESTS_TEMP_DIR}/ProSE_8_auto_info.tmp.tsv
-  -in2 ${DATA_DIR_TOPP}/ProSE_6_fdr_info.tsv -absdiff 1
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_8_auto_out.tmp.idXML)
+add_test("TOPP_VerSE_8_auto_info" ${TOPP_BIN_PATH}/FileInfo -test
+  -in ${TESTS_TEMP_DIR}/VerSE_8_auto_out.tmp.idXML
+  -out_tsv ${TESTS_TEMP_DIR}/VerSE_8_auto_info.tmp.tsv)
+set_tests_properties("TOPP_VerSE_8_auto_info" PROPERTIES DEPENDS "TOPP_VerSE_8_auto")
+add_test("TOPP_VerSE_8_auto_info_proteins" ${DIFF}
+  -in1 ${TESTS_TEMP_DIR}/VerSE_8_auto_info.tmp.tsv
+  -in2 ${DATA_DIR_TOPP}/VerSE_6_fdr_info.tsv -absdiff 1
   -whitelist "file name" "database" "search engine" "matched spectra" "peptide hits" "modified top-hits")
-set_tests_properties("TOPP_ProSE_8_auto_info_proteins" PROPERTIES DEPENDS "TOPP_ProSE_8_auto_info")
+set_tests_properties("TOPP_VerSE_8_auto_info_proteins" PROPERTIES DEPENDS "TOPP_VerSE_8_auto_info")
 
 # Test 9: end-of-search report. -no_summary suppresses the console report while
 # -summary_out still writes the machine-readable YAML. The existence check (via
 # sha256sum, which errors if the file is absent) is a smoke test that the YAML
 # artifact is produced; its timing fields are non-deterministic so it is not diffed.
-add_test("TOPP_ProSE_9_summary" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false
-  -ini ${DATA_DIR_TOPP}/ProSE_1.ini
+add_test("TOPP_VerSE_9_summary" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false
+  -ini ${DATA_DIR_TOPP}/VerSE_1.ini
   -in ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML
   -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_9_out.tmp.idXML
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_9_out.tmp.idXML
   -no_summary
-  -summary_out ${TESTS_TEMP_DIR}/ProSE_9_summary.tmp.yaml)
-add_test(NAME "TOPP_ProSE_9_summary_exists" COMMAND ${CMAKE_COMMAND} -E sha256sum
-  ${TESTS_TEMP_DIR}/ProSE_9_summary.tmp.yaml)
-set_tests_properties("TOPP_ProSE_9_summary_exists" PROPERTIES DEPENDS "TOPP_ProSE_9_summary")
+  -summary_out ${TESTS_TEMP_DIR}/VerSE_9_summary.tmp.yaml)
+add_test(NAME "TOPP_VerSE_9_summary_exists" COMMAND ${CMAKE_COMMAND} -E sha256sum
+  ${TESTS_TEMP_DIR}/VerSE_9_summary.tmp.yaml)
+set_tests_properties("TOPP_VerSE_9_summary_exists" PROPERTIES DEPENDS "TOPP_VerSE_9_summary")
 
 # Test 10: a peak listed twice (same m/z) must not hide the peaks above it (MatchedIterator).
 # scan=2 is scan=1 plus a copy of its y1 peak, so both must get the same score and ion counts.
-add_test("TOPP_ProSE_10" ${TOPP_BIN_PATH}/ProSE -test ${_prose_library_defaults} -Search:decoys auto -Search:modifications:variable "Oxidation (M)" -Search:rescore false
-  -in ${DATA_DIR_TOPP}/ProSE_10_duplicate_peaks.mzML
-  -database ${DATA_DIR_TOPP}/ProSE_10.fasta
+add_test("TOPP_VerSE_10" ${TOPP_BIN_PATH}/VerSE -test ${_verse_library_defaults} -Search:decoys auto -Search:modifications:variable "Oxidation (M)" -Search:rescore false
+  -in ${DATA_DIR_TOPP}/VerSE_10_duplicate_peaks.mzML
+  -database ${DATA_DIR_TOPP}/VerSE_10.fasta
   -Search:fragment:mass_tolerance 10
   -Search:fragment:mass_tolerance_unit ppm
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_10_out.tmp.idXML)
-add_test("TOPP_ProSE_10_out" ${DIFF}
-  -in1 ${TESTS_TEMP_DIR}/ProSE_10_out.tmp.idXML
-  -in2 ${DATA_DIR_TOPP}/ProSE_10_out.idXML
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_10_out.tmp.idXML)
+add_test("TOPP_VerSE_10_out" ${DIFF}
+  -in1 ${TESTS_TEMP_DIR}/VerSE_10_out.tmp.idXML
+  -in2 ${DATA_DIR_TOPP}/VerSE_10_out.idXML
   -whitelist "IdentificationRun date" "SearchParameters id=\"SP_0\" db=" "name=\"fragment_annotation\"")
-set_tests_properties("TOPP_ProSE_10_out" PROPERTIES DEPENDS "TOPP_ProSE_10")
+set_tests_properties("TOPP_VerSE_10_out" PROPERTIES DEPENDS "TOPP_VerSE_10")
 
 # Test 11: in-process Percolator rescoring (Search:rescore, the default), per input file, followed by the deferred
 # PSM/protein FDR. Scores carry the same cross-platform FP noise as Test 6, so check that every file
-# was rescored and that the output carries Percolator q-values; no exact diff. The ProSE runs have no
+# was rescored and that the output carries Percolator q-values; no exact diff. The VerSE runs have no
 # PASS_REGULAR_EXPRESSION, so that ctest checks their exit code; FileInfo checks their output.
-add_test("TOPP_ProSE_11_rescore" ${TOPP_BIN_PATH}/ProSE -test
-  -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini
+add_test("TOPP_VerSE_11_rescore" ${TOPP_BIN_PATH}/VerSE -test
+  -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini
   -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
   -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_11_rescore_out.tmp.idXML)
-add_test("TOPP_ProSE_11_rescore_info" ${TOPP_BIN_PATH}/FileInfo -test
-  -in ${TESTS_TEMP_DIR}/ProSE_11_rescore_out.tmp.idXML)
-set_tests_properties("TOPP_ProSE_11_rescore_info" PROPERTIES DEPENDS "TOPP_ProSE_11_rescore"
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_11_rescore_out.tmp.idXML)
+add_test("TOPP_VerSE_11_rescore_info" ${TOPP_BIN_PATH}/FileInfo -test
+  -in ${TESTS_TEMP_DIR}/VerSE_11_rescore_out.tmp.idXML)
+set_tests_properties("TOPP_VerSE_11_rescore_info" PROPERTIES DEPENDS "TOPP_VerSE_11_rescore"
   PASS_REGULAR_EXPRESSION "Percolator \\(version: 3.09-vendored\\)")
 # The protein inference ranked the proteins by the best PEP of their PSMs (as posterior probability), not by the PSM q-values;
 # the PSMs carry the q-values of their peptides among the run's peptides, 'peptide q-value' (the name EntrapmentEvaluator reads).
-add_test("TOPP_ProSE_11_rescore_structure" ${CMAKE_COMMAND}
-  -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_11_rescore_out.tmp.idXML
+add_test("TOPP_VerSE_11_rescore_structure" ${CMAKE_COMMAND}
+  -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_11_rescore_out.tmp.idXML
   "-DEXPECTED=<ProteinIdentification score_type=\"q-value\";name=\"Posterior Probability_score\";name=\"peptide q-value\""
   "-DFORBIDDEN=name=\"q-value_score\""
   -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-set_tests_properties("TOPP_ProSE_11_rescore_structure" PROPERTIES DEPENDS "TOPP_ProSE_11_rescore")
+set_tests_properties("TOPP_VerSE_11_rescore_structure" PROPERTIES DEPENDS "TOPP_VerSE_11_rescore")
 # Several input files: each is rescored on its own, then pooled for -out_merged.
-add_test("TOPP_ProSE_11_rescore_multi" ${TOPP_BIN_PATH}/ProSE -test
-  -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini
+add_test("TOPP_VerSE_11_rescore_multi" ${TOPP_BIN_PATH}/VerSE -test
+  -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini
   -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
       ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
   -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_11_rescore_multi_a.tmp.idXML ${TESTS_TEMP_DIR}/ProSE_11_rescore_multi_b.tmp.idXML
-  -out_merged ${TESTS_TEMP_DIR}/ProSE_11_rescore_multi.tmp.idXML)
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_11_rescore_multi_a.tmp.idXML ${TESTS_TEMP_DIR}/VerSE_11_rescore_multi_b.tmp.idXML
+  -out_merged ${TESTS_TEMP_DIR}/VerSE_11_rescore_multi.tmp.idXML)
 foreach(_part a b)
-  add_test("TOPP_ProSE_11_rescore_multi_info_${_part}" ${TOPP_BIN_PATH}/FileInfo -test
-    -in ${TESTS_TEMP_DIR}/ProSE_11_rescore_multi_${_part}.tmp.idXML)
-  set_tests_properties("TOPP_ProSE_11_rescore_multi_info_${_part}" PROPERTIES DEPENDS "TOPP_ProSE_11_rescore_multi"
+  add_test("TOPP_VerSE_11_rescore_multi_info_${_part}" ${TOPP_BIN_PATH}/FileInfo -test
+    -in ${TESTS_TEMP_DIR}/VerSE_11_rescore_multi_${_part}.tmp.idXML)
+  set_tests_properties("TOPP_VerSE_11_rescore_multi_info_${_part}" PROPERTIES DEPENDS "TOPP_VerSE_11_rescore_multi"
     PASS_REGULAR_EXPRESSION "Percolator \\(version: 3.09-vendored\\)")
 endforeach()
 # Percolator cannot rescore the second file on its own (60 spectra, too few PSMs): the first file keeps its own
@@ -7009,60 +7013,60 @@ endforeach()
 # pooling with exit code 11, after the search). Both runs report Percolator, the run view says how the second was
 # rescored, and the merge ranks the proteins by PEP. The outputs of an earlier run are removed first, so that only this
 # run's outputs can pass the checks.
-add_test(NAME "TOPP_ProSE_11_rescore_mixed_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf
-  ${TESTS_TEMP_DIR}/ProSE_11_rescore_mixed_a.tmp.idXML ${TESTS_TEMP_DIR}/ProSE_11_rescore_mixed_b.tmp.idXML
-  ${TESTS_TEMP_DIR}/ProSE_11_rescore_mixed.tmp.idXML ${TESTS_TEMP_DIR}/ProSE_11_rescore_mixed_qpx)
-add_test(NAME "TOPP_ProSE_11_rescore_mixed" COMMAND ${CMAKE_COMMAND}
-  "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;-test;-ini;${DATA_DIR_TOPP}/ProSE_6_fdr.ini;-in;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML;${TESTS_TEMP_DIR}/ProSE_18_small.mzML;-database;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta;-out_idxml;${TESTS_TEMP_DIR}/ProSE_11_rescore_mixed_a.tmp.idXML;${TESTS_TEMP_DIR}/ProSE_11_rescore_mixed_b.tmp.idXML;-out_merged;${TESTS_TEMP_DIR}/ProSE_11_rescore_mixed.tmp.idXML;-out_qpx;${TESTS_TEMP_DIR}/ProSE_11_rescore_mixed_qpx;-qpx_extended"
-  -DEXPECTED_CODE=0 "-DEXPECTED_OUTPUT_REGEX=Percolator could not rescore 1 of 2 input files on their own: ProSE_18_small.mzML \\(Only [0-9]+ PSMs[^\n]*Scoring them with a model trained on.*protein score PEP"
+add_test(NAME "TOPP_VerSE_11_rescore_mixed_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf
+  ${TESTS_TEMP_DIR}/VerSE_11_rescore_mixed_a.tmp.idXML ${TESTS_TEMP_DIR}/VerSE_11_rescore_mixed_b.tmp.idXML
+  ${TESTS_TEMP_DIR}/VerSE_11_rescore_mixed.tmp.idXML ${TESTS_TEMP_DIR}/VerSE_11_rescore_mixed_qpx)
+add_test(NAME "TOPP_VerSE_11_rescore_mixed" COMMAND ${CMAKE_COMMAND}
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-ini;${DATA_DIR_TOPP}/VerSE_6_fdr.ini;-in;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML;${TESTS_TEMP_DIR}/VerSE_18_small.mzML;-database;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_11_rescore_mixed_a.tmp.idXML;${TESTS_TEMP_DIR}/VerSE_11_rescore_mixed_b.tmp.idXML;-out_merged;${TESTS_TEMP_DIR}/VerSE_11_rescore_mixed.tmp.idXML;-out_qpx;${TESTS_TEMP_DIR}/VerSE_11_rescore_mixed_qpx;-qpx_extended"
+  -DEXPECTED_CODE=0 "-DEXPECTED_OUTPUT_REGEX=Percolator could not rescore 1 of 2 input files on their own: VerSE_18_small.mzML \\(Only [0-9]+ PSMs[^\n]*Scoring them with a model trained on.*protein score PEP"
   -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
-set_tests_properties("TOPP_ProSE_11_rescore_mixed" PROPERTIES DEPENDS "TOPP_ProSE_11_rescore_mixed_clean;TOPP_ProSE_18_inputs")
+set_tests_properties("TOPP_VerSE_11_rescore_mixed" PROPERTIES DEPENDS "TOPP_VerSE_11_rescore_mixed_clean;TOPP_VerSE_18_inputs")
 # (both inputs were rescored, so the merged PSMs carry peptide-level q-values across them)
-add_test("TOPP_ProSE_11_rescore_mixed_merged" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_11_rescore_mixed.tmp.idXML
+add_test("TOPP_VerSE_11_rescore_mixed_merged" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_11_rescore_mixed.tmp.idXML
   "-DEXPECTED=search_engine=\"Percolator\";name=\"Posterior Probability_score\";name=\"peptide q-value\""
   -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-set_tests_properties("TOPP_ProSE_11_rescore_mixed_merged" PROPERTIES DEPENDS "TOPP_ProSE_11_rescore_mixed")
-add_test("TOPP_ProSE_11_rescore_mixed_run" ${TOPP_BIN_PATH}/ParquetDiff
-  -in1 ${TESTS_TEMP_DIR}/ProSE_11_rescore_mixed_qpx/quantms.run.parquet -out_tsv ${TESTS_TEMP_DIR}/ProSE_11_rescore_mixed_run.tmp.tsv)
-set_tests_properties("TOPP_ProSE_11_rescore_mixed_run" PROPERTIES DEPENDS "TOPP_ProSE_11_rescore_mixed")
+set_tests_properties("TOPP_VerSE_11_rescore_mixed_merged" PROPERTIES DEPENDS "TOPP_VerSE_11_rescore_mixed")
+add_test("TOPP_VerSE_11_rescore_mixed_run" ${TOPP_BIN_PATH}/ParquetDiff
+  -in1 ${TESTS_TEMP_DIR}/VerSE_11_rescore_mixed_qpx/quantms.run.parquet -out_tsv ${TESTS_TEMP_DIR}/VerSE_11_rescore_mixed_run.tmp.tsv)
+set_tests_properties("TOPP_VerSE_11_rescore_mixed_run" PROPERTIES DEPENDS "TOPP_VerSE_11_rescore_mixed")
 # psm_fdr_applied, rescoring_applied, rescoring_skipped_reason and rescoring_warning of the inputs
-add_test("TOPP_ProSE_11_rescore_mixed_run_out" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_11_rescore_mixed_run.tmp.tsv
+add_test("TOPP_VerSE_11_rescore_mixed_run_out" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_11_rescore_mixed_run.tmp.tsv
   "-DEXPECTED=psm_fdr_applied\trescoring_applied\trescoring_skipped_reason\trescoring_warning;\ttrue\ttrue\tnull\tnull\t;\ttrue\ttrue\tnull\tPercolator could not rescore this input on its own (Only "
   "-DFORBIDDEN=\tfalse\tOnly " -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-set_tests_properties("TOPP_ProSE_11_rescore_mixed_run_out" PROPERTIES DEPENDS "TOPP_ProSE_11_rescore_mixed_run")
+set_tests_properties("TOPP_VerSE_11_rescore_mixed_run_out" PROPERTIES DEPENDS "TOPP_VerSE_11_rescore_mixed_run")
 foreach(_part a b)
-  add_test("TOPP_ProSE_11_rescore_mixed_info_${_part}" ${TOPP_BIN_PATH}/FileInfo -test
-    -in ${TESTS_TEMP_DIR}/ProSE_11_rescore_mixed_${_part}.tmp.idXML)
-  set_tests_properties("TOPP_ProSE_11_rescore_mixed_info_${_part}" PROPERTIES DEPENDS "TOPP_ProSE_11_rescore_mixed"
+  add_test("TOPP_VerSE_11_rescore_mixed_info_${_part}" ${TOPP_BIN_PATH}/FileInfo -test
+    -in ${TESTS_TEMP_DIR}/VerSE_11_rescore_mixed_${_part}.tmp.idXML)
+  set_tests_properties("TOPP_VerSE_11_rescore_mixed_info_${_part}" PROPERTIES DEPENDS "TOPP_VerSE_11_rescore_mixed"
     PASS_REGULAR_EXPRESSION "Percolator \\(version: 3.09-vendored\\)")
 endforeach()
-# Too few PSMs to train on: the file is not rescored, keeps its HyperScores and ProSE still succeeds.
-add_test("TOPP_ProSE_11_rescore_skip" ${TOPP_BIN_PATH}/ProSE -test
-  -ini ${DATA_DIR_TOPP}/ProSE_1.ini
+# Too few PSMs to train on: the file is not rescored, keeps its HyperScores and VerSE still succeeds.
+add_test("TOPP_VerSE_11_rescore_skip" ${TOPP_BIN_PATH}/VerSE -test
+  -ini ${DATA_DIR_TOPP}/VerSE_1.ini
   -in ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML
   -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_11_rescore_skip_out.tmp.idXML)
-add_test("TOPP_ProSE_11_rescore_skip_info" ${TOPP_BIN_PATH}/FileInfo -test
-  -in ${TESTS_TEMP_DIR}/ProSE_11_rescore_skip_out.tmp.idXML)
-set_tests_properties("TOPP_ProSE_11_rescore_skip_info" PROPERTIES DEPENDS "TOPP_ProSE_11_rescore_skip"
-  PASS_REGULAR_EXPRESSION "ProSE \\(version" FAIL_REGULAR_EXPRESSION "Percolator \\(version")
-# Test 12: -out_pin holds the PSMs before the rescoring and any FDR filter. With FDR:PSM and FDR:protein (ProSE_6_fdr.ini,
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_11_rescore_skip_out.tmp.idXML)
+add_test("TOPP_VerSE_11_rescore_skip_info" ${TOPP_BIN_PATH}/FileInfo -test
+  -in ${TESTS_TEMP_DIR}/VerSE_11_rescore_skip_out.tmp.idXML)
+set_tests_properties("TOPP_VerSE_11_rescore_skip_info" PROPERTIES DEPENDS "TOPP_VerSE_11_rescore_skip"
+  PASS_REGULAR_EXPRESSION "VerSE \\(version" FAIL_REGULAR_EXPRESSION "Percolator \\(version")
+# Test 12: -out_pin holds the PSMs before the rescoring and any FDR filter. With FDR:PSM and FDR:protein (VerSE_6_fdr.ini,
 # one input) the .pin equals that of the same search without FDR (decoys kept, search engine scores), with Search:rescore
 # (the default) it equals that of the search without rescoring, and -out_pin does not change the idXML (Test 6, Test 11).
 foreach(_rescore OFF ON)
-  set(_f ProSE_12_pin)
+  set(_f VerSE_12_pin)
   set(_opt -Search:rescore false)
-  set(_ref ProSE_6_fdr)
+  set(_ref VerSE_6_fdr)
   if(_rescore)
-    set(_f ProSE_12_pin_rescore)
+    set(_f VerSE_12_pin_rescore)
     set(_opt)
-    set(_ref ProSE_11_rescore)
+    set(_ref VerSE_11_rescore)
   endif()
-  add_test("TOPP_${_f}" ${TOPP_BIN_PATH}/ProSE -test -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini ${_opt}
+  add_test("TOPP_${_f}" ${TOPP_BIN_PATH}/VerSE -test -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini ${_opt}
     -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
     -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
     -out_idxml ${TESTS_TEMP_DIR}/${_f}_out.tmp.idXML -out_pin ${TESTS_TEMP_DIR}/${_f}.tmp.tsv)
-  add_test("TOPP_${_f}_nofdr" ${TOPP_BIN_PATH}/ProSE -test -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini ${_opt}
+  add_test("TOPP_${_f}_nofdr" ${TOPP_BIN_PATH}/VerSE -test -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini ${_opt}
     -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
     -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
     -Search:FDR:PSM 0 -Search:FDR:protein 0 -out_pin ${TESTS_TEMP_DIR}/${_f}_nofdr.tmp.tsv)
@@ -7085,192 +7089,192 @@ foreach(_rescore OFF ON)
     set_tests_properties("TOPP_${_f}_idXML_out" PROPERTIES DEPENDS "TOPP_${_f};TOPP_${_ref}")
   endif()
 endforeach()
-add_test("TOPP_ProSE_12_pin_rescore_vs_norescore_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/ProSE_12_pin_rescore.tmp.tsv -in2 ${TESTS_TEMP_DIR}/ProSE_12_pin.tmp.tsv)
-set_tests_properties("TOPP_ProSE_12_pin_rescore_vs_norescore_out" PROPERTIES DEPENDS "TOPP_ProSE_12_pin_rescore;TOPP_ProSE_12_pin")
+add_test("TOPP_VerSE_12_pin_rescore_vs_norescore_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/VerSE_12_pin_rescore.tmp.tsv -in2 ${TESTS_TEMP_DIR}/VerSE_12_pin.tmp.tsv)
+set_tests_properties("TOPP_VerSE_12_pin_rescore_vs_norescore_out" PROPERTIES DEPENDS "TOPP_VerSE_12_pin_rescore;TOPP_VerSE_12_pin")
 # Test 12 (open search): -out_pin changes no other output. FDR:PSM 0.0005 removes the PSMs ranked below the one decoy,
 # so the idXML and the modification-analysis tables count fewer PSMs than the .pin, which equals the .pin without FDR.
 set(_open -Search:rescore false -Search:precursor:mass_tolerance_lower 100 -Search:precursor:mass_tolerance_upper 300
   -Search:precursor:mass_tolerance_unit Da -Search:FDR:protein 0)
 foreach(_v pin nopin nofdr)
-  set(_opt -Search:FDR:PSM 0.0005 -out_idxml ${TESTS_TEMP_DIR}/ProSE_12_open_${_v}.tmp.idXML -out_mod_analysis_dir ${TESTS_TEMP_DIR}/ProSE_12_open_${_v})
+  set(_opt -Search:FDR:PSM 0.0005 -out_idxml ${TESTS_TEMP_DIR}/VerSE_12_open_${_v}.tmp.idXML -out_mod_analysis_dir ${TESTS_TEMP_DIR}/VerSE_12_open_${_v})
   if(_v STREQUAL "pin")
-    list(APPEND _opt -out_pin ${TESTS_TEMP_DIR}/ProSE_12_open_pin.tmp.tsv)
+    list(APPEND _opt -out_pin ${TESTS_TEMP_DIR}/VerSE_12_open_pin.tmp.tsv)
   elseif(_v STREQUAL "nofdr")
-    set(_opt -Search:FDR:PSM 0 -out_pin ${TESTS_TEMP_DIR}/ProSE_12_open_nofdr.tmp.tsv)
+    set(_opt -Search:FDR:PSM 0 -out_pin ${TESTS_TEMP_DIR}/VerSE_12_open_nofdr.tmp.tsv)
   endif()
-  add_test("TOPP_ProSE_12_open_${_v}" ${TOPP_BIN_PATH}/ProSE -test -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini ${_open} ${_opt}
+  add_test("TOPP_VerSE_12_open_${_v}" ${TOPP_BIN_PATH}/VerSE -test -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini ${_open} ${_opt}
     -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
     -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta)
 endforeach()
-add_test("TOPP_ProSE_12_open_pin_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/ProSE_12_open_pin.tmp.tsv -in2 ${TESTS_TEMP_DIR}/ProSE_12_open_nofdr.tmp.tsv)
-set_tests_properties("TOPP_ProSE_12_open_pin_out" PROPERTIES DEPENDS "TOPP_ProSE_12_open_pin;TOPP_ProSE_12_open_nofdr")
-add_test("TOPP_ProSE_12_open_idXML_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/ProSE_12_open_pin.tmp.idXML -in2 ${TESTS_TEMP_DIR}/ProSE_12_open_nopin.tmp.idXML
+add_test("TOPP_VerSE_12_open_pin_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/VerSE_12_open_pin.tmp.tsv -in2 ${TESTS_TEMP_DIR}/VerSE_12_open_nofdr.tmp.tsv)
+set_tests_properties("TOPP_VerSE_12_open_pin_out" PROPERTIES DEPENDS "TOPP_VerSE_12_open_pin;TOPP_VerSE_12_open_nofdr")
+add_test("TOPP_VerSE_12_open_idXML_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/VerSE_12_open_pin.tmp.idXML -in2 ${TESTS_TEMP_DIR}/VerSE_12_open_nopin.tmp.idXML
   -whitelist "IdentificationRun date" "search_engine_version")
-set_tests_properties("TOPP_ProSE_12_open_idXML_out" PROPERTIES DEPENDS "TOPP_ProSE_12_open_pin;TOPP_ProSE_12_open_nopin")
+set_tests_properties("TOPP_VerSE_12_open_idXML_out" PROPERTIES DEPENDS "TOPP_VerSE_12_open_pin;TOPP_VerSE_12_open_nopin")
 foreach(_t DeltaMassStats OutputTable PTMStats)
-  add_test("TOPP_ProSE_12_open_${_t}_out" ${DIFF}
-    -in1 ${TESTS_TEMP_DIR}/ProSE_12_open_pin/DatabaseSuitability_in_spec_ModificationAnalysis_${_t}.tsv
-    -in2 ${TESTS_TEMP_DIR}/ProSE_12_open_nopin/DatabaseSuitability_in_spec_ModificationAnalysis_${_t}.tsv)
-  set_tests_properties("TOPP_ProSE_12_open_${_t}_out" PROPERTIES DEPENDS "TOPP_ProSE_12_open_pin;TOPP_ProSE_12_open_nopin")
+  add_test("TOPP_VerSE_12_open_${_t}_out" ${DIFF}
+    -in1 ${TESTS_TEMP_DIR}/VerSE_12_open_pin/DatabaseSuitability_in_spec_ModificationAnalysis_${_t}.tsv
+    -in2 ${TESTS_TEMP_DIR}/VerSE_12_open_nopin/DatabaseSuitability_in_spec_ModificationAnalysis_${_t}.tsv)
+  set_tests_properties("TOPP_VerSE_12_open_${_t}_out" PROPERTIES DEPENDS "TOPP_VerSE_12_open_pin;TOPP_VerSE_12_open_nopin")
 endforeach()
 
 # Test 13: pooled -out_merged output of two inputs (copies of one file) with the default Percolator rescoring: cross-file
 # protein inference, then the picked-protein FDR at 5 % with the decoys removed. It pins the result of the pooling, so that
 # moving the pooling into the library cannot change it. An exact idXML diff is not portable (see Test 6: libm last-ULP
 # differences flip a target/decoy near-tie), so a FileInfo summary is compared with calibrated tolerances, as in Test 6
-# and Test 7, plus structural checks. The two inputs are copies of the one test run, so that ProSE pools two distinct files.
+# and Test 7, plus structural checks. The two inputs are copies of the one test run, so that VerSE pools two distinct files.
 foreach(_part a b)
-  add_test(NAME "TOPP_ProSE_13_merged_input_${_part}" COMMAND ${CMAKE_COMMAND} -E copy
-    ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML ${TESTS_TEMP_DIR}/ProSE_13_${_part}.mzML)
+  add_test(NAME "TOPP_VerSE_13_merged_input_${_part}" COMMAND ${CMAKE_COMMAND} -E copy
+    ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML ${TESTS_TEMP_DIR}/VerSE_13_${_part}.mzML)
 endforeach()
-add_test("TOPP_ProSE_13_merged" ${TOPP_BIN_PATH}/ProSE -test
-  -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini -Search:FDR:protein 0.05
-  -in ${TESTS_TEMP_DIR}/ProSE_13_a.mzML ${TESTS_TEMP_DIR}/ProSE_13_b.mzML
+add_test("TOPP_VerSE_13_merged" ${TOPP_BIN_PATH}/VerSE -test
+  -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini -Search:FDR:protein 0.05
+  -in ${TESTS_TEMP_DIR}/VerSE_13_a.mzML ${TESTS_TEMP_DIR}/VerSE_13_b.mzML
   -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
-  -out_merged ${TESTS_TEMP_DIR}/ProSE_13_merged.tmp.idXML)
-set_tests_properties("TOPP_ProSE_13_merged" PROPERTIES DEPENDS "TOPP_ProSE_13_merged_input_a;TOPP_ProSE_13_merged_input_b")
+  -out_merged ${TESTS_TEMP_DIR}/VerSE_13_merged.tmp.idXML)
+set_tests_properties("TOPP_VerSE_13_merged" PROPERTIES DEPENDS "TOPP_VerSE_13_merged_input_a;TOPP_VerSE_13_merged_input_b")
 # The pooled set is one run (the two runs are merged).
-add_test("TOPP_ProSE_13_merged_info" ${TOPP_BIN_PATH}/FileInfo -test
-  -in ${TESTS_TEMP_DIR}/ProSE_13_merged.tmp.idXML
-  -out_tsv ${TESTS_TEMP_DIR}/ProSE_13_merged_info.tmp.tsv)
-set_tests_properties("TOPP_ProSE_13_merged_info" PROPERTIES DEPENDS "TOPP_ProSE_13_merged"
+add_test("TOPP_VerSE_13_merged_info" ${TOPP_BIN_PATH}/FileInfo -test
+  -in ${TESTS_TEMP_DIR}/VerSE_13_merged.tmp.idXML
+  -out_tsv ${TESTS_TEMP_DIR}/VerSE_13_merged_info.tmp.tsv)
+set_tests_properties("TOPP_VerSE_13_merged_info" PROPERTIES DEPENDS "TOPP_VerSE_13_merged"
   PASS_REGULAR_EXPRESSION "runs: +1[^0-9]")
 # (a) protein count = the FDR-controlled, decoy-free quantity: 47 targets (+/-1 for the borderline-match jitter, as in
 #     Test 6). A decoy-removal regression leaks 2 decoys -> 49 -> caught (diff 2 > 1).
-add_test("TOPP_ProSE_13_merged_info_proteins" ${DIFF}
-  -in1 ${TESTS_TEMP_DIR}/ProSE_13_merged_info.tmp.tsv
-  -in2 ${DATA_DIR_TOPP}/ProSE_13_merged_info.tsv -absdiff 1
+add_test("TOPP_VerSE_13_merged_info_proteins" ${DIFF}
+  -in1 ${TESTS_TEMP_DIR}/VerSE_13_merged_info.tmp.tsv
+  -in2 ${DATA_DIR_TOPP}/VerSE_13_merged_info.tsv -absdiff 1
   -whitelist "file name" "database" "search engine" "matched spectra" "peptide hits" "modified top-hits")
-set_tests_properties("TOPP_ProSE_13_merged_info_proteins" PROPERTIES DEPENDS "TOPP_ProSE_13_merged_info")
+set_tests_properties("TOPP_VerSE_13_merged_info_proteins" PROPERTIES DEPENDS "TOPP_VerSE_13_merged_info")
 # (b) matched-spectra / peptide-hit counts: 2 x 895 PSMs, 895 distinct peptides (+/-6, the +/-3 of Test 6 for each of the
 #     two files, which carry the same jitter); catches gross scoring/ID regressions while tolerating the platform FP noise.
-add_test("TOPP_ProSE_13_merged_info_psms" ${DIFF}
-  -in1 ${TESTS_TEMP_DIR}/ProSE_13_merged_info.tmp.tsv
-  -in2 ${DATA_DIR_TOPP}/ProSE_13_merged_info.tsv -absdiff 6
+add_test("TOPP_VerSE_13_merged_info_psms" ${DIFF}
+  -in1 ${TESTS_TEMP_DIR}/VerSE_13_merged_info.tmp.tsv
+  -in2 ${DATA_DIR_TOPP}/VerSE_13_merged_info.tsv -absdiff 6
   -whitelist "file name" "database" "search engine" "protein hits")
-set_tests_properties("TOPP_ProSE_13_merged_info_psms" PROPERTIES DEPENDS "TOPP_ProSE_13_merged_info")
+set_tests_properties("TOPP_VerSE_13_merged_info_psms" PROPERTIES DEPENDS "TOPP_VerSE_13_merged_info")
 # (c) the protein FDR was applied (the protein scores are q-values), the run is the Percolator run, the inference ranked
 #     the proteins by the best PEP of their PSMs (not by the PSM q-values), and no decoy PSM or decoy protein is left.
-add_test("TOPP_ProSE_13_merged_structure" ${CMAKE_COMMAND}
-  -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_13_merged.tmp.idXML
+add_test("TOPP_VerSE_13_merged_structure" ${CMAKE_COMMAND}
+  -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_13_merged.tmp.idXML
   "-DEXPECTED=<ProteinIdentification score_type=\"q-value\";search_engine=\"Percolator\";name=\"Posterior Probability_score\""
   "-DFORBIDDEN=name=\"target_decoy\" value=\"decoy\";accession=\"DECOY_;name=\"q-value_score\""
   -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-set_tests_properties("TOPP_ProSE_13_merged_structure" PROPERTIES DEPENDS "TOPP_ProSE_13_merged")
+set_tests_properties("TOPP_VerSE_13_merged_structure" PROPERTIES DEPENDS "TOPP_VerSE_13_merged")
 
 # Test 20: idparquet output. -out (and -out_merged) write an .idparquet directory bundle (format by extension). The
 # bundle stores PSMs differently from idXML (e.g. no fragment_annotation), so instead of a line diff, the FileInfo
 # summary of the bundle (converted to idXML) must match that of the same search written as idXML.
 # (a) one input: the bundle of -out against the idXML of Test 1
-add_test("TOPP_ProSE_20_idparquet" ${TOPP_BIN_PATH}/ProSE -test
-  -ini ${DATA_DIR_TOPP}/ProSE_1.ini
+add_test("TOPP_VerSE_20_idparquet" ${TOPP_BIN_PATH}/VerSE -test
+  -ini ${DATA_DIR_TOPP}/VerSE_1.ini
   -in ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML
   -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta
-  -out ${TESTS_TEMP_DIR}/ProSE_20_out.tmp.idparquet)
-add_test("TOPP_ProSE_20_idparquet_convert" ${TOPP_BIN_PATH}/IDFileConverter -test
-  -in ${TESTS_TEMP_DIR}/ProSE_20_out.tmp.idparquet -out ${TESTS_TEMP_DIR}/ProSE_20_out.tmp.idXML)
-set_tests_properties("TOPP_ProSE_20_idparquet_convert" PROPERTIES DEPENDS "TOPP_ProSE_20_idparquet")
-add_test("TOPP_ProSE_20_idparquet_info" ${TOPP_BIN_PATH}/FileInfo -test
-  -in ${TESTS_TEMP_DIR}/ProSE_20_out.tmp.idXML -out_tsv ${TESTS_TEMP_DIR}/ProSE_20_info.tmp.tsv)
-set_tests_properties("TOPP_ProSE_20_idparquet_info" PROPERTIES DEPENDS "TOPP_ProSE_20_idparquet_convert")
-add_test("TOPP_ProSE_20_idxml_info" ${TOPP_BIN_PATH}/FileInfo -test
-  -in ${TESTS_TEMP_DIR}/ProSE_1_out.tmp.idXML -out_tsv ${TESTS_TEMP_DIR}/ProSE_20_idxml_info.tmp.tsv)
-set_tests_properties("TOPP_ProSE_20_idxml_info" PROPERTIES DEPENDS "TOPP_ProSE_1")
-add_test("TOPP_ProSE_20_idparquet_info_out" ${DIFF}
-  -in1 ${TESTS_TEMP_DIR}/ProSE_20_info.tmp.tsv -in2 ${TESTS_TEMP_DIR}/ProSE_20_idxml_info.tmp.tsv -whitelist "file name")
-set_tests_properties("TOPP_ProSE_20_idparquet_info_out" PROPERTIES DEPENDS "TOPP_ProSE_20_idparquet_info;TOPP_ProSE_20_idxml_info")
+  -out ${TESTS_TEMP_DIR}/VerSE_20_out.tmp.idparquet)
+add_test("TOPP_VerSE_20_idparquet_convert" ${TOPP_BIN_PATH}/IDFileConverter -test
+  -in ${TESTS_TEMP_DIR}/VerSE_20_out.tmp.idparquet -out ${TESTS_TEMP_DIR}/VerSE_20_out.tmp.idXML)
+set_tests_properties("TOPP_VerSE_20_idparquet_convert" PROPERTIES DEPENDS "TOPP_VerSE_20_idparquet")
+add_test("TOPP_VerSE_20_idparquet_info" ${TOPP_BIN_PATH}/FileInfo -test
+  -in ${TESTS_TEMP_DIR}/VerSE_20_out.tmp.idXML -out_tsv ${TESTS_TEMP_DIR}/VerSE_20_info.tmp.tsv)
+set_tests_properties("TOPP_VerSE_20_idparquet_info" PROPERTIES DEPENDS "TOPP_VerSE_20_idparquet_convert")
+add_test("TOPP_VerSE_20_idxml_info" ${TOPP_BIN_PATH}/FileInfo -test
+  -in ${TESTS_TEMP_DIR}/VerSE_1_out.tmp.idXML -out_tsv ${TESTS_TEMP_DIR}/VerSE_20_idxml_info.tmp.tsv)
+set_tests_properties("TOPP_VerSE_20_idxml_info" PROPERTIES DEPENDS "TOPP_VerSE_1")
+add_test("TOPP_VerSE_20_idparquet_info_out" ${DIFF}
+  -in1 ${TESTS_TEMP_DIR}/VerSE_20_info.tmp.tsv -in2 ${TESTS_TEMP_DIR}/VerSE_20_idxml_info.tmp.tsv -whitelist "file name")
+set_tests_properties("TOPP_VerSE_20_idparquet_info_out" PROPERTIES DEPENDS "TOPP_VerSE_20_idparquet_info;TOPP_VerSE_20_idxml_info")
 # (b) two inputs with -out_merged and the pooled protein FDR: the same search written as idXML (with the deprecated
 # alias -out_idxml) and as idparquet; per input and merged, the bundles have the PSMs and proteins of the idXML files.
-set(_prose20_multi -test -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini
-  -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML ${TESTS_TEMP_DIR}/ProSE_18_small.mzML
+set(_verse20_multi -test -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini
+  -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML ${TESTS_TEMP_DIR}/VerSE_18_small.mzML
   -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta -Search:FDR:protein 0.05)
-add_test("TOPP_ProSE_20_multi_idxml" ${TOPP_BIN_PATH}/ProSE ${_prose20_multi}
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_20_multi_a.tmp.idXML ${TESTS_TEMP_DIR}/ProSE_20_multi_b.tmp.idXML
-  -out_merged ${TESTS_TEMP_DIR}/ProSE_20_multi_merged.tmp.idXML)
-add_test("TOPP_ProSE_20_multi_idparquet" ${TOPP_BIN_PATH}/ProSE ${_prose20_multi}
-  -out ${TESTS_TEMP_DIR}/ProSE_20_multi_a.tmp.idparquet ${TESTS_TEMP_DIR}/ProSE_20_multi_b.tmp.idparquet
-  -out_merged ${TESTS_TEMP_DIR}/ProSE_20_multi_merged.tmp.idparquet)
-set_tests_properties("TOPP_ProSE_20_multi_idxml" "TOPP_ProSE_20_multi_idparquet" PROPERTIES DEPENDS "TOPP_ProSE_18_inputs")
+add_test("TOPP_VerSE_20_multi_idxml" ${TOPP_BIN_PATH}/VerSE ${_verse20_multi}
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_20_multi_a.tmp.idXML ${TESTS_TEMP_DIR}/VerSE_20_multi_b.tmp.idXML
+  -out_merged ${TESTS_TEMP_DIR}/VerSE_20_multi_merged.tmp.idXML)
+add_test("TOPP_VerSE_20_multi_idparquet" ${TOPP_BIN_PATH}/VerSE ${_verse20_multi}
+  -out ${TESTS_TEMP_DIR}/VerSE_20_multi_a.tmp.idparquet ${TESTS_TEMP_DIR}/VerSE_20_multi_b.tmp.idparquet
+  -out_merged ${TESTS_TEMP_DIR}/VerSE_20_multi_merged.tmp.idparquet)
+set_tests_properties("TOPP_VerSE_20_multi_idxml" "TOPP_VerSE_20_multi_idparquet" PROPERTIES DEPENDS "TOPP_VerSE_18_inputs")
 foreach(_part a b merged)
-  set(_p ProSE_20_multi_${_part})
+  set(_p VerSE_20_multi_${_part})
   add_test("TOPP_${_p}_convert" ${TOPP_BIN_PATH}/IDFileConverter -test
     -in ${TESTS_TEMP_DIR}/${_p}.tmp.idparquet -out ${TESTS_TEMP_DIR}/${_p}_pq.tmp.idXML)
-  set_tests_properties("TOPP_${_p}_convert" PROPERTIES DEPENDS "TOPP_ProSE_20_multi_idparquet")
+  set_tests_properties("TOPP_${_p}_convert" PROPERTIES DEPENDS "TOPP_VerSE_20_multi_idparquet")
   add_test("TOPP_${_p}_info_pq" ${TOPP_BIN_PATH}/FileInfo -test
     -in ${TESTS_TEMP_DIR}/${_p}_pq.tmp.idXML -out_tsv ${TESTS_TEMP_DIR}/${_p}_pq_info.tmp.tsv)
   set_tests_properties("TOPP_${_p}_info_pq" PROPERTIES DEPENDS "TOPP_${_p}_convert")
   add_test("TOPP_${_p}_info_idxml" ${TOPP_BIN_PATH}/FileInfo -test
     -in ${TESTS_TEMP_DIR}/${_p}.tmp.idXML -out_tsv ${TESTS_TEMP_DIR}/${_p}_info.tmp.tsv)
-  set_tests_properties("TOPP_${_p}_info_idxml" PROPERTIES DEPENDS "TOPP_ProSE_20_multi_idxml")
+  set_tests_properties("TOPP_${_p}_info_idxml" PROPERTIES DEPENDS "TOPP_VerSE_20_multi_idxml")
   add_test("TOPP_${_p}_info_out" ${DIFF}
     -in1 ${TESTS_TEMP_DIR}/${_p}_pq_info.tmp.tsv -in2 ${TESTS_TEMP_DIR}/${_p}_info.tmp.tsv -whitelist "file name")
   set_tests_properties("TOPP_${_p}_info_out" PROPERTIES DEPENDS "TOPP_${_p}_info_pq;TOPP_${_p}_info_idxml")
 endforeach()
 # (c) -out_idxml is a deprecated alias of -out; giving both is an error.
-add_test("TOPP_ProSE_20_out_and_out_idxml" ${TOPP_BIN_PATH}/ProSE -test
-  -ini ${DATA_DIR_TOPP}/ProSE_1.ini
+add_test("TOPP_VerSE_20_out_and_out_idxml" ${TOPP_BIN_PATH}/VerSE -test
+  -ini ${DATA_DIR_TOPP}/VerSE_1.ini
   -in ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML
   -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta
-  -out ${TESTS_TEMP_DIR}/ProSE_20_both_a.tmp.idXML
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_20_both_b.tmp.idXML)
-set_tests_properties("TOPP_ProSE_20_out_and_out_idxml" PROPERTIES WILL_FAIL 1)
+  -out ${TESTS_TEMP_DIR}/VerSE_20_both_a.tmp.idXML
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_20_both_b.tmp.idXML)
+set_tests_properties("TOPP_VerSE_20_out_and_out_idxml" PROPERTIES WILL_FAIL 1)
 
 # Test 15: a search in which no PSM passes the PSM FDR ends with exit code 0 and valid, empty outputs (the protein FDR
 # aborted it with "Graph empty. Build it first."). The database swaps target and decoy: its targets are the reversed
 # proteins of the DatabaseSuitability database, its decoys (DECOY_, reused by decoys=auto) the real ones, so the spectra
 # match decoys only. One input with the protein FDR, and two inputs with -out_merged. The rows of every psm, proteins and
 # pg table name a _HUMAN protein, so an empty table has no _HUMAN.
-set(_prose15_common -test -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini -Search:rescore false -Search:decoys auto
-  -database ${DATA_DIR_TOPP}/ProSE_empty.fasta)
-add_test(NAME "TOPP_ProSE_15_empty_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf
-  ${TESTS_TEMP_DIR}/ProSE_15_empty_qpx ${TESTS_TEMP_DIR}/ProSE_15_empty_oms)
-add_test("TOPP_ProSE_15_empty" ${TOPP_BIN_PATH}/ProSE ${_prose15_common}
+set(_verse15_common -test -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini -Search:rescore false -Search:decoys auto
+  -database ${DATA_DIR_TOPP}/VerSE_empty.fasta)
+add_test(NAME "TOPP_VerSE_15_empty_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf
+  ${TESTS_TEMP_DIR}/VerSE_15_empty_qpx ${TESTS_TEMP_DIR}/VerSE_15_empty_oms)
+add_test("TOPP_VerSE_15_empty" ${TOPP_BIN_PATH}/VerSE ${_verse15_common}
   -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_15_empty.tmp.idXML
-  -out_qpx ${TESTS_TEMP_DIR}/ProSE_15_empty_qpx -out_parquet ${TESTS_TEMP_DIR}/ProSE_15_empty_oms
-  -summary_out ${TESTS_TEMP_DIR}/ProSE_15_empty.tmp.yaml)
-set_tests_properties("TOPP_ProSE_15_empty" PROPERTIES DEPENDS "TOPP_ProSE_15_empty_clean")
-add_test("TOPP_ProSE_15_empty_idXML" ${TOPP_BIN_PATH}/FileInfo -test -in ${TESTS_TEMP_DIR}/ProSE_15_empty.tmp.idXML)
-set_tests_properties("TOPP_ProSE_15_empty_idXML" PROPERTIES DEPENDS "TOPP_ProSE_15_empty"
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_15_empty.tmp.idXML
+  -out_qpx ${TESTS_TEMP_DIR}/VerSE_15_empty_qpx -out_parquet ${TESTS_TEMP_DIR}/VerSE_15_empty_oms
+  -summary_out ${TESTS_TEMP_DIR}/VerSE_15_empty.tmp.yaml)
+set_tests_properties("TOPP_VerSE_15_empty" PROPERTIES DEPENDS "TOPP_VerSE_15_empty_clean")
+add_test("TOPP_VerSE_15_empty_idXML" ${TOPP_BIN_PATH}/FileInfo -test -in ${TESTS_TEMP_DIR}/VerSE_15_empty.tmp.idXML)
+set_tests_properties("TOPP_VerSE_15_empty_idXML" PROPERTIES DEPENDS "TOPP_VerSE_15_empty"
   PASS_REGULAR_EXPRESSION "peptide hits: +0 ")
-add_test("TOPP_ProSE_15_empty_qpx_schema" ${TOPP_BIN_PATH}/ParquetDiff
-  -in1 ${TESTS_TEMP_DIR}/ProSE_15_empty_qpx/runs/DatabaseSuitability_in_spec.psm.parquet -schema psm -min_rows 0)
-set_tests_properties("TOPP_ProSE_15_empty_qpx_schema" PROPERTIES DEPENDS "TOPP_ProSE_15_empty")
+add_test("TOPP_VerSE_15_empty_qpx_schema" ${TOPP_BIN_PATH}/ParquetDiff
+  -in1 ${TESTS_TEMP_DIR}/VerSE_15_empty_qpx/runs/DatabaseSuitability_in_spec.psm.parquet -schema psm -min_rows 0)
+set_tests_properties("TOPP_VerSE_15_empty_qpx_schema" PROPERTIES DEPENDS "TOPP_VerSE_15_empty")
 foreach(_table qpx/runs/DatabaseSuitability_in_spec.psm qpx/quantms.psm oms/runs/DatabaseSuitability_in_spec.psm
                oms/runs/DatabaseSuitability_in_spec.proteins oms/openms.psm)
   string(REPLACE "/" "_" _name ${_table})
-  add_test("TOPP_ProSE_15_empty_${_name}" ${TOPP_BIN_PATH}/ParquetDiff
-    -in1 ${TESTS_TEMP_DIR}/ProSE_15_empty_${_table}.parquet -out_tsv ${TESTS_TEMP_DIR}/ProSE_15_empty_${_name}.tmp.tsv)
-  set_tests_properties("TOPP_ProSE_15_empty_${_name}" PROPERTIES DEPENDS "TOPP_ProSE_15_empty")
-  add_test("TOPP_ProSE_15_empty_${_name}_rows" ${CMAKE_COMMAND}
-    -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_15_empty_${_name}.tmp.tsv -DFORBIDDEN=_HUMAN
+  add_test("TOPP_VerSE_15_empty_${_name}" ${TOPP_BIN_PATH}/ParquetDiff
+    -in1 ${TESTS_TEMP_DIR}/VerSE_15_empty_${_table}.parquet -out_tsv ${TESTS_TEMP_DIR}/VerSE_15_empty_${_name}.tmp.tsv)
+  set_tests_properties("TOPP_VerSE_15_empty_${_name}" PROPERTIES DEPENDS "TOPP_VerSE_15_empty")
+  add_test("TOPP_VerSE_15_empty_${_name}_rows" ${CMAKE_COMMAND}
+    -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_15_empty_${_name}.tmp.tsv -DFORBIDDEN=_HUMAN
     -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-  set_tests_properties("TOPP_ProSE_15_empty_${_name}_rows" PROPERTIES DEPENDS "TOPP_ProSE_15_empty_${_name}")
+  set_tests_properties("TOPP_VerSE_15_empty_${_name}_rows" PROPERTIES DEPENDS "TOPP_VerSE_15_empty_${_name}")
 endforeach()
-add_test("TOPP_ProSE_15_empty_summary" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_15_empty.tmp.yaml
+add_test("TOPP_VerSE_15_empty_summary" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_15_empty.tmp.yaml
   "-DEXPECTED=exit_code: 0;matched_spectra: 0;target_psms: 0;files_failed: 0" -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-set_tests_properties("TOPP_ProSE_15_empty_summary" PROPERTIES DEPENDS "TOPP_ProSE_15_empty")
+set_tests_properties("TOPP_VerSE_15_empty_summary" PROPERTIES DEPENDS "TOPP_VerSE_15_empty")
 foreach(_part a b)
-  add_test(NAME "TOPP_ProSE_15_empty_input_${_part}" COMMAND ${CMAKE_COMMAND} -E copy
-    ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML ${TESTS_TEMP_DIR}/ProSE_15_${_part}.mzML)
+  add_test(NAME "TOPP_VerSE_15_empty_input_${_part}" COMMAND ${CMAKE_COMMAND} -E copy
+    ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML ${TESTS_TEMP_DIR}/VerSE_15_${_part}.mzML)
 endforeach()
-add_test("TOPP_ProSE_15_empty_merged" ${TOPP_BIN_PATH}/ProSE ${_prose15_common}
-  -in ${TESTS_TEMP_DIR}/ProSE_15_a.mzML ${TESTS_TEMP_DIR}/ProSE_15_b.mzML
-  -out_merged ${TESTS_TEMP_DIR}/ProSE_15_empty_merged.tmp.idXML
-  -summary_out ${TESTS_TEMP_DIR}/ProSE_15_empty_merged.tmp.yaml)
-set_tests_properties("TOPP_ProSE_15_empty_merged" PROPERTIES
-  DEPENDS "TOPP_ProSE_15_empty_input_a;TOPP_ProSE_15_empty_input_b")
-add_test("TOPP_ProSE_15_empty_merged_idXML" ${TOPP_BIN_PATH}/FileInfo -test
-  -in ${TESTS_TEMP_DIR}/ProSE_15_empty_merged.tmp.idXML)
-set_tests_properties("TOPP_ProSE_15_empty_merged_idXML" PROPERTIES DEPENDS "TOPP_ProSE_15_empty_merged"
+add_test("TOPP_VerSE_15_empty_merged" ${TOPP_BIN_PATH}/VerSE ${_verse15_common}
+  -in ${TESTS_TEMP_DIR}/VerSE_15_a.mzML ${TESTS_TEMP_DIR}/VerSE_15_b.mzML
+  -out_merged ${TESTS_TEMP_DIR}/VerSE_15_empty_merged.tmp.idXML
+  -summary_out ${TESTS_TEMP_DIR}/VerSE_15_empty_merged.tmp.yaml)
+set_tests_properties("TOPP_VerSE_15_empty_merged" PROPERTIES
+  DEPENDS "TOPP_VerSE_15_empty_input_a;TOPP_VerSE_15_empty_input_b")
+add_test("TOPP_VerSE_15_empty_merged_idXML" ${TOPP_BIN_PATH}/FileInfo -test
+  -in ${TESTS_TEMP_DIR}/VerSE_15_empty_merged.tmp.idXML)
+set_tests_properties("TOPP_VerSE_15_empty_merged_idXML" PROPERTIES DEPENDS "TOPP_VerSE_15_empty_merged"
   PASS_REGULAR_EXPRESSION "peptide hits: +0 ")
-add_test("TOPP_ProSE_15_empty_merged_summary" ${CMAKE_COMMAND}
-  -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_15_empty_merged.tmp.yaml
+add_test("TOPP_VerSE_15_empty_merged_summary" ${CMAKE_COMMAND}
+  -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_15_empty_merged.tmp.yaml
   "-DEXPECTED=files_failed: 0;files_total: 2;type: \"merged idXML\"" -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-set_tests_properties("TOPP_ProSE_15_empty_merged_summary" PROPERTIES DEPENDS "TOPP_ProSE_15_empty_merged")
+set_tests_properties("TOPP_VerSE_15_empty_merged_summary" PROPERTIES DEPENDS "TOPP_VerSE_15_empty_merged")
 
 # Test 16: Search:FDR:protein_inference_PSM. The protein inference and the protein FDR use the PSMs up to it (default 0.1),
-# while FDR:PSM still filters the reported PSMs. With ProSE's own scores and FDR:PSM 0.001 the search leaves PSMs between
+# while FDR:PSM still filters the reported PSMs. With VerSE's own scores and FDR:PSM 0.001 the search leaves PSMs between
 # the two cutoffs (113 on Linux), which the inference uses (the log says how many); with the cutoff at 0 it uses the PSMs of
 # FDR:PSM only. The reported PSMs are the same either way (FileInfo counts, produced-vs-produced).
 foreach(_v looser fdr_psm)
@@ -7280,43 +7284,43 @@ foreach(_v looser fdr_psm)
     set(_opt -Search:FDR:protein_inference_PSM 0)
     set(_log "Protein inference on [0-9]+ PSMs \\(0 of them up to FDR:protein_inference_PSM")
   endif()
-  add_test("TOPP_ProSE_16_inference_${_v}" ${TOPP_BIN_PATH}/ProSE -test -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini
+  add_test("TOPP_VerSE_16_inference_${_v}" ${TOPP_BIN_PATH}/VerSE -test -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini
     -Search:rescore false -Search:FDR:PSM 0.001 ${_opt}
     -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
     -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
-    -out_idxml ${TESTS_TEMP_DIR}/ProSE_16_inference_${_v}.tmp.idXML)
-  set_tests_properties("TOPP_ProSE_16_inference_${_v}" PROPERTIES PASS_REGULAR_EXPRESSION "${_log}")
-  add_test("TOPP_ProSE_16_inference_${_v}_info" ${TOPP_BIN_PATH}/FileInfo -test
-    -in ${TESTS_TEMP_DIR}/ProSE_16_inference_${_v}.tmp.idXML
-    -out_tsv ${TESTS_TEMP_DIR}/ProSE_16_inference_${_v}_info.tmp.tsv)
-  set_tests_properties("TOPP_ProSE_16_inference_${_v}_info" PROPERTIES DEPENDS "TOPP_ProSE_16_inference_${_v}")
+    -out_idxml ${TESTS_TEMP_DIR}/VerSE_16_inference_${_v}.tmp.idXML)
+  set_tests_properties("TOPP_VerSE_16_inference_${_v}" PROPERTIES PASS_REGULAR_EXPRESSION "${_log}")
+  add_test("TOPP_VerSE_16_inference_${_v}_info" ${TOPP_BIN_PATH}/FileInfo -test
+    -in ${TESTS_TEMP_DIR}/VerSE_16_inference_${_v}.tmp.idXML
+    -out_tsv ${TESTS_TEMP_DIR}/VerSE_16_inference_${_v}_info.tmp.tsv)
+  set_tests_properties("TOPP_VerSE_16_inference_${_v}_info" PROPERTIES DEPENDS "TOPP_VerSE_16_inference_${_v}")
 endforeach()
 # The same with Percolator rescoring: the PSMs between FDR:PSM and FDR:protein_inference_PSM are collected from the
 # rescored q-values as well (here every PSM with q <= 0.1 is above FDR:PSM 0.001, so the inference uses only those).
-add_test("TOPP_ProSE_16_inference_rescore" ${TOPP_BIN_PATH}/ProSE -test -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini
+add_test("TOPP_VerSE_16_inference_rescore" ${TOPP_BIN_PATH}/VerSE -test -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini
   -Search:rescore true -Search:FDR:PSM 0.001
   -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
   -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_16_inference_rescore.tmp.idXML)
-set_tests_properties("TOPP_ProSE_16_inference_rescore" PROPERTIES
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_16_inference_rescore.tmp.idXML)
+set_tests_properties("TOPP_VerSE_16_inference_rescore" PROPERTIES
   PASS_REGULAR_EXPRESSION "Protein inference on [1-9][0-9]* PSMs \\([1-9][0-9]* of them up to FDR:protein_inference_PSM")
-add_test("TOPP_ProSE_16_inference_psms" ${DIFF}
-  -in1 ${TESTS_TEMP_DIR}/ProSE_16_inference_looser_info.tmp.tsv
-  -in2 ${TESTS_TEMP_DIR}/ProSE_16_inference_fdr_psm_info.tmp.tsv
+add_test("TOPP_VerSE_16_inference_psms" ${DIFF}
+  -in1 ${TESTS_TEMP_DIR}/VerSE_16_inference_looser_info.tmp.tsv
+  -in2 ${TESTS_TEMP_DIR}/VerSE_16_inference_fdr_psm_info.tmp.tsv
   -whitelist "file name" "protein hits")
-set_tests_properties("TOPP_ProSE_16_inference_psms" PROPERTIES
-  DEPENDS "TOPP_ProSE_16_inference_looser_info;TOPP_ProSE_16_inference_fdr_psm_info")
+set_tests_properties("TOPP_VerSE_16_inference_psms" PROPERTIES
+  DEPENDS "TOPP_VerSE_16_inference_looser_info;TOPP_VerSE_16_inference_fdr_psm_info")
 
 # PeptDeep prediction features: 'peptdeep:enable' is an explicit request, so it must either report
 # how many PSMs received predicted features or fail -- never continue silently without them.
 if(WITH_ONNX)
-  add_test("TOPP_ProSE_peptdeep" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false
-    -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini
+  add_test("TOPP_VerSE_peptdeep" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false
+    -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini
     -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
     -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
     -Search:peptdeep:enable true
-    -out_idxml ${TESTS_TEMP_DIR}/ProSE_peptdeep_out.tmp.idXML)
-  set_tests_properties("TOPP_ProSE_peptdeep" PROPERTIES PASS_REGULAR_EXPRESSION
+    -out_idxml ${TESTS_TEMP_DIR}/VerSE_peptdeep_out.tmp.idXML)
+  set_tests_properties("TOPP_VerSE_peptdeep" PROPERTIES PASS_REGULAR_EXPRESSION
     "\\[PeptDeepRescoring\\] Predicted features added: [1-9][0-9]* / [0-9]+ PSMs")
   # Without fragment annotations no PSM can get MS2 features: hard error.
   # A parameter error before the search (exit code 6), also with no annotation at all.
@@ -7325,110 +7329,110 @@ if(WITH_ONNX)
     if(_annotations STREQUAL "")
       set(_name empty_annotation)
     endif()
-    add_test("TOPP_ProSE_peptdeep_${_name}_fails" ${CMAKE_COMMAND}
-      "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;-test;-Search:rescore;false;-ini;${DATA_DIR_TOPP}/ProSE_6_fdr.ini;-in;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML;-database;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta;-out_idxml;${TESTS_TEMP_DIR}/ProSE_peptdeep_${_name}_out.tmp.idXML;-Search:annotate:PSM;${_annotations};-Search:peptdeep:enable;true"
+    add_test("TOPP_VerSE_peptdeep_${_name}_fails" ${CMAKE_COMMAND}
+      "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-Search:rescore;false;-ini;${DATA_DIR_TOPP}/VerSE_6_fdr.ini;-in;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML;-database;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_peptdeep_${_name}_out.tmp.idXML;-Search:annotate:PSM;${_annotations};-Search:peptdeep:enable;true"
       -DEXPECTED_CODE=6 "-DEXPECTED_OUTPUT_REGEX=peptdeep:enable needs the fragment annotation of the PSMs" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
   endforeach()
   # A missing model is a hard error, not a fallback to search-engine features only.
-  add_test("TOPP_ProSE_peptdeep_missing_model_fails" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false
-    -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini
+  add_test("TOPP_VerSE_peptdeep_missing_model_fails" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false
+    -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini
     -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
     -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
     -Search:peptdeep:enable true
     -Search:peptdeep:ms2_model ${TESTS_TEMP_DIR}/does_not_exist_peptdeep_ms2.onnx
-    -out_idxml ${TESTS_TEMP_DIR}/ProSE_peptdeep_missing_model_out.tmp.idXML)
-  set_tests_properties("TOPP_ProSE_peptdeep_missing_model_fails" PROPERTIES WILL_FAIL TRUE)
+    -out_idxml ${TESTS_TEMP_DIR}/VerSE_peptdeep_missing_model_out.tmp.idXML)
+  set_tests_properties("TOPP_VerSE_peptdeep_missing_model_fails" PROPERTIES WILL_FAIL TRUE)
   # A search without PSMs (BSA spectra against other proteins) has nothing to predict: it ends normally, with an
   # empty result.
-  add_test("TOPP_ProSE_peptdeep_no_psms" ${CMAKE_COMMAND}
-    "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;-test;-in;${DATA_DIR_TOPP}/InternalCalibration_1_BSA1.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-Search:peptdeep:enable;true;-out_idxml;${TESTS_TEMP_DIR}/ProSE_peptdeep_no_psms_out.tmp.idXML"
+  add_test("TOPP_VerSE_peptdeep_no_psms" ${CMAKE_COMMAND}
+    "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-in;${DATA_DIR_TOPP}/InternalCalibration_1_BSA1.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-Search:peptdeep:enable;true;-out_idxml;${TESTS_TEMP_DIR}/VerSE_peptdeep_no_psms_out.tmp.idXML"
     -DEXPECTED_CODE=0 -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
-  add_test("TOPP_ProSE_peptdeep_no_psms_out" ${TOPP_BIN_PATH}/FileInfo -test
-    -in ${TESTS_TEMP_DIR}/ProSE_peptdeep_no_psms_out.tmp.idXML)
-  set_tests_properties("TOPP_ProSE_peptdeep_no_psms_out" PROPERTIES DEPENDS "TOPP_ProSE_peptdeep_no_psms"
+  add_test("TOPP_VerSE_peptdeep_no_psms_out" ${TOPP_BIN_PATH}/FileInfo -test
+    -in ${TESTS_TEMP_DIR}/VerSE_peptdeep_no_psms_out.tmp.idXML)
+  set_tests_properties("TOPP_VerSE_peptdeep_no_psms_out" PROPERTIES DEPENDS "TOPP_VerSE_peptdeep_no_psms"
     PASS_REGULAR_EXPRESSION "peptide hits: +0 ")
 else()
   # Without ONNX the request cannot be honoured: hard error instead of a warning.
-  add_test("TOPP_ProSE_peptdeep_requires_onnx" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false
-    -ini ${DATA_DIR_TOPP}/ProSE_1.ini
+  add_test("TOPP_VerSE_peptdeep_requires_onnx" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false
+    -ini ${DATA_DIR_TOPP}/VerSE_1.ini
     -in ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML
     -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta
     -Search:peptdeep:enable true
-    -out_idxml ${TESTS_TEMP_DIR}/ProSE_peptdeep_requires_onnx_out.tmp.idXML)
-  set_tests_properties("TOPP_ProSE_peptdeep_requires_onnx" PROPERTIES WILL_FAIL TRUE)
+    -out_idxml ${TESTS_TEMP_DIR}/VerSE_peptdeep_requires_onnx_out.tmp.idXML)
+  set_tests_properties("TOPP_VerSE_peptdeep_requires_onnx" PROPERTIES WILL_FAIL TRUE)
 endif()
 
 # -out_pin computes enzN/enzC/enzInt for the enzyme of the search (Trypsin/P), not for an unknown one.
-add_test("TOPP_ProSE_pin_enzyme" ${TOPP_BIN_PATH}/ProSE -test ${_prose_library_defaults}
-  -ini ${DATA_DIR_TOPP}/ProSE_1.ini
+add_test("TOPP_VerSE_pin_enzyme" ${TOPP_BIN_PATH}/VerSE -test ${_verse_library_defaults}
+  -ini ${DATA_DIR_TOPP}/VerSE_1.ini
   -in ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML
   -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta
   -Search:enzyme Trypsin/P
-  -out_pin ${TESTS_TEMP_DIR}/ProSE_pin_enzyme.tmp.tsv)
-add_test("TOPP_ProSE_pin_enzyme_out" ${DIFF}
-  -in1 ${TESTS_TEMP_DIR}/ProSE_pin_enzyme.tmp.tsv
-  -in2 ${DATA_DIR_TOPP}/ProSE_pin_enzyme.tsv)
-set_tests_properties("TOPP_ProSE_pin_enzyme_out" PROPERTIES DEPENDS "TOPP_ProSE_pin_enzyme")
+  -out_pin ${TESTS_TEMP_DIR}/VerSE_pin_enzyme.tmp.tsv)
+add_test("TOPP_VerSE_pin_enzyme_out" ${DIFF}
+  -in1 ${TESTS_TEMP_DIR}/VerSE_pin_enzyme.tmp.tsv
+  -in2 ${DATA_DIR_TOPP}/VerSE_pin_enzyme.tsv)
+set_tests_properties("TOPP_VerSE_pin_enzyme_out" PROPERTIES DEPENDS "TOPP_VerSE_pin_enzyme")
 
 # Test 14: -qpx_extended adds to the QPX psm view the columns of a viewer (all scores in additional_scores,
 # spectrum_reference, isotope_error, protein_mappings, PeptDeep's predicted b/y intensities), writes the QPX mz view of
 # the spectra of the PSMs (filtered peaks) and the run, sample and provenance views. The rules of these views (the peak
 # filter, spectra of a shared native ID, the isotope error convention, the view columns) are checked by
-# QPXDatasetExport_test; here ProSE's views are compared with references, ParquetDiff -out_tsv dumps as in the QPX value
+# QPXDatasetExport_test; here VerSE's views are compared with references, ParquetDiff -out_tsv dumps as in the QPX value
 # references above.
 #
 # The search of Test 1 on two inputs (copies of its run, the second gzipped) with -out_merged, the NCE set and the other
 # isotope error convention. The references:
-# - ProSE_14_merged_psm.tsv: quantms.psm.parquet, the rows of both inputs, without the prediction columns;
-# - ProSE_14_mz.tsv: the mz view of the first input;
-# - ProSE_14_psm.tsv: the psm file of the first input, with the predictions;
-# - ProSE_14_run.tsv: the run view, with the NCE of the predictions (with -test 0 search seconds).
+# - VerSE_14_merged_psm.tsv: quantms.psm.parquet, the rows of both inputs, without the prediction columns;
+# - VerSE_14_mz.tsv: the mz view of the first input;
+# - VerSE_14_psm.tsv: the psm file of the first input, with the predictions;
+# - VerSE_14_run.tsv: the run view, with the NCE of the predictions (with -test 0 search seconds).
 # The last two hold the predictions, which are null without ONNX Runtime, so they are compared only with it.
-add_test(NAME "TOPP_ProSE_14_inputs" COMMAND ${CMAKE_COMMAND} -DMZML=${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML
-  -DOUT_DIR=${TESTS_TEMP_DIR} -P ${DATA_DIR_TOPP}/ProSE_14_prepare.cmake)
-add_test(NAME "TOPP_ProSE_14_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/ProSE_14_qpx)
-add_test("TOPP_ProSE_14" ${TOPP_BIN_PATH}/ProSE -test ${_prose_library_defaults} -ini ${DATA_DIR_TOPP}/ProSE_1.ini -Search:rescore false
+add_test(NAME "TOPP_VerSE_14_inputs" COMMAND ${CMAKE_COMMAND} -DMZML=${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML
+  -DOUT_DIR=${TESTS_TEMP_DIR} -P ${DATA_DIR_TOPP}/VerSE_14_prepare.cmake)
+add_test(NAME "TOPP_VerSE_14_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/VerSE_14_qpx)
+add_test("TOPP_VerSE_14" ${TOPP_BIN_PATH}/VerSE -test ${_verse_library_defaults} -ini ${DATA_DIR_TOPP}/VerSE_1.ini -Search:rescore false
   -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta
-  -in ${TESTS_TEMP_DIR}/ProSE_14_a.mzML ${TESTS_TEMP_DIR}/ProSE_14_b.mzML.gz
+  -in ${TESTS_TEMP_DIR}/VerSE_14_a.mzML ${TESTS_TEMP_DIR}/VerSE_14_b.mzML.gz
   -Search:peptdeep:nce 30 -Search:report:isotope_error_convention theoretical_minus_observed
-  -out_merged ${TESTS_TEMP_DIR}/ProSE_14_merged.tmp.idXML -out_qpx ${TESTS_TEMP_DIR}/ProSE_14_qpx -qpx_extended)
-set_tests_properties("TOPP_ProSE_14" PROPERTIES DEPENDS "TOPP_ProSE_14_inputs;TOPP_ProSE_14_clean")
-set(_prose14_files quantms.psm runs/ProSE_14_a.mz)
-set(_prose14_references merged_psm mz)
+  -out_merged ${TESTS_TEMP_DIR}/VerSE_14_merged.tmp.idXML -out_qpx ${TESTS_TEMP_DIR}/VerSE_14_qpx -qpx_extended)
+set_tests_properties("TOPP_VerSE_14" PROPERTIES DEPENDS "TOPP_VerSE_14_inputs;TOPP_VerSE_14_clean")
+set(_verse14_files quantms.psm runs/VerSE_14_a.mz)
+set(_verse14_references merged_psm mz)
 if(WITH_ONNX)
-  list(APPEND _prose14_files runs/ProSE_14_a.psm quantms.run)
-  list(APPEND _prose14_references psm run)
+  list(APPEND _verse14_files runs/VerSE_14_a.psm quantms.run)
+  list(APPEND _verse14_references psm run)
 endif()
-foreach(_file _name IN ZIP_LISTS _prose14_files _prose14_references)
-  add_test("TOPP_ProSE_14_${_name}_dump" ${TOPP_BIN_PATH}/ParquetDiff
-    -in1 ${TESTS_TEMP_DIR}/ProSE_14_qpx/${_file}.parquet -out_tsv ${TESTS_TEMP_DIR}/ProSE_14_${_name}.tmp.tsv)
-  set_tests_properties("TOPP_ProSE_14_${_name}_dump" PROPERTIES DEPENDS "TOPP_ProSE_14")
-  add_test("TOPP_ProSE_14_${_name}_out" ${QPX_DIFF}
-    -in1 ${TESTS_TEMP_DIR}/ProSE_14_${_name}.tmp.tsv -in2 ${DATA_DIR_TOPP}/ProSE_14_${_name}.tsv)
-  set_tests_properties("TOPP_ProSE_14_${_name}_out" PROPERTIES DEPENDS "TOPP_ProSE_14_${_name}_dump")
+foreach(_file _name IN ZIP_LISTS _verse14_files _verse14_references)
+  add_test("TOPP_VerSE_14_${_name}_dump" ${TOPP_BIN_PATH}/ParquetDiff
+    -in1 ${TESTS_TEMP_DIR}/VerSE_14_qpx/${_file}.parquet -out_tsv ${TESTS_TEMP_DIR}/VerSE_14_${_name}.tmp.tsv)
+  set_tests_properties("TOPP_VerSE_14_${_name}_dump" PROPERTIES DEPENDS "TOPP_VerSE_14")
+  add_test("TOPP_VerSE_14_${_name}_out" ${QPX_DIFF}
+    -in1 ${TESTS_TEMP_DIR}/VerSE_14_${_name}.tmp.tsv -in2 ${DATA_DIR_TOPP}/VerSE_14_${_name}.tsv)
+  set_tests_properties("TOPP_VerSE_14_${_name}_out" PROPERTIES DEPENDS "TOPP_VerSE_14_${_name}_dump")
 endforeach()
 # The protein groups: of the pooled inference in quantms.pg.parquet, one per protein in the inputs' (no protein FDR).
-foreach(_file quantms runs/ProSE_14_a)
+foreach(_file quantms runs/VerSE_14_a)
   string(MAKE_C_IDENTIFIER ${_file} _name)
-  add_test("TOPP_ProSE_14_${_name}_pg" ${TOPP_BIN_PATH}/ParquetDiff
-    -in1 ${TESTS_TEMP_DIR}/ProSE_14_qpx/${_file}.pg.parquet -schema pg -min_rows 1)
-  set_tests_properties("TOPP_ProSE_14_${_name}_pg" PROPERTIES DEPENDS "TOPP_ProSE_14")
+  add_test("TOPP_VerSE_14_${_name}_pg" ${TOPP_BIN_PATH}/ParquetDiff
+    -in1 ${TESTS_TEMP_DIR}/VerSE_14_qpx/${_file}.pg.parquet -schema pg -min_rows 1)
+  set_tests_properties("TOPP_VerSE_14_${_name}_pg" PROPERTIES DEPENDS "TOPP_VerSE_14")
 endforeach()
 # The provenance view: the steps and the parameters that differ from the defaults.
-add_test("TOPP_ProSE_14_provenance_dump" ${TOPP_BIN_PATH}/ParquetDiff
-  -in1 ${TESTS_TEMP_DIR}/ProSE_14_qpx/quantms.provenance.parquet -out_tsv ${TESTS_TEMP_DIR}/ProSE_14_provenance.tmp.tsv)
-set_tests_properties("TOPP_ProSE_14_provenance_dump" PROPERTIES DEPENDS "TOPP_ProSE_14")
-add_test("TOPP_ProSE_14_provenance_out" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_14_provenance.tmp.tsv
-  "-DEXPECTED=1\tdatabase_search\tpeptide_search\tProSE\t;key:string = isotope_error_convention, value:string = theoretical_minus_observed;protein_inference\tprotein_grouping\tProSE;key:string = pooled, value:string = true"
+add_test("TOPP_VerSE_14_provenance_dump" ${TOPP_BIN_PATH}/ParquetDiff
+  -in1 ${TESTS_TEMP_DIR}/VerSE_14_qpx/quantms.provenance.parquet -out_tsv ${TESTS_TEMP_DIR}/VerSE_14_provenance.tmp.tsv)
+set_tests_properties("TOPP_VerSE_14_provenance_dump" PROPERTIES DEPENDS "TOPP_VerSE_14")
+add_test("TOPP_VerSE_14_provenance_out" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_14_provenance.tmp.tsv
+  "-DEXPECTED=1\tdatabase_search\tpeptide_search\tVerSE\t;key:string = isotope_error_convention, value:string = theoretical_minus_observed;protein_inference\tprotein_grouping\tVerSE;key:string = pooled, value:string = true"
   -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-set_tests_properties("TOPP_ProSE_14_provenance_out" PROPERTIES DEPENDS "TOPP_ProSE_14_provenance_dump")
+set_tests_properties("TOPP_VerSE_14_provenance_out" PROPERTIES DEPENDS "TOPP_VerSE_14_provenance_dump")
 
 # One input with the protein FDR, Percolator and -keep_decoys: the protein FDR keeps the decoy PSMs and proteins that
 # pass (Test 11 removes them), and the provenance view says that it was applied. Without -Search:peptdeep:nce the
 # predictions use the NCE that PeptDeep rescoring selects.
-set(_prose14_fdr -test -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini
+set(_verse14_fdr -test -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini
   -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta)
-set(_f ProSE_14_keep_decoys)
+set(_f VerSE_14_keep_decoys)
 add_test(NAME "TOPP_${_f}_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/${_f}_qpx)
 if(WITH_ONNX)
   # (the phase line of the prediction, see the tool documentation)
@@ -7437,7 +7441,7 @@ else()
   set(_regex "the predicted_\\* columns are null")
 endif()
 add_test(NAME "TOPP_${_f}" COMMAND ${CMAKE_COMMAND}
-  "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;${_prose14_fdr};-keep_decoys;-in;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML;-out_idxml;${TESTS_TEMP_DIR}/${_f}.tmp.idXML;-out_qpx;${TESTS_TEMP_DIR}/${_f}_qpx;-qpx_extended"
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;${_verse14_fdr};-keep_decoys;-in;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML;-out_idxml;${TESTS_TEMP_DIR}/${_f}.tmp.idXML;-out_qpx;${TESTS_TEMP_DIR}/${_f}_qpx;-qpx_extended"
   -DEXPECTED_CODE=0 "-DEXPECTED_OUTPUT_REGEX=${_regex}" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
 set_tests_properties("TOPP_${_f}" PROPERTIES DEPENDS "TOPP_${_f}_clean")
 add_test("TOPP_${_f}_out" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/${_f}.tmp.idXML
@@ -7460,13 +7464,13 @@ foreach(_view pg provenance)
   set_tests_properties("TOPP_${_f}_${_view}_out" PROPERTIES DEPENDS "TOPP_${_f}_${_view}")
 endforeach()
 
-# The protein FDR of one input skipped: with five hits per spectrum and no PSM FDR, the decoys of ProSE_14_duplicate_ids
+# The protein FDR of one input skipped: with five hits per spectrum and no PSM FDR, the decoys of VerSE_14_duplicate_ids
 # are only among the hits after the first, and the inference uses the first hit of each PSM, so no decoy protein is left
 # for the picked-protein FDR. The run logs it, and the provenance view says that the protein FDR was not applied.
-set(_f ProSE_14_protein_fdr_skipped)
+set(_f VerSE_14_protein_fdr_skipped)
 add_test(NAME "TOPP_${_f}_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/${_f}_qpx)
 add_test(NAME "TOPP_${_f}" COMMAND ${CMAKE_COMMAND}
-  "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;${_prose14_fdr};-in;${DATA_DIR_TOPP}/ProSE_14_duplicate_ids.mzML;-Search:report:top_hits;5;-Search:FDR:PSM;0;-Search:rescore;false;-out_qpx;${TESTS_TEMP_DIR}/${_f}_qpx;-qpx_extended"
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;${_verse14_fdr};-in;${DATA_DIR_TOPP}/VerSE_14_duplicate_ids.mzML;-Search:report:top_hits;5;-Search:FDR:PSM;0;-Search:rescore;false;-out_qpx;${TESTS_TEMP_DIR}/${_f}_qpx;-qpx_extended"
   -DEXPECTED_CODE=0 "-DEXPECTED_OUTPUT_REGEX=no decoy proteins remain after inference" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
 set_tests_properties("TOPP_${_f}" PROPERTIES DEPENDS "TOPP_${_f}_clean")
 add_test("TOPP_${_f}_provenance" ${TOPP_BIN_PATH}/ParquetDiff -in1 ${TESTS_TEMP_DIR}/${_f}_qpx/quantms.provenance.parquet
@@ -7480,12 +7484,12 @@ set_tests_properties("TOPP_${_f}_provenance_out" PROPERTIES DEPENDS "TOPP_${_f}_
 # An empty result: no PSM passes the PSM FDR; both psm files are written, with the columns of the QPX psm view and
 # those of -qpx_extended (which ParquetDiff reports as not part of the view and so exits 11: the regular expressions
 # require these columns and no rows, and fail on a missing or other QPX column) and no rows.
-# ProSE_empty.fasta swaps target and decoy (see Test 15), so the spectra match decoys only. The protein FDR is off, so
+# VerSE_empty.fasta swaps target and decoy (see Test 15), so the spectra match decoys only. The protein FDR is off, so
 # that no protein inference runs on the empty result.
-set(_f ProSE_14_empty)
+set(_f VerSE_14_empty)
 add_test(NAME "TOPP_${_f}_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/${_f}_qpx)
-add_test("TOPP_${_f}" ${TOPP_BIN_PATH}/ProSE -test -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini -Search:rescore false
-  -Search:decoys auto -Search:FDR:protein 0 -database ${DATA_DIR_TOPP}/ProSE_empty.fasta
+add_test("TOPP_${_f}" ${TOPP_BIN_PATH}/VerSE -test -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini -Search:rescore false
+  -Search:decoys auto -Search:FDR:protein 0 -database ${DATA_DIR_TOPP}/VerSE_empty.fasta
   -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML -out_qpx ${TESTS_TEMP_DIR}/${_f}_qpx -qpx_extended)
 set_tests_properties("TOPP_${_f}" PROPERTIES DEPENDS "TOPP_${_f}_clean")
 foreach(_file runs/DatabaseSuitability_in_spec quantms)
@@ -7497,23 +7501,23 @@ foreach(_file runs/DatabaseSuitability_in_spec quantms)
     FAIL_REGULAR_EXPRESSION "missing required column|: expected |could not be read")
 endforeach()
 
-# Two inputs of the same file name in different folders: their per-input outputs would overwrite each other, so ProSE
+# Two inputs of the same file name in different folders: their per-input outputs would overwrite each other, so VerSE
 # refuses the run before searching (exit code 6, ILLEGAL_PARAMETERS) rather than mixing them up.
-add_test("TOPP_ProSE_14_same_name" ${CMAKE_COMMAND}
-  "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;-test;-in;${TESTS_TEMP_DIR}/ProSE_14_x/same.mzML;${TESTS_TEMP_DIR}/ProSE_14_y/same.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_qpx;${TESTS_TEMP_DIR}/ProSE_14_same_name"
+add_test("TOPP_VerSE_14_same_name" ${CMAKE_COMMAND}
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-in;${TESTS_TEMP_DIR}/VerSE_14_x/same.mzML;${TESTS_TEMP_DIR}/VerSE_14_y/same.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_qpx;${TESTS_TEMP_DIR}/VerSE_14_same_name"
   -DEXPECTED_CODE=6 "-DEXPECTED_OUTPUT_REGEX=Duplicate input basename 'same'" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
-set_tests_properties("TOPP_ProSE_14_same_name" PROPERTIES DEPENDS "TOPP_ProSE_14_inputs")
-# -qpx_extended extends -out_qpx: without it, ProSE refuses the run (exit code 6).
-add_test("TOPP_ProSE_14_qpx_extended_needs_qpx" ${CMAKE_COMMAND}
-  "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;-test;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_idxml;${TESTS_TEMP_DIR}/ProSE_14_needs_qpx.tmp.idXML;-qpx_extended"
+set_tests_properties("TOPP_VerSE_14_same_name" PROPERTIES DEPENDS "TOPP_VerSE_14_inputs")
+# -qpx_extended extends -out_qpx: without it, VerSE refuses the run (exit code 6).
+add_test("TOPP_VerSE_14_qpx_extended_needs_qpx" ${CMAKE_COMMAND}
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_14_needs_qpx.tmp.idXML;-qpx_extended"
   -DEXPECTED_CODE=6 "-DEXPECTED_OUTPUT_REGEX=-qpx_extended extends the QPX output" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
 
 # Test 17: parameters that cannot be searched are refused before the search with exit code 6 (ILLEGAL_PARAMETERS):
 # values outside of their restrictions (negative counts used to end in an internal error, charges and isotope errors of
 # 65535/32767 in unbounded memory growth, report:top_hits 2147483647 in an abort), inverted ranges, an invalid
-# peptide:motif and an empty precursor window. The messages are checked by ProSEAlgorithm_test, FragmentIndex_test and
+# peptide:motif and an empty precursor window. The messages are checked by VerSEAlgorithm_test, FragmentIndex_test and
 # Param_test.
-set(_prose17 ${TOPP_BIN_PATH}/ProSE;-test;-Search:rescore;false;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_idxml;${TESTS_TEMP_DIR}/ProSE_17_refused.tmp.idXML)
+set(_verse17 ${TOPP_BIN_PATH}/VerSE;-test;-Search:rescore;false;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_17_refused.tmp.idXML)
 foreach(_case
     "missed_cleavages|-Search:peptide:missed_cleavages;-1"
     "max_charge|-Search:precursor:max_charge;65535"
@@ -7528,23 +7532,23 @@ foreach(_case
   string(REPLACE "|" ";" _parts "${_case}")
   list(GET _parts 0 _name)
   list(REMOVE_AT _parts 0)
-  add_test("TOPP_ProSE_17_refuses_${_name}" ${CMAKE_COMMAND} "-DCOMMAND=${_prose17};${_parts}"
+  add_test("TOPP_VerSE_17_refuses_${_name}" ${CMAKE_COMMAND} "-DCOMMAND=${_verse17};${_parts}"
     -DEXPECTED_CODE=6 -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
 endforeach()
 # An input without MS2 spectra (an MS1 file) is searched without error, with a warning (also in the summary).
-add_test("TOPP_ProSE_17_ms1_only" ${CMAKE_COMMAND}
-  "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;-test;-Search:rescore;false;-in;${DATA_DIR_TOPP}/BaselineFilter_input.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_idxml;${TESTS_TEMP_DIR}/ProSE_17_ms1_only.tmp.idXML"
+add_test("TOPP_VerSE_17_ms1_only" ${CMAKE_COMMAND}
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-Search:rescore;false;-in;${DATA_DIR_TOPP}/BaselineFilter_input.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_17_ms1_only.tmp.idXML"
   -DEXPECTED_CODE=0 "-DEXPECTED_OUTPUT_REGEX=the input holds no MS2 spectra" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
 # -out_qpx into the folder of an earlier result: the Parquet files of that run (runs/ of another input, a pg file this
 # run does not write) are removed, other files are left alone.
-set(_f ProSE_17_stale_qpx)
+set(_f VerSE_17_stale_qpx)
 add_test(NAME "TOPP_${_f}_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/${_f})
 add_test(NAME "TOPP_${_f}_prepare" COMMAND ${CMAKE_COMMAND} -E make_directory ${TESTS_TEMP_DIR}/${_f}/runs)
 set_tests_properties("TOPP_${_f}_prepare" PROPERTIES DEPENDS "TOPP_${_f}_clean")
 add_test(NAME "TOPP_${_f}_prepare_files" COMMAND ${CMAKE_COMMAND} -E touch ${TESTS_TEMP_DIR}/${_f}/runs/earlier_input.psm.parquet
   ${TESTS_TEMP_DIR}/${_f}/quantms.pg.parquet ${TESTS_TEMP_DIR}/${_f}/notes.txt)
 set_tests_properties("TOPP_${_f}_prepare_files" PROPERTIES DEPENDS "TOPP_${_f}_prepare")
-add_test("TOPP_${_f}" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false -ini ${DATA_DIR_TOPP}/ProSE_1.ini
+add_test("TOPP_${_f}" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false -ini ${DATA_DIR_TOPP}/VerSE_1.ini
   -in ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta
   -out_qpx ${TESTS_TEMP_DIR}/${_f})
 set_tests_properties("TOPP_${_f}" PROPERTIES DEPENDS "TOPP_${_f}_prepare_files"
@@ -7561,7 +7565,7 @@ add_test("TOPP_${_f}_psm_exists" ${TOPP_BIN_PATH}/ParquetDiff
 set_tests_properties("TOPP_${_f}_psm_exists" PROPERTIES DEPENDS "TOPP_${_f}")
 # A run that fails (here: a database that is no FASTA file, exit code 3, INPUT_FILE_CORRUPT) leaves the Parquet files
 # of an earlier run in place: they are removed only once the search succeeded.
-set(_f ProSE_17_failed_run_keeps_qpx)
+set(_f VerSE_17_failed_run_keeps_qpx)
 add_test(NAME "TOPP_${_f}_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/${_f})
 add_test(NAME "TOPP_${_f}_prepare" COMMAND ${CMAKE_COMMAND} -E make_directory ${TESTS_TEMP_DIR}/${_f}/runs)
 set_tests_properties("TOPP_${_f}_prepare" PROPERTIES DEPENDS "TOPP_${_f}_clean")
@@ -7571,7 +7575,7 @@ set_tests_properties("TOPP_${_f}_prepare_files" PROPERTIES DEPENDS "TOPP_${_f}_p
 add_test(NAME "TOPP_${_f}_database" COMMAND ${CMAKE_COMMAND} -E copy ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML
   ${TESTS_TEMP_DIR}/${_f}_no_fasta.fasta)
 add_test("TOPP_${_f}" ${CMAKE_COMMAND}
-  "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;-test;-Search:rescore;false;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${TESTS_TEMP_DIR}/${_f}_no_fasta.fasta;-out_qpx;${TESTS_TEMP_DIR}/${_f}"
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-Search:rescore;false;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${TESTS_TEMP_DIR}/${_f}_no_fasta.fasta;-out_qpx;${TESTS_TEMP_DIR}/${_f}"
   -DEXPECTED_CODE=3 "-DEXPECTED_OUTPUT_REGEX=expected a header line starting with '>'" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
 set_tests_properties("TOPP_${_f}" PROPERTIES DEPENDS "TOPP_${_f}_prepare_files;TOPP_${_f}_database")
 foreach(_kept runs/earlier_input.psm.parquet quantms.psm.parquet)
@@ -7583,15 +7587,15 @@ endforeach()
 if(WITH_ONNX)
   # A failed prediction (an MS2 model that ONNX Runtime cannot load) does not fail the input: it is logged, and the
   # prediction columns are null.
-  set(_f ProSE_14_failed_prediction)
+  set(_f VerSE_14_failed_prediction)
   add_test(NAME "TOPP_${_f}" COMMAND ${CMAKE_COMMAND}
-    "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;-test;-ini;${DATA_DIR_TOPP}/ProSE_1.ini;-Search:rescore;false;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-Search:peptdeep:ms2_model;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_qpx;${TESTS_TEMP_DIR}/${_f}_qpx;-qpx_extended"
+    "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-ini;${DATA_DIR_TOPP}/VerSE_1.ini;-Search:rescore;false;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-Search:peptdeep:ms2_model;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_qpx;${TESTS_TEMP_DIR}/${_f}_qpx;-qpx_extended"
     -DEXPECTED_CODE=0 "-DEXPECTED_OUTPUT_REGEX=PeptDeep could not predict the spectra of" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
 endif()
 
 # A failed write of an input's mz view (a folder in the place of runs/<stem>.mz.parquet) fails the input (exit code 12,
 # INTERNAL_ERROR, the error logged), but its psm file was written before, so quantms.psm.parquet keeps the input's rows.
-set(_f ProSE_14_mz_write_fails)
+set(_f VerSE_14_mz_write_fails)
 # (fixtures, not DEPENDS: the run needs the blocking folder also when it is run alone)
 add_test(NAME "TOPP_${_f}_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/${_f}_qpx)
 set_tests_properties("TOPP_${_f}_clean" PROPERTIES FIXTURES_SETUP "${_f}_clean")
@@ -7599,7 +7603,7 @@ add_test(NAME "TOPP_${_f}_block" COMMAND ${CMAKE_COMMAND} -E make_directory
   ${TESTS_TEMP_DIR}/${_f}_qpx/runs/SimpleSearchEngine_1.mz.parquet)
 set_tests_properties("TOPP_${_f}_block" PROPERTIES FIXTURES_REQUIRED "${_f}_clean" FIXTURES_SETUP "${_f}_block")
 add_test(NAME "TOPP_${_f}" COMMAND ${CMAKE_COMMAND}
-  "-DCOMMAND=${TOPP_BIN_PATH}/ProSE;-test;-ini;${DATA_DIR_TOPP}/ProSE_1.ini;-Search:rescore;false;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-out_qpx;${TESTS_TEMP_DIR}/${_f}_qpx;-qpx_extended"
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-ini;${DATA_DIR_TOPP}/VerSE_1.ini;-Search:rescore;false;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-out_qpx;${TESTS_TEMP_DIR}/${_f}_qpx;-qpx_extended"
   -DEXPECTED_CODE=12 "-DEXPECTED_OUTPUT_REGEX=Failed to write the QPX mz view" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
 set_tests_properties("TOPP_${_f}" PROPERTIES FIXTURES_REQUIRED "${_f}_block")
 add_test("TOPP_${_f}_rows" ${TOPP_BIN_PATH}/ParquetDiff
@@ -7610,14 +7614,14 @@ set_tests_properties("TOPP_${_f}_rows" PROPERTIES DEPENDS "TOPP_${_f}"
 # An input named like the pooled -out_parquet files (merged), with a second input and -out_merged: its files are in
 # runs/, the pooled merged.proteins/pg.parquet next to it; all are written (sha256sum fails on a missing file), and
 # neither of the two pairs is the same file content (compare_files fails on a difference: WILL_FAIL).
-set(_f ProSE_14_merged_name)
+set(_f VerSE_14_merged_name)
 add_test(NAME "TOPP_${_f}_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/${_f})
 foreach(_part merged other)
   add_test(NAME "TOPP_${_f}_input_${_part}" COMMAND ${CMAKE_COMMAND} -E copy
     ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML ${TESTS_TEMP_DIR}/${_f}/in/${_part}.mzML)
   set_tests_properties("TOPP_${_f}_input_${_part}" PROPERTIES DEPENDS "TOPP_${_f}_clean")
 endforeach()
-add_test("TOPP_${_f}" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false -ini ${DATA_DIR_TOPP}/ProSE_1.ini
+add_test("TOPP_${_f}" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false -ini ${DATA_DIR_TOPP}/VerSE_1.ini
   -in ${TESTS_TEMP_DIR}/${_f}/in/merged.mzML ${TESTS_TEMP_DIR}/${_f}/in/other.mzML
   -out_merged ${TESTS_TEMP_DIR}/${_f}/merged.idXML -out_parquet ${TESTS_TEMP_DIR}/${_f}/oms
   -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta)
@@ -7634,21 +7638,21 @@ foreach(_view proteins pg)
     DEPENDS "TOPP_${_f}_runs_merged_${_view};TOPP_${_f}_merged_${_view}")
 endforeach()
 
-# Test 18: databases and runs whose FDR ProSE would get wrong, or report without saying so (the messages are checked
-# by ProSEAlgorithm_test).
+# Test 18: databases and runs whose FDR VerSE would get wrong, or report without saying so (the messages are checked
+# by VerSEAlgorithm_test).
 # - A repeated database entry (same accession and sequence: a FASTA file or the contaminants added twice) is searched
 #   once, with a warning; the QPX pg view refused the repeated accession at the end of the search (exit code 12).
 # - Two entries of one accession with different sequences are refused before the search (INPUT_FILE_CORRUPT, 3), and
 #   decoys=auto refuses a database with far fewer decoys than targets (ILLEGAL_PARAMETERS, 6): 'generate' replaces them.
-add_test(NAME "TOPP_ProSE_18_inputs" COMMAND ${CMAKE_COMMAND}
+add_test(NAME "TOPP_VerSE_18_inputs" COMMAND ${CMAKE_COMMAND}
   -DFASTA=${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
   -DMZML=${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML -DOUT_DIR=${TESTS_TEMP_DIR}
-  -P ${DATA_DIR_TOPP}/ProSE_18_prepare.cmake)
-set(_prose18 ${TOPP_BIN_PATH}/ProSE;-test;-ini;${DATA_DIR_TOPP}/ProSE_6_fdr.ini;-in;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML)
+  -P ${DATA_DIR_TOPP}/VerSE_18_prepare.cmake)
+set(_verse18 ${TOPP_BIN_PATH}/VerSE;-test;-ini;${DATA_DIR_TOPP}/VerSE_6_fdr.ini;-in;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML)
 foreach(_case twice conflict few_decoys few_decoys_generate)
-  set(_f ProSE_18_${_case})
+  set(_f VerSE_18_${_case})
   string(REPLACE "_generate" "" _database ${_case})
-  set(_args "${_prose18};-database;${TESTS_TEMP_DIR}/ProSE_18_${_database}.fasta;-out_qpx;${TESTS_TEMP_DIR}/${_f}_qpx;-qpx_extended")
+  set(_args "${_verse18};-database;${TESTS_TEMP_DIR}/VerSE_18_${_database}.fasta;-out_qpx;${TESTS_TEMP_DIR}/${_f}_qpx;-qpx_extended")
   if(_case STREQUAL "conflict")
     set(_code 3)
   elseif(_case STREQUAL "few_decoys")
@@ -7663,17 +7667,17 @@ foreach(_case twice conflict few_decoys few_decoys_generate)
   add_test(NAME "TOPP_${_f}_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/${_f}_qpx)
   add_test(NAME "TOPP_${_f}" COMMAND ${CMAKE_COMMAND} "-DCOMMAND=${_args}" -DEXPECTED_CODE=${_code}
     -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
-  set_tests_properties("TOPP_${_f}" PROPERTIES DEPENDS "TOPP_ProSE_18_inputs;TOPP_${_f}_clean")
+  set_tests_properties("TOPP_${_f}" PROPERTIES DEPENDS "TOPP_VerSE_18_inputs;TOPP_${_f}_clean")
 endforeach()
-add_test("TOPP_ProSE_18_twice_pg" ${TOPP_BIN_PATH}/ParquetDiff
-  -in1 ${TESTS_TEMP_DIR}/ProSE_18_twice_qpx/quantms.pg.parquet -schema pg -min_rows 1)
-set_tests_properties("TOPP_ProSE_18_twice_pg" PROPERTIES DEPENDS "TOPP_ProSE_18_twice")
+add_test("TOPP_VerSE_18_twice_pg" ${TOPP_BIN_PATH}/ParquetDiff
+  -in1 ${TESTS_TEMP_DIR}/VerSE_18_twice_qpx/quantms.pg.parquet -schema pg -min_rows 1)
+set_tests_properties("TOPP_VerSE_18_twice_pg" PROPERTIES DEPENDS "TOPP_VerSE_18_twice")
 
 # - FDR:PSM without decoys (decoys=ignore) is skipped: the provenance view says so (the run view: psm_fdr_applied false).
-set(_f ProSE_18_psm_fdr_skipped)
+set(_f VerSE_18_psm_fdr_skipped)
 add_test(NAME "TOPP_${_f}_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/${_f}_qpx)
 add_test(NAME "TOPP_${_f}" COMMAND ${CMAKE_COMMAND}
-  "-DCOMMAND=${_prose18};-database;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta;-Search:decoys;ignore;-Search:FDR:protein;0;-out_qpx;${TESTS_TEMP_DIR}/${_f}_qpx;-qpx_extended"
+  "-DCOMMAND=${_verse18};-database;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta;-Search:decoys;ignore;-Search:FDR:protein;0;-out_qpx;${TESTS_TEMP_DIR}/${_f}_qpx;-qpx_extended"
   -DEXPECTED_CODE=0 "-DEXPECTED_OUTPUT_REGEX=FDR:PSM is set but the search has no decoys" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
 set_tests_properties("TOPP_${_f}" PROPERTIES DEPENDS "TOPP_${_f}_clean")
 add_test("TOPP_${_f}_provenance" ${TOPP_BIN_PATH}/ParquetDiff -in1 ${TESTS_TEMP_DIR}/${_f}_qpx/quantms.provenance.parquet
@@ -7685,69 +7689,69 @@ add_test("TOPP_${_f}_provenance_out" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_
 set_tests_properties("TOPP_${_f}_provenance_out" PROPERTIES DEPENDS "TOPP_${_f}_provenance")
 
 # Test 19: the two modes of a multi-file search (see the tool documentation, "Final results vs. intermediates"), on
-# DatabaseSuitability_in_spec and its first 60 spectra (ProSE_18_small, 21 PSMs), without rescoring; FileInfo summaries
+# DatabaseSuitability_in_spec and its first 60 spectra (VerSE_18_small, 21 PSMs), without rescoring; FileInfo summaries
 # as in Test 7.
 # (A) FDR:protein > 0 (5 %): every output is the final result. The per-input idXML files are the parts of -out_merged
 # (895 + 21 = 916 PSMs, 47 proteins, no decoy); the small input's QPX pg view has the pooled groups of its proteins
 # with their pooled q-values; without -out_merged the per-input outputs are the same.
-set(_prose19 ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false -ini ${DATA_DIR_TOPP}/ProSE_6_fdr.ini
+set(_verse19 ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini
   -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
-  -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML ${TESTS_TEMP_DIR}/ProSE_18_small.mzML)
-add_test(NAME "TOPP_ProSE_19_final_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/ProSE_19_final_qpx)
-add_test("TOPP_ProSE_19_final" ${_prose19} -out_merged ${TESTS_TEMP_DIR}/ProSE_19_final_merged.tmp.idXML
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_19_final_a.tmp.idXML ${TESTS_TEMP_DIR}/ProSE_19_final_b.tmp.idXML
-  -out_qpx ${TESTS_TEMP_DIR}/ProSE_19_final_qpx)
-set_tests_properties("TOPP_ProSE_19_final" PROPERTIES DEPENDS "TOPP_ProSE_19_final_clean;TOPP_ProSE_18_inputs")
-add_test("TOPP_ProSE_19_final_merged_info" ${TOPP_BIN_PATH}/FileInfo -test
-  -in ${TESTS_TEMP_DIR}/ProSE_19_final_merged.tmp.idXML -out_tsv ${TESTS_TEMP_DIR}/ProSE_19_final_merged_info.tmp.tsv)
-set_tests_properties("TOPP_ProSE_19_final_merged_info" PROPERTIES DEPENDS "TOPP_ProSE_19_final")
-add_test("TOPP_ProSE_19_final_merged_info_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/ProSE_19_final_merged_info.tmp.tsv
-  -in2 ${DATA_DIR_TOPP}/ProSE_19_final_merged_info.tsv -whitelist "file name" "database" "search engine")
-set_tests_properties("TOPP_ProSE_19_final_merged_info_out" PROPERTIES DEPENDS "TOPP_ProSE_19_final_merged_info")
-add_test("TOPP_ProSE_19_final_a_info" ${TOPP_BIN_PATH}/FileInfo -test
-  -in ${TESTS_TEMP_DIR}/ProSE_19_final_a.tmp.idXML -out_tsv ${TESTS_TEMP_DIR}/ProSE_19_final_a_info.tmp.tsv)
-set_tests_properties("TOPP_ProSE_19_final_a_info" PROPERTIES DEPENDS "TOPP_ProSE_19_final")
-add_test("TOPP_ProSE_19_final_a_info_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/ProSE_19_final_a_info.tmp.tsv
-  -in2 ${DATA_DIR_TOPP}/ProSE_19_final_a_info.tsv -whitelist "file name" "database" "search engine")
-set_tests_properties("TOPP_ProSE_19_final_a_info_out" PROPERTIES DEPENDS "TOPP_ProSE_19_final_a_info")
-add_test("TOPP_ProSE_19_final_pg" ${TOPP_BIN_PATH}/ParquetDiff
-  -in1 ${TESTS_TEMP_DIR}/ProSE_19_final_qpx/runs/ProSE_18_small.pg.parquet -out_tsv ${TESTS_TEMP_DIR}/ProSE_19_final_pg.tmp.tsv)
-set_tests_properties("TOPP_ProSE_19_final_pg" PROPERTIES DEPENDS "TOPP_ProSE_19_final")
-add_test("TOPP_ProSE_19_final_pg_out" ${QPX_DIFF} -in1 ${TESTS_TEMP_DIR}/ProSE_19_final_pg.tmp.tsv
-  -in2 ${DATA_DIR_TOPP}/ProSE_19_final_pg.tsv)
-set_tests_properties("TOPP_ProSE_19_final_pg_out" PROPERTIES DEPENDS "TOPP_ProSE_19_final_pg")
-add_test("TOPP_ProSE_19_final_without_merged" ${_prose19}
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_19_final_without_merged_a.tmp.idXML ${TESTS_TEMP_DIR}/ProSE_19_final_without_merged_b.tmp.idXML)
-set_tests_properties("TOPP_ProSE_19_final_without_merged" PROPERTIES DEPENDS "TOPP_ProSE_18_inputs")
-add_test("TOPP_ProSE_19_final_without_merged_out" ${DIFF}
-  -in1 ${TESTS_TEMP_DIR}/ProSE_19_final_without_merged_a.tmp.idXML -in2 ${TESTS_TEMP_DIR}/ProSE_19_final_a.tmp.idXML
+  -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML ${TESTS_TEMP_DIR}/VerSE_18_small.mzML)
+add_test(NAME "TOPP_VerSE_19_final_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/VerSE_19_final_qpx)
+add_test("TOPP_VerSE_19_final" ${_verse19} -out_merged ${TESTS_TEMP_DIR}/VerSE_19_final_merged.tmp.idXML
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_19_final_a.tmp.idXML ${TESTS_TEMP_DIR}/VerSE_19_final_b.tmp.idXML
+  -out_qpx ${TESTS_TEMP_DIR}/VerSE_19_final_qpx)
+set_tests_properties("TOPP_VerSE_19_final" PROPERTIES DEPENDS "TOPP_VerSE_19_final_clean;TOPP_VerSE_18_inputs")
+add_test("TOPP_VerSE_19_final_merged_info" ${TOPP_BIN_PATH}/FileInfo -test
+  -in ${TESTS_TEMP_DIR}/VerSE_19_final_merged.tmp.idXML -out_tsv ${TESTS_TEMP_DIR}/VerSE_19_final_merged_info.tmp.tsv)
+set_tests_properties("TOPP_VerSE_19_final_merged_info" PROPERTIES DEPENDS "TOPP_VerSE_19_final")
+add_test("TOPP_VerSE_19_final_merged_info_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/VerSE_19_final_merged_info.tmp.tsv
+  -in2 ${DATA_DIR_TOPP}/VerSE_19_final_merged_info.tsv -whitelist "file name" "database" "search engine")
+set_tests_properties("TOPP_VerSE_19_final_merged_info_out" PROPERTIES DEPENDS "TOPP_VerSE_19_final_merged_info")
+add_test("TOPP_VerSE_19_final_a_info" ${TOPP_BIN_PATH}/FileInfo -test
+  -in ${TESTS_TEMP_DIR}/VerSE_19_final_a.tmp.idXML -out_tsv ${TESTS_TEMP_DIR}/VerSE_19_final_a_info.tmp.tsv)
+set_tests_properties("TOPP_VerSE_19_final_a_info" PROPERTIES DEPENDS "TOPP_VerSE_19_final")
+add_test("TOPP_VerSE_19_final_a_info_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/VerSE_19_final_a_info.tmp.tsv
+  -in2 ${DATA_DIR_TOPP}/VerSE_19_final_a_info.tsv -whitelist "file name" "database" "search engine")
+set_tests_properties("TOPP_VerSE_19_final_a_info_out" PROPERTIES DEPENDS "TOPP_VerSE_19_final_a_info")
+add_test("TOPP_VerSE_19_final_pg" ${TOPP_BIN_PATH}/ParquetDiff
+  -in1 ${TESTS_TEMP_DIR}/VerSE_19_final_qpx/runs/VerSE_18_small.pg.parquet -out_tsv ${TESTS_TEMP_DIR}/VerSE_19_final_pg.tmp.tsv)
+set_tests_properties("TOPP_VerSE_19_final_pg" PROPERTIES DEPENDS "TOPP_VerSE_19_final")
+add_test("TOPP_VerSE_19_final_pg_out" ${QPX_DIFF} -in1 ${TESTS_TEMP_DIR}/VerSE_19_final_pg.tmp.tsv
+  -in2 ${DATA_DIR_TOPP}/VerSE_19_final_pg.tsv)
+set_tests_properties("TOPP_VerSE_19_final_pg_out" PROPERTIES DEPENDS "TOPP_VerSE_19_final_pg")
+add_test("TOPP_VerSE_19_final_without_merged" ${_verse19}
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_19_final_without_merged_a.tmp.idXML ${TESTS_TEMP_DIR}/VerSE_19_final_without_merged_b.tmp.idXML)
+set_tests_properties("TOPP_VerSE_19_final_without_merged" PROPERTIES DEPENDS "TOPP_VerSE_18_inputs")
+add_test("TOPP_VerSE_19_final_without_merged_out" ${DIFF}
+  -in1 ${TESTS_TEMP_DIR}/VerSE_19_final_without_merged_a.tmp.idXML -in2 ${TESTS_TEMP_DIR}/VerSE_19_final_a.tmp.idXML
   -whitelist "IdentificationRun date" "SearchParameters id=\"SP_0\" db=" "search_engine_version" "InferenceEngineVersion")
-set_tests_properties("TOPP_ProSE_19_final_without_merged_out" PROPERTIES DEPENDS
-  "TOPP_ProSE_19_final_without_merged;TOPP_ProSE_19_final")
+set_tests_properties("TOPP_VerSE_19_final_without_merged_out" PROPERTIES DEPENDS
+  "TOPP_VerSE_19_final_without_merged;TOPP_VerSE_19_final")
 # (B) FDR:protein 0: per-run intermediates, with the decoys (the large input's 47 target and 2 decoy proteins) and
 # without protein filter; -out_merged pools them with a protein inference, without protein FDR, whose groups are those
 # of quantms.pg.parquet (also without -qpx_extended; ParquetDiff fails on a missing file or without a row).
-add_test(NAME "TOPP_ProSE_19_parts_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/ProSE_19_parts_qpx)
-add_test("TOPP_ProSE_19_parts" ${_prose19} -Search:FDR:protein 0
-  -out_merged ${TESTS_TEMP_DIR}/ProSE_19_parts_merged.tmp.idXML
-  -out_idxml ${TESTS_TEMP_DIR}/ProSE_19_parts_a.tmp.idXML ${TESTS_TEMP_DIR}/ProSE_19_parts_b.tmp.idXML
-  -out_qpx ${TESTS_TEMP_DIR}/ProSE_19_parts_qpx)
-set_tests_properties("TOPP_ProSE_19_parts" PROPERTIES DEPENDS "TOPP_ProSE_19_parts_clean;TOPP_ProSE_18_inputs")
-add_test("TOPP_ProSE_19_parts_pg" ${TOPP_BIN_PATH}/ParquetDiff
-  -in1 ${TESTS_TEMP_DIR}/ProSE_19_parts_qpx/quantms.pg.parquet -schema pg -min_rows 1)
-set_tests_properties("TOPP_ProSE_19_parts_pg" PROPERTIES DEPENDS "TOPP_ProSE_19_parts")
-add_test("TOPP_ProSE_19_parts_a_info" ${TOPP_BIN_PATH}/FileInfo -test
-  -in ${TESTS_TEMP_DIR}/ProSE_19_parts_a.tmp.idXML -out_tsv ${TESTS_TEMP_DIR}/ProSE_19_parts_a_info.tmp.tsv)
-set_tests_properties("TOPP_ProSE_19_parts_a_info" PROPERTIES DEPENDS "TOPP_ProSE_19_parts")
-add_test("TOPP_ProSE_19_parts_a_info_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/ProSE_19_parts_a_info.tmp.tsv
-  -in2 ${DATA_DIR_TOPP}/ProSE_19_parts_a_info.tsv -whitelist "file name" "database" "search engine")
-set_tests_properties("TOPP_ProSE_19_parts_a_info_out" PROPERTIES DEPENDS "TOPP_ProSE_19_parts_a_info")
-add_test("TOPP_ProSE_19_parts_merged_info" ${TOPP_BIN_PATH}/FileInfo -test
-  -in ${TESTS_TEMP_DIR}/ProSE_19_parts_merged.tmp.idXML -out_tsv ${TESTS_TEMP_DIR}/ProSE_19_parts_merged_info.tmp.tsv)
-set_tests_properties("TOPP_ProSE_19_parts_merged_info" PROPERTIES DEPENDS "TOPP_ProSE_19_parts")
-add_test("TOPP_ProSE_19_parts_merged_info_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/ProSE_19_parts_merged_info.tmp.tsv
-  -in2 ${DATA_DIR_TOPP}/ProSE_19_parts_merged_info.tsv -whitelist "file name" "database" "search engine")
-set_tests_properties("TOPP_ProSE_19_parts_merged_info_out" PROPERTIES DEPENDS "TOPP_ProSE_19_parts_merged_info")
+add_test(NAME "TOPP_VerSE_19_parts_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/VerSE_19_parts_qpx)
+add_test("TOPP_VerSE_19_parts" ${_verse19} -Search:FDR:protein 0
+  -out_merged ${TESTS_TEMP_DIR}/VerSE_19_parts_merged.tmp.idXML
+  -out_idxml ${TESTS_TEMP_DIR}/VerSE_19_parts_a.tmp.idXML ${TESTS_TEMP_DIR}/VerSE_19_parts_b.tmp.idXML
+  -out_qpx ${TESTS_TEMP_DIR}/VerSE_19_parts_qpx)
+set_tests_properties("TOPP_VerSE_19_parts" PROPERTIES DEPENDS "TOPP_VerSE_19_parts_clean;TOPP_VerSE_18_inputs")
+add_test("TOPP_VerSE_19_parts_pg" ${TOPP_BIN_PATH}/ParquetDiff
+  -in1 ${TESTS_TEMP_DIR}/VerSE_19_parts_qpx/quantms.pg.parquet -schema pg -min_rows 1)
+set_tests_properties("TOPP_VerSE_19_parts_pg" PROPERTIES DEPENDS "TOPP_VerSE_19_parts")
+add_test("TOPP_VerSE_19_parts_a_info" ${TOPP_BIN_PATH}/FileInfo -test
+  -in ${TESTS_TEMP_DIR}/VerSE_19_parts_a.tmp.idXML -out_tsv ${TESTS_TEMP_DIR}/VerSE_19_parts_a_info.tmp.tsv)
+set_tests_properties("TOPP_VerSE_19_parts_a_info" PROPERTIES DEPENDS "TOPP_VerSE_19_parts")
+add_test("TOPP_VerSE_19_parts_a_info_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/VerSE_19_parts_a_info.tmp.tsv
+  -in2 ${DATA_DIR_TOPP}/VerSE_19_parts_a_info.tsv -whitelist "file name" "database" "search engine")
+set_tests_properties("TOPP_VerSE_19_parts_a_info_out" PROPERTIES DEPENDS "TOPP_VerSE_19_parts_a_info")
+add_test("TOPP_VerSE_19_parts_merged_info" ${TOPP_BIN_PATH}/FileInfo -test
+  -in ${TESTS_TEMP_DIR}/VerSE_19_parts_merged.tmp.idXML -out_tsv ${TESTS_TEMP_DIR}/VerSE_19_parts_merged_info.tmp.tsv)
+set_tests_properties("TOPP_VerSE_19_parts_merged_info" PROPERTIES DEPENDS "TOPP_VerSE_19_parts")
+add_test("TOPP_VerSE_19_parts_merged_info_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/VerSE_19_parts_merged_info.tmp.tsv
+  -in2 ${DATA_DIR_TOPP}/VerSE_19_parts_merged_info.tsv -whitelist "file name" "database" "search engine")
+set_tests_properties("TOPP_VerSE_19_parts_merged_info_out" PROPERTIES DEPENDS "TOPP_VerSE_19_parts_merged_info")
 
 # Bruker .d input of TSF data (timsTOF without ion mobility): an LC-MS run with TIMS off, MS1 and MS/MS frames (see
 # OPENTIMS_TSF_TEST_DATA in src/tests/class_tests/openms/CMakeLists.txt, whose class test compares it with the Bruker SDK)
@@ -7843,10 +7847,10 @@ if (WITH_OPENTIMS AND OPENTIMS_DDA_TEST_DATA)
   set_tests_properties("TOPP_FalseDiscoveryRate_SimpleSearchEngineDDA_psm_count"
     PROPERTIES DEPENDS "TOPP_FalseDiscoveryRate_SimpleSearchEngineDDA")
 
-  add_test("TOPP_ProSE_DDA" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false
+  add_test("TOPP_VerSE_DDA" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false
     -in ${OPENTIMS_DDA_SYMLINK}
     -database ${OPENTIMS_TEST_FASTA}
-    -out_idxml ${TESTS_TEMP_DIR}/ProSE_DDA_out.tmp.idXML
+    -out_idxml ${TESTS_TEMP_DIR}/VerSE_DDA_out.tmp.idXML
     -Search:precursor:mass_tolerance_lower 20
     -Search:precursor:mass_tolerance_upper 20
     -Search:precursor:mass_tolerance_unit ppm
@@ -7857,25 +7861,25 @@ if (WITH_OPENTIMS AND OPENTIMS_DDA_TEST_DATA)
     "-Search:modifications:variable" "Oxidation (M)" "Acetyl (Protein N-term)"
     -Search:decoys auto)
 
-  add_test("TOPP_FalseDiscoveryRate_ProSEDDA" ${TOPP_BIN_PATH}/FalseDiscoveryRate -test
-    -in ${TESTS_TEMP_DIR}/ProSE_DDA_out.tmp.idXML
-    -out ${TESTS_TEMP_DIR}/ProSE_DDA_fdr.tmp.idXML
+  add_test("TOPP_FalseDiscoveryRate_VerSEDDA" ${TOPP_BIN_PATH}/FalseDiscoveryRate -test
+    -in ${TESTS_TEMP_DIR}/VerSE_DDA_out.tmp.idXML
+    -out ${TESTS_TEMP_DIR}/VerSE_DDA_fdr.tmp.idXML
     -FDR:PSM 0.01
     -protein false)
-  set_tests_properties("TOPP_FalseDiscoveryRate_ProSEDDA" PROPERTIES DEPENDS "TOPP_ProSE_DDA")
+  set_tests_properties("TOPP_FalseDiscoveryRate_VerSEDDA" PROPERTIES DEPENDS "TOPP_VerSE_DDA")
 
   # Floor: 4373 current; guard ~0.5% below.
-  add_test(NAME "TOPP_FalseDiscoveryRate_ProSEDDA_psm_count"
+  add_test(NAME "TOPP_FalseDiscoveryRate_VerSEDDA_psm_count"
     COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/check_psm_floor.cmake
-      ${TESTS_TEMP_DIR}/ProSE_DDA_fdr.tmp.idXML 4350)
-  set_tests_properties("TOPP_FalseDiscoveryRate_ProSEDDA_psm_count"
-    PROPERTIES DEPENDS "TOPP_FalseDiscoveryRate_ProSEDDA")
+      ${TESTS_TEMP_DIR}/VerSE_DDA_fdr.tmp.idXML 4350)
+  set_tests_properties("TOPP_FalseDiscoveryRate_VerSEDDA_psm_count"
+    PROPERTIES DEPENDS "TOPP_FalseDiscoveryRate_VerSEDDA")
 
   # Same DDA search with automatic calibration enabled
-  add_test("TOPP_ProSE_DDA_calibrated" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false
+  add_test("TOPP_VerSE_DDA_calibrated" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false
     -in ${OPENTIMS_DDA_SYMLINK}
     -database ${OPENTIMS_TEST_FASTA}
-    -out_idxml ${TESTS_TEMP_DIR}/ProSE_DDA_calibrated_out.tmp.idXML
+    -out_idxml ${TESTS_TEMP_DIR}/VerSE_DDA_calibrated_out.tmp.idXML
     -Search:precursor:mass_tolerance_lower 20
     -Search:precursor:mass_tolerance_upper 20
     -Search:precursor:mass_tolerance_unit ppm
@@ -7887,32 +7891,32 @@ if (WITH_OPENTIMS AND OPENTIMS_DDA_TEST_DATA)
     -Search:decoys auto
     -Search:calibration:enabled)
 
-  add_test("TOPP_FalseDiscoveryRate_ProSEDDA_calibrated" ${TOPP_BIN_PATH}/FalseDiscoveryRate -test
-    -in ${TESTS_TEMP_DIR}/ProSE_DDA_calibrated_out.tmp.idXML
-    -out ${TESTS_TEMP_DIR}/ProSE_DDA_calibrated_fdr.tmp.idXML
+  add_test("TOPP_FalseDiscoveryRate_VerSEDDA_calibrated" ${TOPP_BIN_PATH}/FalseDiscoveryRate -test
+    -in ${TESTS_TEMP_DIR}/VerSE_DDA_calibrated_out.tmp.idXML
+    -out ${TESTS_TEMP_DIR}/VerSE_DDA_calibrated_fdr.tmp.idXML
     -FDR:PSM 0.01
     -protein false)
-  set_tests_properties("TOPP_FalseDiscoveryRate_ProSEDDA_calibrated" PROPERTIES DEPENDS "TOPP_ProSE_DDA_calibrated")
+  set_tests_properties("TOPP_FalseDiscoveryRate_VerSEDDA_calibrated" PROPERTIES DEPENDS "TOPP_VerSE_DDA_calibrated")
 
   # Floor: 4681 current (calibration should legitimately EXCEED uncalibrated yield);
   # guard ~0.5% below. This test also protects the sign-convention fix in
-  # ProSEAlgorithm::runCalibrationPass_ — a regression of the swap would drop
+  # VerSEAlgorithm::runCalibrationPass_ — a regression of the swap would drop
   # this count back to ~1441.
-  add_test(NAME "TOPP_FalseDiscoveryRate_ProSEDDA_calibrated_psm_count"
+  add_test(NAME "TOPP_FalseDiscoveryRate_VerSEDDA_calibrated_psm_count"
     COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/check_psm_floor.cmake
-      ${TESTS_TEMP_DIR}/ProSE_DDA_calibrated_fdr.tmp.idXML 4650)
-  set_tests_properties("TOPP_FalseDiscoveryRate_ProSEDDA_calibrated_psm_count"
-    PROPERTIES DEPENDS "TOPP_FalseDiscoveryRate_ProSEDDA_calibrated")
+      ${TESTS_TEMP_DIR}/VerSE_DDA_calibrated_fdr.tmp.idXML 4650)
+  set_tests_properties("TOPP_FalseDiscoveryRate_VerSEDDA_calibrated_psm_count"
+    PROPERTIES DEPENDS "TOPP_FalseDiscoveryRate_VerSEDDA_calibrated")
 
   # OpenNuXL on the DDA-PASEF .d run, read natively. To keep the run time down, the database is reduced to the proteins
-  # ProSE identified (1% PSM FDR, TOPP_FalseDiscoveryRate_ProSEDDA) and only linear peptides are searched (the HeLa run
+  # VerSE identified (1% PSM FDR, TOPP_FalseDiscoveryRate_VerSEDDA) and only linear peptides are searched (the HeLa run
   # has no cross-links; -NuXL:length 0). The MS2 spectra carry the ion mobility of their precursor (1/K0), which
   # OpenNuXL converts to CCS and annotates on every hit (IM); the native IDs are those of the Bruker reader.
   add_test("TOPP_OpenNuXL_DDA_database" ${TOPP_BIN_PATH}/DatabaseFilter -test
     -in ${OPENTIMS_TEST_FASTA}
-    -id ${TESTS_TEMP_DIR}/ProSE_DDA_fdr.tmp.idXML
+    -id ${TESTS_TEMP_DIR}/VerSE_DDA_fdr.tmp.idXML
     -out ${TESTS_TEMP_DIR}/OpenNuXL_DDA_database.tmp.fasta)
-  set_tests_properties("TOPP_OpenNuXL_DDA_database" PROPERTIES DEPENDS "TOPP_FalseDiscoveryRate_ProSEDDA")
+  set_tests_properties("TOPP_OpenNuXL_DDA_database" PROPERTIES DEPENDS "TOPP_FalseDiscoveryRate_VerSEDDA")
   add_test("TOPP_OpenNuXL_DDA" ${TOPP_BIN_PATH}/OpenNuXL -test
     -in ${OPENTIMS_DDA_SYMLINK}
     -database ${TESTS_TEMP_DIR}/OpenNuXL_DDA_database.tmp.fasta
@@ -7921,7 +7925,7 @@ if (WITH_OPENTIMS AND OPENTIMS_DDA_TEST_DATA)
     -fragment:mass_tolerance 20 -fragment:mass_tolerance_unit ppm
     -NuXL:length 0
     -threads 4)
-  # TIMEOUT as for the other searches of the full run (TOPP_ProSE_FAIMS_DDA); the run time was not measured yet
+  # TIMEOUT as for the other searches of the full run (TOPP_VerSE_FAIMS_DDA); the run time was not measured yet
   set_tests_properties("TOPP_OpenNuXL_DDA" PROPERTIES DEPENDS "TOPP_OpenNuXL_DDA_database" TIMEOUT 3600)
   add_test("TOPP_OpenNuXL_DDA_check" ${CMAKE_COMMAND}
     -DINPUT_FILE=${TESTS_TEMP_DIR}/OpenNuXL_DDA_out.tmp.idXML
@@ -7935,10 +7939,10 @@ if (WITH_OPENTIMS AND OPENTIMS_DDA_TEST_DATA)
   # the calibration pool. chunk_size=5000 is the sweet spot on the HeLa fixture
   # where calibration fires reliably with the cal_target=chunk_size strategy.
   # Current: 4438. Floor ~0.5% below.
-  add_test("TOPP_ProSE_DDA_chunked_calibrated" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false
+  add_test("TOPP_VerSE_DDA_chunked_calibrated" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false
     -in ${OPENTIMS_DDA_SYMLINK}
     -database ${OPENTIMS_TEST_FASTA}
-    -out_idxml ${TESTS_TEMP_DIR}/ProSE_DDA_chunked_cal_out.tmp.idXML
+    -out_idxml ${TESTS_TEMP_DIR}/VerSE_DDA_chunked_cal_out.tmp.idXML
     -Search:precursor:mass_tolerance_lower 20
     -Search:precursor:mass_tolerance_upper 20
     -Search:precursor:mass_tolerance_unit ppm
@@ -7951,19 +7955,19 @@ if (WITH_OPENTIMS AND OPENTIMS_DDA_TEST_DATA)
     -Search:calibration:enabled
     -Search:database:chunk_size 5000)
 
-  add_test("TOPP_FalseDiscoveryRate_ProSEDDA_chunked_calibrated" ${TOPP_BIN_PATH}/FalseDiscoveryRate -test
-    -in ${TESTS_TEMP_DIR}/ProSE_DDA_chunked_cal_out.tmp.idXML
-    -out ${TESTS_TEMP_DIR}/ProSE_DDA_chunked_cal_fdr.tmp.idXML
+  add_test("TOPP_FalseDiscoveryRate_VerSEDDA_chunked_calibrated" ${TOPP_BIN_PATH}/FalseDiscoveryRate -test
+    -in ${TESTS_TEMP_DIR}/VerSE_DDA_chunked_cal_out.tmp.idXML
+    -out ${TESTS_TEMP_DIR}/VerSE_DDA_chunked_cal_fdr.tmp.idXML
     -FDR:PSM 0.01
     -protein false)
-  set_tests_properties("TOPP_FalseDiscoveryRate_ProSEDDA_chunked_calibrated"
-    PROPERTIES DEPENDS "TOPP_ProSE_DDA_chunked_calibrated")
+  set_tests_properties("TOPP_FalseDiscoveryRate_VerSEDDA_chunked_calibrated"
+    PROPERTIES DEPENDS "TOPP_VerSE_DDA_chunked_calibrated")
 
-  add_test(NAME "TOPP_FalseDiscoveryRate_ProSEDDA_chunked_calibrated_psm_count"
+  add_test(NAME "TOPP_FalseDiscoveryRate_VerSEDDA_chunked_calibrated_psm_count"
     COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/check_psm_floor.cmake
-      ${TESTS_TEMP_DIR}/ProSE_DDA_chunked_cal_fdr.tmp.idXML 4400)
-  set_tests_properties("TOPP_FalseDiscoveryRate_ProSEDDA_chunked_calibrated_psm_count"
-    PROPERTIES DEPENDS "TOPP_FalseDiscoveryRate_ProSEDDA_chunked_calibrated")
+      ${TESTS_TEMP_DIR}/VerSE_DDA_chunked_cal_fdr.tmp.idXML 4400)
+  set_tests_properties("TOPP_FalseDiscoveryRate_VerSEDDA_chunked_calibrated_psm_count"
+    PROPERTIES DEPENDS "TOPP_FalseDiscoveryRate_VerSEDDA_chunked_calibrated")
 
   # Generate target-decoy database (shared by CometAdapter and SageAdapter DDA tests)
   add_test("TOPP_DecoyDatabase_DDA" ${TOPP_BIN_PATH}/DecoyDatabase -test
@@ -7972,25 +7976,25 @@ if (WITH_OPENTIMS AND OPENTIMS_DDA_TEST_DATA)
     -decoy_string DECOY_
     -decoy_string_position prefix)
 
-  # ProSE annotates the precursor ion mobility (1/K0) of each PSM on .d input
-  add_test("TOPP_ProSE_DDA_IM_check" ${CMAKE_COMMAND}
-    -DINPUT_FILE=${TESTS_TEMP_DIR}/ProSE_DDA_out.tmp.idXML
+  # VerSE annotates the precursor ion mobility (1/K0) of each PSM on .d input
+  add_test("TOPP_VerSE_DDA_IM_check" ${CMAKE_COMMAND}
+    -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_DDA_out.tmp.idXML
     "-DEXPECTED=UserParam type=\"float\" name=\"IM\""
     "-DFORBIDDEN=name=\"FAIMS_CV\""
     -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
-  set_tests_properties("TOPP_ProSE_DDA_IM_check" PROPERTIES DEPENDS "TOPP_ProSE_DDA")
+  set_tests_properties("TOPP_VerSE_DDA_IM_check" PROPERTIES DEPENDS "TOPP_VerSE_DDA")
 
-  # The same run as a zipped .d directory (.d.zip), which BrukerTimsFile unpacks: ProSE has to give the PSMs it gives
+  # The same run as a zipped .d directory (.d.zip), which BrukerTimsFile unpacks: VerSE has to give the PSMs it gives
   # on the .d directory. The archive holds the two files of the run that are read, in a .d directory, as an export of
   # the instrument PC does.
-  add_test(NAME "TOPP_ProSE_DDA_dzip_prepare"
-    COMMAND ${CMAKE_COMMAND} -E tar cf ${TESTS_TEMP_DIR}/ProSE_DDA_dzip.tmp.d.zip --format=zip
+  add_test(NAME "TOPP_VerSE_DDA_dzip_prepare"
+    COMMAND ${CMAKE_COMMAND} -E tar cf ${TESTS_TEMP_DIR}/VerSE_DDA_dzip.tmp.d.zip --format=zip
       DDA_HeLa.d/analysis.tdf DDA_HeLa.d/analysis.tdf_bin
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/test_data)
-  add_test("TOPP_ProSE_DDA_dzip" ${TOPP_BIN_PATH}/ProSE -test -Search:rescore false
-    -in ${TESTS_TEMP_DIR}/ProSE_DDA_dzip.tmp.d.zip
+  add_test("TOPP_VerSE_DDA_dzip" ${TOPP_BIN_PATH}/VerSE -test -Search:rescore false
+    -in ${TESTS_TEMP_DIR}/VerSE_DDA_dzip.tmp.d.zip
     -database ${OPENTIMS_TEST_FASTA}
-    -out_idxml ${TESTS_TEMP_DIR}/ProSE_DDA_dzip_out.tmp.idXML
+    -out_idxml ${TESTS_TEMP_DIR}/VerSE_DDA_dzip_out.tmp.idXML
     -Search:precursor:mass_tolerance_lower 20
     -Search:precursor:mass_tolerance_upper 20
     -Search:precursor:mass_tolerance_unit ppm
@@ -8000,18 +8004,18 @@ if (WITH_OPENTIMS AND OPENTIMS_DDA_TEST_DATA)
     -Search:peptide:missed_cleavages 2
     "-Search:modifications:variable" "Oxidation (M)" "Acetyl (Protein N-term)"
     -Search:decoys auto)
-  set_tests_properties("TOPP_ProSE_DDA_dzip" PROPERTIES DEPENDS "TOPP_ProSE_DDA_dzip_prepare")
-  add_test("TOPP_ProSE_DDA_dzip_out1" ${DIFF} -whitelist "spectra_data" "date=" "db=" "db_version="
-    -in1 ${TESTS_TEMP_DIR}/ProSE_DDA_dzip_out.tmp.idXML -in2 ${TESTS_TEMP_DIR}/ProSE_DDA_out.tmp.idXML)
-  set_tests_properties("TOPP_ProSE_DDA_dzip_out1" PROPERTIES DEPENDS "TOPP_ProSE_DDA_dzip;TOPP_ProSE_DDA")
+  set_tests_properties("TOPP_VerSE_DDA_dzip" PROPERTIES DEPENDS "TOPP_VerSE_DDA_dzip_prepare")
+  add_test("TOPP_VerSE_DDA_dzip_out1" ${DIFF} -whitelist "spectra_data" "date=" "db=" "db_version="
+    -in1 ${TESTS_TEMP_DIR}/VerSE_DDA_dzip_out.tmp.idXML -in2 ${TESTS_TEMP_DIR}/VerSE_DDA_out.tmp.idXML)
+  set_tests_properties("TOPP_VerSE_DDA_dzip_out1" PROPERTIES DEPENDS "TOPP_VerSE_DDA_dzip;TOPP_VerSE_DDA")
 
-  # ProSE -> ProteomicsLFQ on .d input, as the ProSE documentation suggests: Percolator rescoring (the default) keeps
+  # VerSE -> ProteomicsLFQ on .d input, as the VerSE documentation suggests: Percolator rescoring (the default) keeps
   # the PEP that ProteomicsLFQ needs, so this needs no third-party search engine (unlike TOPP_ProteomicsLFQ_DDA_PASEF).
-  # ProSE finds the decoys of the target-decoy database (-Search:decoys auto) that ProteomicsLFQ indexes against.
-  add_test("TOPP_ProSE_DDA_rescored" ${TOPP_BIN_PATH}/ProSE -test
+  # VerSE finds the decoys of the target-decoy database (-Search:decoys auto) that ProteomicsLFQ indexes against.
+  add_test("TOPP_VerSE_DDA_rescored" ${TOPP_BIN_PATH}/VerSE -test
     -in ${OPENTIMS_DDA_SYMLINK}
     -database ${TESTS_TEMP_DIR}/DecoyDatabase_DDA_out.tmp.fasta
-    -out_idxml ${TESTS_TEMP_DIR}/ProSE_DDA_rescored_out.tmp.idXML
+    -out_idxml ${TESTS_TEMP_DIR}/VerSE_DDA_rescored_out.tmp.idXML
     -Search:precursor:mass_tolerance_lower 20
     -Search:precursor:mass_tolerance_upper 20
     -Search:precursor:mass_tolerance_unit ppm
@@ -8021,27 +8025,27 @@ if (WITH_OPENTIMS AND OPENTIMS_DDA_TEST_DATA)
     -Search:peptide:missed_cleavages 2
     "-Search:modifications:variable" "Oxidation (M)" "Acetyl (Protein N-term)"
     -Search:decoys auto)
-  set_tests_properties("TOPP_ProSE_DDA_rescored" PROPERTIES DEPENDS "TOPP_DecoyDatabase_DDA")
-  add_test("TOPP_ProteomicsLFQ_DDA_PASEF_ProSE" ${TOPP_BIN_PATH}/ProteomicsLFQ -test
+  set_tests_properties("TOPP_VerSE_DDA_rescored" PROPERTIES DEPENDS "TOPP_DecoyDatabase_DDA")
+  add_test("TOPP_ProteomicsLFQ_DDA_PASEF_VerSE" ${TOPP_BIN_PATH}/ProteomicsLFQ -test
     -in ${OPENTIMS_DDA_SYMLINK}
-    -ids ${TESTS_TEMP_DIR}/ProSE_DDA_rescored_out.tmp.idXML
+    -ids ${TESTS_TEMP_DIR}/VerSE_DDA_rescored_out.tmp.idXML
     -fasta ${TESTS_TEMP_DIR}/DecoyDatabase_DDA_out.tmp.fasta
     -targeted_only true
     -mass_recalibration false
-    -out ${TESTS_TEMP_DIR}/ProteomicsLFQ_DDA_PASEF_ProSE.tmp.mzTab
-    -out_cxml ${TESTS_TEMP_DIR}/ProteomicsLFQ_DDA_PASEF_ProSE.tmp.consensusXML
+    -out ${TESTS_TEMP_DIR}/ProteomicsLFQ_DDA_PASEF_VerSE.tmp.mzTab
+    -out_cxml ${TESTS_TEMP_DIR}/ProteomicsLFQ_DDA_PASEF_VerSE.tmp.consensusXML
     -proteinFDR 1.0
     -threads 4)
-  set_tests_properties("TOPP_ProteomicsLFQ_DDA_PASEF_ProSE" PROPERTIES
-    DEPENDS "TOPP_ProSE_DDA_rescored;TOPP_DecoyDatabase_DDA"
+  set_tests_properties("TOPP_ProteomicsLFQ_DDA_PASEF_VerSE" PROPERTIES
+    DEPENDS "TOPP_VerSE_DDA_rescored;TOPP_DecoyDatabase_DDA"
     TIMEOUT 600)
   # Floor on the quantified PSMs, i.e. the consensus features (each with its PSM; the unassigned PSMs are not counted):
   # 4974 current; guard ~0.5% below.
-  add_test(NAME "TOPP_ProteomicsLFQ_DDA_PASEF_ProSE_psm_count"
+  add_test(NAME "TOPP_ProteomicsLFQ_DDA_PASEF_VerSE_psm_count"
     COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/check_psm_floor.cmake
-      ${TESTS_TEMP_DIR}/ProteomicsLFQ_DDA_PASEF_ProSE.tmp.consensusXML 4950 "<consensusElement ")
-  set_tests_properties("TOPP_ProteomicsLFQ_DDA_PASEF_ProSE_psm_count"
-    PROPERTIES DEPENDS "TOPP_ProteomicsLFQ_DDA_PASEF_ProSE")
+      ${TESTS_TEMP_DIR}/ProteomicsLFQ_DDA_PASEF_VerSE.tmp.consensusXML 4950 "<consensusElement ")
+  set_tests_properties("TOPP_ProteomicsLFQ_DDA_PASEF_VerSE_psm_count"
+    PROPERTIES DEPENDS "TOPP_ProteomicsLFQ_DDA_PASEF_VerSE")
 
   # CometAdapter DDA test: search Bruker .d input with Comet, then apply FDR filtering.
   if (NOT (${COMET_BINARY} STREQUAL "COMET_BINARY-NOTFOUND"))

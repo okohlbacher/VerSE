@@ -814,7 +814,7 @@ struct ImmoniumIonsInPeptide
 
     @note QPX mz view (-out_qpx): with '-out_qpx DIR' OpenNuXL writes, once all its other outputs are written, the QPX
     mz view of the MS2 spectra of the PSMs of -out to 'DIR/runs/BASENAME.mz.parquet', so that a viewer can show the
-    spectrum of each PSM without the input. BASENAME is the name of -in without its folder and extension, as ProSE
+    spectrum of each PSM without the input. BASENAME is the name of -in without its folder and extension, as VerSE
     derives it ('run' for 'run.mzML', 'run.raw' or 'run.mzpeak', and for a Bruker 'run.d' folder 'run'). Only the mz
     view is written: no psm, pg, run or other QPX views. An earlier 'BASENAME.mz.parquet' in 'DIR/runs/' is replaced
     (removed before the spectra are read, so that a failure leaves none behind). Without -out_qpx nothing of this is
@@ -1086,7 +1086,7 @@ protected:
     }
   }
 
-  // NuXL:rescoring: additional evidence per hit, after ProSE (delta score, self-trained fragment ion likelihood)
+  // NuXL:rescoring: additional evidence per hit, after VerSE (delta score, self-trained fragment ion likelihood)
   bool delta_score_{false};           ///< annotate NuXL:delta_score and NuXL:delta_score_class (slow scoring only)
   bool ion_likelihood_enabled_{false}; ///< annotate the NuXL:ion_* features (needs decoys)
   bool native_rescoring_{false};      ///< add the delta score of cross-links and the ion likelihood ratio to the hit score
@@ -1405,7 +1405,7 @@ protected:
     setValidStrings_("NuXL:scoring", {"fast", "slow"});
 
     registerStringOption_("NuXL:rescoring", "<mode>", "none",
-      "Additional evidence per hit, after ProSE. "
+      "Additional evidence per hit, after VerSE. "
       "'features': annotate the score margin over the best hit of another peptide sequence (NuXL:delta_score, and NuXL:delta_score_class within cross-links or peptides; needs slow scoring) "
       "and a fragment ion likelihood learned from the confident hits of the run (NuXL:ion_llr, NuXL:ion_llr_shifted, NuXL:ion_explained, NuXL:ion_topk_observed; needs decoys), "
       "and pass them to Percolator. The hits of each half of the spectra are scored by the ion model trained on the other half. "
@@ -1555,7 +1555,7 @@ protected:
     spectrum.removeMetaValue("sampled noise baseline array");
   }
 
-  /// The rows per row group of the QPX mz view of -out_qpx (as ProSE's): a viewer reads the peaks of one PSM by decoding
+  /// The rows per row group of the QPX mz view of -out_qpx (as VerSE's): a viewer reads the peaks of one PSM by decoding
   /// its row group
   static constexpr Int64 QPX_SPECTRA_ROW_GROUP = 256;
 
@@ -1597,7 +1597,7 @@ protected:
     return psms;
   }
 
-  /// The footer keys of the mz view of -out_qpx: its peak filter (ProSE's keys, with the prefix nuxl_)
+  /// The footer keys of the mz view of -out_qpx: its peak filter (VerSE's keys, with the prefix nuxl_)
   static std::map<std::string, std::string> qpxPeakMetadata_(const QPXDatasetExport::PeakFilter& filter)
   {
     return {{"nuxl_peak_window", QPXDatasetExport::formatNumber(filter.window, "0")}, {"nuxl_peak_top", std::to_string(filter.top)},
@@ -4035,7 +4035,7 @@ protected:
       ph.setMetaValue(std::string("NuXL:sequence_score"), ah.sequence_score);
       if (xl_gaps_ != nullptr && peptide_gaps_ != nullptr)
       {
-        // delta score (ProSE): margin over the best hit of any other peptide sequence, and over the best hit of another
+        // delta score (VerSE): margin over the best hit of any other peptide sequence, and over the best hit of another
         // sequence of the same class (cross-link or not). Without such a hit, the margin is the score itself.
         const float other_xl = (*xl_gaps_)[scan_index].bestOtherThan(ah.sequence);
         const float other_peptide = (*peptide_gaps_)[scan_index].bestOtherThan(ah.sequence);
@@ -4110,7 +4110,7 @@ protected:
 
 
   /**
-    Self-trained fragment ion likelihood (after ProSE, see NuXLIonLikelihood). The spectra are split into two halves by
+    Self-trained fragment ion likelihood (after VerSE, see NuXLIonLikelihood). The spectra are split into two halves by
     scan index parity. The models of each half are trained on its confident best hits and score the hits of the other
     half, so no hit is scored by a model that saw it.
   */
@@ -6011,7 +6011,7 @@ protected:
 
     // Supplied decoys often don't start with M (a reversed protein ends with it): then clipping the initial
     // methionine adds target peptides without decoy counterparts. Warn if the share of decoys starting with M
-    // is below half that of targets (as ProSE does).
+    // is below half that of targets (as VerSE does).
     if (clip_nterm_methionine && !generate_decoys)
     {
       Size targets = 0, targets_with_met = 0, decoys = 0, decoys_with_met = 0;

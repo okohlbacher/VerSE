@@ -196,7 +196,7 @@ START_SECTION([EXTRA] computeWithDetail: mean fragment error in Da)
 {
   // Every matched ion is 0.004 Da off. The mean error must be 0.004, not 0: an unqualified abs()
   // resolved to the integer overload where no header exported the double one (aarch64), which
-  // truncated each error and made ProSE's fragment calibration keep the configured tolerance.
+  // truncated each error and made VerSE's fragment calibration keep the configured tolerance.
   PeakSpectrum theo_spectrum, exp_spectrum;
   tsg.getSpectrum(theo_spectrum, AASequence::fromString("PEPTIDER"), 1, 1);
   for (const Peak1D& p : theo_spectrum)

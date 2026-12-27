@@ -493,7 +493,7 @@ Percolator::Percolator()
   defaults_.setValidStrings("peptide_level", {"true","false"});
   defaults_.setValue("reset:salt", "",
                      "RESET: salt of the decoy coins (an unsigned 64-bit integer). Empty = a fresh random salt per run "
-                     "(recorded in the log and by ProSE in the search parameters). Never choose the best of several salts.");
+                     "(recorded in the log and by VerSE in the search parameters). Never choose the best of several salts.");
   defaults_.setValue("reset:learner", "svm",
                      "RESET: 'svm' = linear L2-SVM (default); 'mlp' = ensemble of small MLPs (experimental).");
   defaults_.setValidStrings("reset:learner", {"svm","mlp"});
@@ -2633,7 +2633,7 @@ namespace
     static const std::vector<std::string> blocklist {
       "percolator_score", "percolator_q_value", "percolator_pep",
       "percolator_peptide_q_value", "percolator_peptide_pep",
-      "peptide q-value", // (Constants::UserParam::PEPTIDE_Q_VALUE, of FalseDiscoveryRate and ProSE)
+      "peptide q-value", // (Constants::UserParam::PEPTIDE_Q_VALUE, of FalseDiscoveryRate and VerSE)
       "q-value", "q-value_score", "score", "RT", "MZ",
       "target_decoy", "isDecoy"
     };
@@ -3145,7 +3145,7 @@ Size Percolator::rescorePSMsWithScorer(PeptideIdentificationList& peptide_ids,
   RescoreOutput ro;
   if (scorer)
   {
-    // e.g. ProSE's rescore_reuse: a model trained on other PSMs (also with algorithm 'reset')
+    // e.g. VerSE's rescore_reuse: a model trained on other PSMs (also with algorithm 'reset')
     ro = scorer(ri, hit_locs);
     if (ro.scores.size() != n_rows || ro.q_values.size() != n_rows || ro.peps.size() != n_rows)
     {
@@ -3220,7 +3220,7 @@ Size Percolator::rescorePSMsWithScorer(PeptideIdentificationList& peptide_ids,
           }
 #endif
           if (perc.impl_->serial.leave) { perc.impl_->serial.leave(); }
-          // (after the leave, which ProSE returns once the write-back of the file before has ended, after its lines: the
+          // (after the leave, which VerSE returns once the write-back of the file before has ended, after its lines: the
           // lines of the cores in file order, each core's in one write)
           if (own_log) { PercolatorLogBuffer::end(); }
         }

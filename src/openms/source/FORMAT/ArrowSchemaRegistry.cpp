@@ -507,7 +507,7 @@ namespace OpenMS
       arrow::field(ION_MOBILITY_ARRAY, arrow::list(arrow::float32())),
       // Optional cross-reference. Null is a legitimate value, not missing data: a PSM that was
       // never assigned to a feature (an unassigned identification, or any psm-only producer such
-      // as ProSE) genuinely maps to no feature.
+      // as VerSE) genuinely maps to no feature.
       arrow::field(FEATURE_ID, arrow::int64()),
     });
   }

@@ -79,7 +79,7 @@ The most important CMake variables are:
     Adds <code>.d</code> (and <code>.d.zip</code>) input to CometAdapter,
     FeatureFinderIdentification, FeatureFinderLFQ, FeatureFinderMetaboIdent, FileConverter,
     IonMobilityBinning, MetaboliteSpectralMatcher, NucleicAcidSearchEngine,
-    OpenSwathPeakMapExtractor, OpenSwathWorkflow, PeakPickerIM, ProSE, ProteomicsLFQ,
+    OpenSwathPeakMapExtractor, OpenSwathWorkflow, PeakPickerIM, VerSE, ProteomicsLFQ,
     SageAdapter, SimpleSearchEngine and TransitionListEvidenceFilter.
     (Default: On)</td>
   </tr>
@@ -220,13 +220,13 @@ The most important CMake variables are:
   </tr>
   <tr>
     <th valign="top">WITH_CUDA=On/Off</td>
-    <td>Build the GPU candidate search of ProSE for NVIDIA GPUs. Needs the CUDA toolkit, version 12 or later. The runtime
+    <td>Build the GPU candidate search of VerSE for NVIDIA GPUs. Needs the CUDA toolkit, version 12 or later. The runtime
     is linked statically: the machines that search need the driver alone, of the CUDA version of the toolkit or later.
-    Without a GPU, ProSE searches on the CPU. (Default: On if a working toolkit is found, else Off; not on macOS)</td>
+    Without a GPU, VerSE searches on the CPU. (Default: On if a working toolkit is found, else Off; not on macOS)</td>
   </tr>
   <tr>
     <th valign="top">WITH_METAL=On/Off</td>
-    <td>[macOS only] Build the GPU candidate search of ProSE for the GPU of Apple silicon. Needs no additional
+    <td>[macOS only] Build the GPU candidate search of VerSE for the GPU of Apple silicon. Needs no additional
     software: the kernels are compiled at run time. (Default: On for arm64, else Off)</td>
   </tr>
   <tr>
@@ -258,7 +258,7 @@ The most important CMake variables are:
     instead of the NT heap. mimalloc 3.6.1 is fetched from GitHub at configure time (FetchContent, pinned by
     hash) and built with OpenMS as <code>mimalloc.dll</code>; every TOPP tool imports it first, and
     <code>mimalloc-redirect.dll</code> is placed next to the executables in the build tree and the installation,
-    so the allocations of the OpenMS libraries go through mimalloc as well. Measured with ProSE on a 12-core
+    so the allocations of the OpenMS libraries go through mimalloc as well. Measured with VerSE on a 12-core
     machine: 26 % less wall time at 12 threads, 5 % at one thread, identical results. Ignored on other platforms
     and without effect on pyOpenMS. (Default: Off)</td>
   </tr>

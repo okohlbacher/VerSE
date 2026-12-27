@@ -1459,7 +1459,7 @@ namespace OpenMS::Math
         else if (engine == "SIMTANDEM") { d.names = {"E-Value"}; }
         else if (engine == "MSGFPLUS") { d.names = {"MS:1002053", "expect", "SpecEValue", "MS:1002052"}; }
         else if (engine == "COMET") { d.names = {"MS:1002257", "expect"}; }
-        else if (engine == "SIMPLESEARCHENGINE" || engine == "PROSE" || engine == "SAGE")
+        else if (engine == "SIMPLESEARCHENGINE" || engine == "PROSE" || engine == "VERSE" || engine == "SAGE")
         {
           // HyperScore already returns the log-space value (HyperScore.cpp: log1p(dot_product) + log-factorials)
           // and is labeled "ln(hyperscore)"; "hyperscore" is the older name for the same quantity.

@@ -39,7 +39,7 @@ namespace OpenMS
 
     Observed intensities are taken from the PSM's own peak annotations, so no second
     pass over the spectra is needed; the search engine must have been run with
-    fragment annotation enabled (ProSE's @p annotate:PSM default of @p ALL does this).
+    fragment annotation enabled (VerSE's @p annotate:PSM default of @p ALL does this).
     Predicted ions that were not matched contribute zero on the observed side, which is
     what makes a wrong peptide score badly rather than simply score on fewer ions.
 
@@ -65,7 +65,7 @@ namespace OpenMS
     Parameters are not pulled into the generated documentation with
     @c \@htmlinclude: that requires the class to be registered in
     DefaultParamHandlerDocumenter, which cannot instantiate a type that only
-    exists in ONNX-enabled builds. ProSEAlgorithm omits it for the same reason.
+    exists in ONNX-enabled builds. VerSEAlgorithm omits it for the same reason.
 
     @ingroup Analysis_ID
   */
@@ -112,7 +112,7 @@ namespace OpenMS
       one as before, and so does the value, but only when all runs used the same NCE.
 
       @note That partition is only as good as the run identifiers, so call this
-            <em>before</em> any step that collapses several runs into one -- ProSE's
+            <em>before</em> any step that collapses several runs into one -- VerSE's
             @p out_merged and IDMergerAlgorithm, which remap every identifier onto a
             single merged run, or @ref TOPP_IDMerger with @p merge_proteins_add_PSMs
             (its default appends runs and is therefore safe). Both calibrated quantities
@@ -133,7 +133,7 @@ namespace OpenMS
     /// annotate() with the sessions of the two models @p ms2_inference and @p rt_inference instead of ones of
     /// @p ms2_model and @p rt_model (which are not read): their threads and batch size apply. For a caller that loads
     /// the models once for all its inputs; several threads may share the sessions, each with a PeptDeepRescoring of
-    /// its own (e.g. ProSE, whose files are annotated next to each other). The features are those of annotate().
+    /// its own (e.g. VerSE, whose files are annotated next to each other). The features are those of annotate().
     void annotate(const PeakMap& spectra,
                   std::vector<ProteinIdentification>& protein_ids,
                   PeptideIdentificationList& peptide_ids,
@@ -144,7 +144,7 @@ namespace OpenMS
       @brief Selects the normalised collision energy of each run of @p peptide_ids as annotate() does, without
       predicting the spectra of all PSMs or adding features.
 
-      For a caller that predicts spectra itself at the energy annotate() would use (e.g. ProSE's -qpx_extended for
+      For a caller that predicts spectra itself at the energy annotate() would use (e.g. VerSE's -qpx_extended for
       runs that were not rescored with PeptDeep): the same selection on the same sample of confident PSMs (the scan of
       the grid, or @p nce if that is set), and the NCE stored on the runs as NCE_META_VALUE, exactly as annotate()
       stores it. Needs only @p ms2_model. Logs no "[PeptDeepRescoring]" lines of its own besides warnings about the

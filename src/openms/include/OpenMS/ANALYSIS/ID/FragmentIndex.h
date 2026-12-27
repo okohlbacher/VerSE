@@ -8,7 +8,7 @@
 
 #pragma once
 
-#include <OpenMS/ANALYSIS/ID/PROSE/ProSEResources.h>
+#include <OpenMS/ANALYSIS/ID/VERSE/VerSEResources.h>
 #include <OpenMS/CHEMISTRY/AASequence.h>
 #include <OpenMS/CHEMISTRY/EnzymaticDigestion.h>
 #include <OpenMS/CHEMISTRY/ResidueModification.h>
@@ -168,7 +168,7 @@ namespace OpenMS
      * @brief Copy and move operations.
      *
      * Declared explicitly because the user-declared destructor above suppresses the implicit move
-     * operations: without them, every move of a FragmentIndex (and of a ProSEAlgorithm::SearchContext
+     * operations: without them, every move of a FragmentIndex (and of a VerSEAlgorithm::SearchContext
      * that holds one) copies the whole index.
      */
     FragmentIndex(const FragmentIndex&) = default;
@@ -368,7 +368,7 @@ namespace OpenMS
     void indexFragmentsOnHost(const std::vector<FASTAFile::FASTAEntry>& fasta_entries, const std::function<bool(Size)>& fits);
 
   protected:
-    friend class ProSEAlgorithm;
+    friend class VerSEAlgorithm;
     /// Temporary, process-local partitions of the closed-search peptide index.
     struct MassBins
     {
@@ -412,7 +412,7 @@ namespace OpenMS
     /// Shared auto-detection: open-search iff max(lower, upper) > threshold (1000 ppm or 1 Da).
     /// Strict `>`: exactly 1000 ppm stays closed.
     /// This is the single source of truth for the open-search auto-detection rule and is
-    /// reused by ProSEAlgorithm and the TOPP tool.
+    /// reused by VerSEAlgorithm and the TOPP tool.
     static bool isOpenSearchMode(double lower_magnitude,
                                  double upper_magnitude,
                                  bool unit_ppm) noexcept
@@ -422,7 +422,7 @@ namespace OpenMS
     }
 
     /**
-     * @brief Sets the restrictions of the search parameters that FragmentIndex and ProSEAlgorithm share, and the
+     * @brief Sets the restrictions of the search parameters that FragmentIndex and VerSEAlgorithm share, and the
      * description of peptide:motif, on the entries of @p param that exist.
      *
      * Each charge and isotope error of a spectrum is a separate query, and the variable modifications of a peptide
@@ -431,12 +431,12 @@ namespace OpenMS
      * [1, 10], modifications:variable_max_per_peptide [0, 5], fragment:min_matched_ions [0, 1000], report:top_hits
      * [1, 100]; scoring:max_candidates_per_spectrum at least 1; the other counts, masses and m/z at least 0.
      *
-     * @param[in,out] param Defaults of FragmentIndex or ProSEAlgorithm
+     * @param[in,out] param Defaults of FragmentIndex or VerSEAlgorithm
      */
     static void restrictSearchParameters(Param& param);
 
     /**
-     * @brief Checks that a class which passes its own parameters on to a FragmentIndex (e.g. ProSEAlgorithm) defines
+     * @brief Checks that a class which passes its own parameters on to a FragmentIndex (e.g. VerSEAlgorithm) defines
      * every FragmentIndex parameter in the same way.
      *
      * Such a class defines the parameters it shares with the FragmentIndex itself, under the same names (it reads most
@@ -452,7 +452,7 @@ namespace OpenMS
      *
      * @param[in] defaults Defaults of the class
      * @param[in] not_shared FragmentIndex parameters that the class sets itself when it passes its parameters on
-     *                       (e.g. ProSEAlgorithm's own 'decoys', which differs from the FragmentIndex one)
+     *                       (e.g. VerSEAlgorithm's own 'decoys', which differs from the FragmentIndex one)
      * @throws Exception::IllegalArgument naming every parameter that does not match
      */
     static void checkSharedParameters(const Param& defaults, const std::vector<std::string>& not_shared);
@@ -467,9 +467,9 @@ namespace OpenMS
      * width (precursor:mass_tolerance_lower + precursor:mass_tolerance_upper > 0), and that peptide:motif is a valid
      * regular expression. Parameters that @p param does not hold are not checked.
      *
-     * @param[in] param Parameters of FragmentIndex or ProSEAlgorithm
+     * @param[in] param Parameters of FragmentIndex or VerSEAlgorithm
      * @param[in] name_prefix Prepended to the parameter names in the messages: the prefix under which the user sets
-     *                        them (e.g. 'Search:' in the ProSE tool)
+     *                        them (e.g. 'Search:' in the VerSE tool)
      * @throws Exception::InvalidParameter naming the parameters that do not fit
      */
     static void checkSearchParameters(const Param& param, const std::string& name_prefix = "");
@@ -636,7 +636,7 @@ namespace OpenMS
                        const Tolerances* tolerances = nullptr);
 
     /// Lets querySpectraOnGPU() score the candidates on the device as well (CUDA, without fragments), so that the caller has to score
-    /// only those that can be among the best. For ProSEAlgorithm: the type of @p model is defined in a private header.
+    /// only those that can be among the best. For VerSEAlgorithm: the type of @p model is defined in a private header.
     struct CandidateScoring
     {
       const MSExperiment* spectra = nullptr;                    ///< the scored spectra, aligned with the queried ones
@@ -794,7 +794,7 @@ namespace OpenMS
     void keepParts() { replan_parts_ = false; }
 
     /// 'gpu' 'auto': this many files are searched with the index, which pay for the set-up of a device together
-    /// (ProSEResources::gpuMinFragments())
+    /// (VerSEResources::gpuMinFragments())
     void setNumFiles(const Size files) { num_files_ = files; }
 
     /// build() after startGPUContext() with one_part_by_total: other processes hold so much of the GPU that its free
@@ -811,28 +811,28 @@ namespace OpenMS
     /// Estimates the size of the search of the proteins [@p first, @p last) of @p db with the parameters set: digests them all, but
     /// generates the peptidoforms of a sample of the sequences only (every n-th by its hash, so that repeats count once). Not in
     /// peptide-mass mode. Replaces the index.
-    ProSEResources::SearchSize estimateSize(const std::vector<FASTAFile::FASTAEntry>& db, Size first = 0, Size last = std::numeric_limits<Size>::max());
+    VerSEResources::SearchSize estimateSize(const std::vector<FASTAFile::FASTAEntry>& db, Size first = 0, Size last = std::numeric_limits<Size>::max());
 
-    /// ProSEResources::databaseParts() with the parameters set and the GPU with the most free memory (Metal, whose memory is
+    /// VerSEResources::databaseParts() with the parameters set and the GPU with the most free memory (Metal, whose memory is
     /// that of the host: with the fragment index that the device builds)
-    /// @param[in] largest_part The size of the search of the largest of n parts (ProSEResources::databaseParts())
+    /// @param[in] largest_part The size of the search of the largest of n parts (VerSEResources::databaseParts())
     /// @param[in] memory_whole Main memory left for the index of the whole database
     /// @param[in] memory_parts Main memory left for the index of a part
-    /// @param[out] index_memory ProSEResources::indexMemory() of the whole database, on the GPU if that holds it
+    /// @param[out] index_memory VerSEResources::indexMemory() of the whole database, on the GPU if that holds it
     /// @param[out] by_total If given: a closed search that needs at most a quarter of the total memory of the largest GPU
     ///             is decided to be one part without asking for the free memory, which takes a GPU context (0.15 to 1 s),
     ///             and this is set to the memory that it counts on, with the fragment index on a device that is to have one (0: it was
     ///             not). The caller then has the free memory checked by the build (startGPUContext()). A database that is split is
     ///             always split by the free memory.
-    /// @param[in] reserve Memory that parts with the fragment index of such a device leave unused (ProSEResources::databaseParts())
+    /// @param[in] reserve Memory that parts with the fragment index of such a device leave unused (VerSEResources::databaseParts())
     /// @param[in] parts_for_index Whether to take more parts than the memory asks for, so that the device has a fragment index of
     ///            each (Metal: so that the GPU builds it; its index counts as main memory in any case)
-    Size databaseParts(const std::function<ProSEResources::SearchSize(Size)>& largest_part, size_t memory_whole, size_t memory_parts, size_t& index_memory,
+    Size databaseParts(const std::function<VerSEResources::SearchSize(Size)>& largest_part, size_t memory_whole, size_t memory_parts, size_t& index_memory,
                        size_t* by_total = nullptr, size_t reserve = 0, bool parts_for_index = true) const;
 
     /// The main memory that the index of a part of a database takes, by the size of the search of it, with the parameters set: without
     /// the fragments where a GPU has the memory for a closed search (@p on_gpu); on Metal with the fragment index that the device builds
-    size_t partMemory(const ProSEResources::SearchSize& part, bool& on_gpu) const;
+    size_t partMemory(const VerSEResources::SearchSize& part, bool& on_gpu) const;
 
     /** @brief Reconstruct a fully modified AASequence from a Peptide's bitmask.
      *
@@ -1562,7 +1562,7 @@ private:
     /// Whether a position is the original or, with Met clipping enabled, mature protein N-terminus.
     bool isProteinNTerminal_(const std::string& protein, Size start) const;
 
-    bool clip_nterm_methionine_ {false}; ///< Include initial Met loss (enabled by ProSE).
+    bool clip_nterm_methionine_ {false}; ///< Include initial Met loss (enabled by VerSE).
     size_t missed_cleavages_; ///< number of missed cleavages
     float peptide_min_mass_;
     float peptide_max_mass_;
@@ -1637,8 +1637,8 @@ private:
     /// is measured against that quarter instead, which is known without a GPU context (FragmentCounter::totalMemory());
     /// @p by_total is set to the memory that this counts on (unchanged if it was not). @p index_fits (if given) is set to whether
     /// the device holds the fragment index of a search as well (Metal: whether the GPU builds it), and has to hold that of @p size for a decision by the total memory.
-    std::function<bool(const ProSEResources::SearchSize&)> gpuHolds_(const ProSEResources::SearchSize& size, size_t* by_total,
-                                                                     std::function<bool(const ProSEResources::SearchSize&)>* index_fits) const;
+    std::function<bool(const VerSEResources::SearchSize&)> gpuHolds_(const VerSEResources::SearchSize& size, size_t* by_total,
+                                                                     std::function<bool(const VerSEResources::SearchSize&)>* index_fits) const;
 
     /// The device of querySpectraWithoutFragmentsOnGPU_() for the peptides (gpu_index_, without a counter if the device
     /// fails): the error then, else empty. Throws Exception::InvalidParameter instead if parameter gpu is 'always'.
@@ -1713,12 +1713,12 @@ private:
     {
       Size batch_fault_every = 0; ///< the first attempt of every n-th batch fails, the second one of every second of those too (1: all)
       bool setup_fault = false;   ///< the setup of the device fails
-      bool small_auto = false;    ///< 'gpu' 'auto' leaves out the fragments of an index of any size (not from ProSEResources::gpuMinFragments())
-      bool no_host_index = false; ///< the host cannot hold the fragment index (as ProSEResources::hostIndexFits() false)
-      bool host_pays = false;     ///< the host index beside the device pays from the first batch on (as ProSEResources::hostIndexPays() true), which waits for it (not with host_hold)
+      bool small_auto = false;    ///< 'gpu' 'auto' leaves out the fragments of an index of any size (not from VerSEResources::gpuMinFragments())
+      bool no_host_index = false; ///< the host cannot hold the fragment index (as VerSEResources::hostIndexFits() false)
+      bool host_pays = false;     ///< the host index beside the device pays from the first batch on (as VerSEResources::hostIndexPays() true), which waits for it (not with host_hold)
       int host_abandon = 0;       ///< n > 0: abandonHost() during the n-th step of that build (1: counting, 2: writing, 3: sorting, 4: bucket directories; 5: after them, which leaves the index ready)
       int host_hold = 0;          ///< that build waits up to this many seconds for abandonHost() before its first step (a search that ends first)
-      int device_index = -1;      ///< -1: as ProSEResources decides; 0: no fragment index on the device; 1: one, built on the GPU
+      int device_index = -1;      ///< -1: as VerSEResources decides; 0: no fragment index on the device; 1: one, built on the GPU
       int devices = 0;            ///< search with this many devices, all of them the one chosen (0: with those there are)
       int cpu_block_every = -1;   ///< Shared, n >= 0: no timing decides. Before the device takes a spectrum, the cores search every n-th of their blocks of 64 (0: none, 1: all)
       int batch_delay = 0;        ///< a batch is not finished before this many milliseconds after its launch (a slow device)

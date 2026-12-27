@@ -3,7 +3,7 @@
 
 #pragma once
 
-// Plain C++17 without OpenMS headers: included by nvcc (FragmentCounter.cu), FragmentIndex.cpp, ProSEScoring.cpp and HyperScore_test.
+// Plain C++17 without OpenMS headers: included by nvcc (FragmentCounter.cu), FragmentIndex.cpp, VerSEScoring.cpp and HyperScore_test.
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -18,7 +18,7 @@ namespace OpenMS::Internal::GPU
 {
   /**
     @brief How the device scores the candidates of a search: as HyperScore::computeMassAccuracy() does with the ions of
-    leanIonSeriesSpectrum() (ProSEScoring.cpp)
+    leanIonSeriesSpectrum() (VerSEScoring.cpp)
 
     Which ions match which peaks is exact. The device's exp, log1p and lgamma may differ from the CPU's in the last digits, so
     its scores only choose the candidates that can be among the best, which the CPU then scores itself. What is left of the

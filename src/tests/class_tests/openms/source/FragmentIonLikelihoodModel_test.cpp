@@ -31,7 +31,7 @@ using namespace std;
 
 using Model = FragmentIonLikelihoodModel;
 
-// b/y ions (b1 included) with ion names and charges, as ProSE generates them
+// b/y ions (b1 included) with ion names and charges, as VerSE generates them
 static MSSpectrum theoretical_(const AASequence& peptide, int max_charge = 1)
 {
   TheoreticalSpectrumGenerator tsg;

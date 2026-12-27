@@ -180,7 +180,7 @@ protected:
         // if the peptide is located at that protein terminus
         const auto& evidences = hit.getPeptideEvidences();
         // a peptide right after a cleaved initiator Met (aa_before 'M' at position 0, i.e. start 1) also counts as
-        // protein N-terminal, as in FragmentIndex and ProSE: that is where most protein N-terminal acetylation occurs
+        // protein N-terminal, as in FragmentIndex and VerSE: that is where most protein N-terminal acetylation occurs
         const bool at_protein_nterm = std::any_of(evidences.begin(), evidences.end(),
           [](const PeptideEvidence& pe)
           {

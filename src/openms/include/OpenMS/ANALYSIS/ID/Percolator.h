@@ -24,7 +24,7 @@ namespace OpenMS
 {
   /**
     @brief The part of Percolator::rescorePSMs() that uses the process-wide state of the vendored Percolator, as a section
-    that the caller serialises across Percolator objects (Percolator::setSerialSection(); ProSE rescores several runs at
+    that the caller serialises across Percolator objects (Percolator::setSerialSection(); VerSE rescores several runs at
     once, in file order).
   */
   struct PercolatorSerialSection
@@ -131,7 +131,7 @@ namespace OpenMS
     "num_threads does not change the results"). The order of the input rows
     can change results slightly (class test "input-order invariance").
 
-    @see PSM rescoring example: PercolatorAdapter / ProSE.
+    @see PSM rescoring example: PercolatorAdapter / VerSE.
     @see Transition rescoring example: OpenSwath layer (to be added when needed).
   */
   class OPENMS_DLLAPI Percolator : public DefaultParamHandler
@@ -198,7 +198,7 @@ namespace OpenMS
 
       This is the in-process equivalent of writing a .pin file, running the percolator executable
       and reading its results back, without the file and without PIN meta values on the hits.
-      PercolatorAdapter's in-process backend and ProSE ('Search:rescore') use it. Steps:
+      PercolatorAdapter's in-process backend and VerSE ('Search:rescore') use it. Steps:
       1. build the feature matrix (buildPSMRescoreInput()): the feature vectors the executable
          would read from the .pin file (PercolatorInfile::store) of @p peptide_ids, row for row,
          computed straight into a dense RescoreInput, with the hit of every row
@@ -451,7 +451,7 @@ namespace OpenMS
 
       Sets on every run of @p runs: the search engine "Percolator" with version @p version, the meta value
       'percolator' = @p tool, and the meta values 'Percolator:\<name\>' of its search parameters from @p settings, in
-      their order. PercolatorAdapter, ProSE and OpenNuXL mark the runs whose PSMs they rescored with it; @p settings
+      their order. PercolatorAdapter, VerSE and OpenNuXL mark the runs whose PSMs they rescored with it; @p settings
       are the options each ran Percolator with.
 
       @param[in,out] runs The runs whose PSMs were rescored

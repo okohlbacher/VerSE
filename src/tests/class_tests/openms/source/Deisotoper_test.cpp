@@ -885,7 +885,7 @@ START_SECTION(([EXTRA] deisotopeAndSingleCharge: the envelope starts marked in s
     TEST_TRUE(deisotoped > 1500) // (the comparison is not one of unchanged spectra)
     TEST_EQUAL(different, 0)
 
-    // the search as ProSE runs it (charges 1 to 3, two peaks, summed intensities, check from the first peak on)
+    // the search as VerSE runs it (charges 1 to 3, two peaks, summed intensities, check from the first peak on)
     different = 0;
     for (Size round = 0; round < 3000; ++round)
     {
@@ -959,7 +959,7 @@ START_SECTION(([EXTRA] deisotopeAndSingleCharge: the envelope starts marked in s
   }
 
   // 5. The peaks that are left take storage of their number. Written into the storage of the spectrum, they kept that of
-  //    all its peaks for as long as the caller keeps the spectrum (ProSE: the fragment evidence of a whole run).
+  //    all its peaks for as long as the caller keeps the spectrum (VerSE: the fragment evidence of a whole run).
   {
     std::mt19937 rng(5);
     MSSpectrum spectrum = randomIsotopeSpectrum(rng, 3000, 100.0, 2000.0, 10.0, true, false);

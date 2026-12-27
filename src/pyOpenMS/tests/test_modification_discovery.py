@@ -1,5 +1,5 @@
 """
-End-to-end test for synthetic modification discovery using ProSEAlgorithm.
+End-to-end test for synthetic modification discovery using VerSEAlgorithm.
 
 Strategy: Generate theoretical MS/MS fragment spectra from unmodified+Carbamidomethyl
 peptides, but shift precursor m/z by known modification masses. This mimics real open
@@ -22,7 +22,7 @@ from pyopenms import (
     Param,
     Peak1D,
     PeptideIdentificationList,
-    ProSEAlgorithm,
+    VerSEAlgorithm,
     Precursor,
     ProteaseDigestion,
     ProteinIdentification,
@@ -181,7 +181,7 @@ def _generate_spectra(peptides, modifications, target_per_mod=300, seed=42):
 
 
 def _pseudo_reverse(protein, protease="Trypsin"):
-    """Mirror DecoyGenerator::reversePeptides(), which ProSE uses for its decoys: reverse every
+    """Mirror DecoyGenerator::reversePeptides(), which VerSE uses for its decoys: reverse every
     cleavage product except its C-terminal cutting site; reverse the last one completely."""
     digester = ProteaseDigestion()
     digester.setEnzyme(protease)
@@ -196,7 +196,7 @@ def _pseudo_reverse(protein, protease="Trypsin"):
 def _add_decoy_spectra(exp, fasta_entries, per_protein=2, rt=100000.0):
     """Append spectra of decoy peptides so a search with decoys yields decoy PSMs by
     construction. The other synthetic spectra are noise-free and explained by their targets,
-    so without these no decoy is ever a top hit (see ProSEAlgorithm_test, addDecoySpectra)."""
+    so without these no decoy is ever a top hit (see VerSEAlgorithm_test, addDecoySpectra)."""
     digester = ProteaseDigestion()
     digester.setEnzyme("Trypsin")
     digester.setMissedCleavages(0)
@@ -237,7 +237,7 @@ def test_synthetic_modification_discovery():
     assert spectra.size() > 1000, f"Expected >1000 spectra, got {spectra.size()}"
 
     # 2. Configure open search
-    algo = ProSEAlgorithm()
+    algo = VerSEAlgorithm()
     p = algo.getParameters()
     p.setValue("precursor:mass_tolerance_lower", 500.0)
     p.setValue("precursor:mass_tolerance_upper", 500.0)
@@ -257,12 +257,12 @@ def test_synthetic_modification_discovery():
     result = algo.searchWithModificationAnalysis(spectra, fasta_db, "")
 
     # 4. Basic checks
-    ExitCodes = ProSEAlgorithm.ProSEAlgorithm_ExitCodes
+    ExitCodes = VerSEAlgorithm.VerSEAlgorithm_ExitCodes
     assert result.exit_code == ExitCodes.EXECUTION_OK
     assert result.is_open_search is True
     assert result.peptide_ids.size() > 500
     # Percolator rescoring is on by default, but a target-only search cannot be rescored: the
-    # outcome says why, and the PSMs keep ProSE's scores
+    # outcome says why, and the PSMs keep VerSE's scores
     assert algo.getParameters().getValue("rescore") in (True, "true")
     assert result.percolator.applied is False
     assert result.percolator.skipped_reason.startswith("No decoy PSMs")
@@ -347,7 +347,7 @@ def test_closed_search_baseline():
         spec.setNativeID(f"spectrum={exp.size()}")
         exp.addSpectrum(spec)
 
-    algo = ProSEAlgorithm()
+    algo = VerSEAlgorithm()
     p = algo.getParameters()
     p.setValue("precursor:mass_tolerance_lower", 10.0)
     p.setValue("precursor:mass_tolerance_upper", 10.0)
@@ -366,18 +366,18 @@ def test_closed_search_baseline():
     pep_ids = PeptideIdentificationList()
     ec = algo.search(exp, fasta_db, prot_ids, pep_ids)
 
-    ExitCodes = ProSEAlgorithm.ProSEAlgorithm_ExitCodes
+    ExitCodes = VerSEAlgorithm.VerSEAlgorithm_ExitCodes
     assert ec == ExitCodes.EXECUTION_OK
     assert pep_ids.size() > 0
     assert len(prot_ids) == 1
-    assert prot_ids[0].getSearchEngine() == "ProSE"
+    assert prot_ids[0].getSearchEngine() == "VerSE"
 
 
 def test_empty_spectra():
     """Empty spectra should produce zero PSMs."""
     fasta_db = _build_fasta_db()[:1]
 
-    algo = ProSEAlgorithm()
+    algo = VerSEAlgorithm()
     p = algo.getParameters()
     p.setValue("decoys", "ignore")
     algo.setParameters(p)
@@ -386,7 +386,7 @@ def test_empty_spectra():
     pep_ids = PeptideIdentificationList()
     ec = algo.search(MSExperiment(), fasta_db, prot_ids, pep_ids)
 
-    ExitCodes = ProSEAlgorithm.ProSEAlgorithm_ExitCodes
+    ExitCodes = VerSEAlgorithm.VerSEAlgorithm_ExitCodes
     assert ec == ExitCodes.EXECUTION_OK
     assert pep_ids.size() == 0
 
@@ -403,7 +403,7 @@ def test_fdr_filtered_modification_discovery():
     _add_decoy_spectra(spectra, fasta_db)  # decoy PSMs for the FDR filter to remove
 
     # 2. Configure open search with decoys enabled
-    algo = ProSEAlgorithm()
+    algo = VerSEAlgorithm()
     p = algo.getParameters()
     p.setValue("precursor:mass_tolerance_lower", 500.0)
     p.setValue("precursor:mass_tolerance_upper", 500.0)
@@ -424,7 +424,7 @@ def test_fdr_filtered_modification_discovery():
     pep_ids = PeptideIdentificationList()
     ec = algo.search(spectra, fasta_db, prot_ids, pep_ids)
 
-    ExitCodes = ProSEAlgorithm.ProSEAlgorithm_ExitCodes
+    ExitCodes = VerSEAlgorithm.VerSEAlgorithm_ExitCodes
     assert ec == ExitCodes.EXECUTION_OK
     total_before = pep_ids.size()
     assert total_before > 500
@@ -484,7 +484,7 @@ def test_score_filtered_modification_discovery():
     assert spectra.size() > 1000
 
     # 2. Configure open search (no decoys needed)
-    algo = ProSEAlgorithm()
+    algo = VerSEAlgorithm()
     p = algo.getParameters()
     p.setValue("precursor:mass_tolerance_lower", 500.0)
     p.setValue("precursor:mass_tolerance_upper", 500.0)
@@ -505,7 +505,7 @@ def test_score_filtered_modification_discovery():
     pep_ids = PeptideIdentificationList()
     ec = algo.search(spectra, fasta_db, prot_ids, pep_ids)
 
-    ExitCodes = ProSEAlgorithm.ProSEAlgorithm_ExitCodes
+    ExitCodes = VerSEAlgorithm.VerSEAlgorithm_ExitCodes
     assert ec == ExitCodes.EXECUTION_OK
     total_before = pep_ids.size()
     assert total_before > 500

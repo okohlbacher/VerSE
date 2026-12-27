@@ -233,13 +233,13 @@ namespace
             "and, with modloss=True, their modification neutral losses (H3PO4 from phosphorylated S/T, e.g. "
             "'y7-H3O4P1+'), with predicted intensity relative to the base peak (1.0), sorted by m/z and annotated like "
             "TheoreticalSpectrumGenerator's (string data array 'IonNames', e.g. 'y6++', integer data array 'Charges', "
-            "precursor m/z and charge). With the defaults these are the predicted ions ProSE exports. "
+            "precursor m/z and charge). With the defaults these are the predicted ions VerSE exports. "
             "predictMS2() followed by toSpectrum().\n\n"
             "peptides: a str or AASequence, or a list of them (OpenMS notation, e.g. 'PEPTM(Oxidation)IDEK').\n"
             "charges: precursor charge(s), whole numbers. nce: normalised collision energy(ies) (default 30).\n"
             "instrument: instrument name(s), e.g. 'QE' (default), 'Lumos', 'timsTOF', 'Orbitrap Astral'; see PeptDeepInstrument.\n"
             "min_intensity: leave out fragments at or below this relative intensity (0 keeps every predicted fragment).\n"
-            "modloss: add the neutral-loss fragments (default False: peptdeep masks them by default, as do ProSE and its "
+            "modloss: add the neutral-loss fragments (default False: peptdeep masks them by default, as do VerSE and its "
             "rescoring).")
             .def("predictMS2", [](PeptDeepMS2Inference& self, nb::handle peptides, nb::handle charges, nb::handle nce,
                                   nb::handle instrument) {

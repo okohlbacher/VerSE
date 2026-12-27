@@ -2783,7 +2783,7 @@ namespace OpenMS::Internal::GPU
 
   size_t PeptideCounter::requiredMemory(size_t num_peptides, size_t num_residues)
   {
-    // (2 GiB for the batches of a lane, what an index leaves, too: ProSEResources::GPU_INDEX_KEEP_FREE; measured: 0.6 GiB)
+    // (2 GiB for the batches of a lane, what an index leaves, too: VerSEResources::GPU_INDEX_KEEP_FREE; measured: 0.6 GiB)
     return num_peptides * sizeof(Peptide) + num_residues + (size_t(2) << 30);
   }
 

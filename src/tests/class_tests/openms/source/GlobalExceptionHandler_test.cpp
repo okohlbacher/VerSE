@@ -44,7 +44,7 @@ START_TEST(GlobalExceptionHandler, "$Id$")
 
 #if TERMINATE_CHILD_TESTS
 // child process of the terminate() section below: an exception constructed on a worker thread and rethrown, not
-// caught, on this one (as ProSE's parallel loops rethrow the first exception of a worker thread)
+// caught, on this one (as VerSE's parallel loops rethrow the first exception of a worker thread)
 if (std::getenv("OPENMS_GEH_TEST_TERMINATE_CHILD") != nullptr)
 {
   std::exception_ptr transferred;

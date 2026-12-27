@@ -48,7 +48,7 @@ These tools also accept `.raw` files as input:
 CometAdapter, FeatureFinderCentroided, FeatureFinderIdentification, FeatureFinderLFQ,
 FeatureFinderMetabo, FeatureFinderMetaboIdent, FeatureFinderMultiplex, FLASHDeconv,
 IsobaricAnalyzer, MassTraceExtractor, MetaboliteSpectralMatcher, MS1LabeledWorkflow,
-NucleicAcidSearchEngine, OpenPepXL, OpenSwathPeakMapExtractor, OpenSwathWorkflow, ProSE,
+NucleicAcidSearchEngine, OpenPepXL, OpenSwathPeakMapExtractor, OpenSwathWorkflow, VerSE,
 ProteomicsLFQ, SageAdapter and SimpleSearchEngine.
 
 They read with the built-in reader, on every platform, so they need the .NET 8 runtime on
@@ -134,7 +134,7 @@ These tools accept `.d` and `.d.zip` input:
 CometAdapter, DIAuditor, FeatureFinderIdentification, FeatureFinderLFQ, FeatureFinderMetaboIdent,
 FileConverter, IonMobilityBinning, IsobaricWorkflow, MetaboliteSpectralMatcher,
 NucleicAcidSearchEngine, OpenDIA, OpenNuXL, OpenSwathPeakMapExtractor, OpenSwathWorkflow,
-PeakPickerIM, ProSE, ProteomicsLFQ, SimpleSearchEngine and TransitionListEvidenceFilter.
+PeakPickerIM, VerSE, ProteomicsLFQ, SimpleSearchEngine and TransitionListEvidenceFilter.
 SageAdapter accepts both as well, but passes the path unchanged to Sage, which reads the data
 itself; OpenMS does not unpack a `.d.zip` archive for it, so whether a `.d.zip` can be searched
 depends on Sage.

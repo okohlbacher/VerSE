@@ -75,7 +75,7 @@ nor patches these files):
 ### Local addition: Newton and LDA solvers (`newton_svm.{h,cpp}`)
 
 OpenMS-local, not in `whitelist.txt`, used when the cross-validation's solver is
-not TRON (the default of OpenMS' `Percolator` and ProSE) (`CrossValidation::setSolver`, OpenMS `Percolator` parameter `solver`, ProSE's
+not TRON (the default of OpenMS' `Percolator` and VerSE) (`CrossValidation::setSolver`, OpenMS `Percolator` parameter `solver`, VerSE's
 `rescore_solver`; patch 03). `newtonSvm` minimizes the same objective as `tron()` with the modified finite
 Newton method of Keerthi & DeCoste (2005, JMLR 6:341-361; L2-SVM-MFN), written from
 the paper (not from SVMlin, see the licensing note above): per step one pass over the
@@ -145,7 +145,7 @@ All patches are `git diff` style (a/b/ prefixes, applied with -p1) on the whitel
   of classic training without quick validation (which can stop after any iteration). With the
   defaults of `CrossValidation` the training is upstream's (OpenMS' `Percolator` sets its own).
 - `patches/04-cv-fixed-folds.patch` (former set: 19) — out-of-fold capped training (OpenMS `subset_mode`
-  `out_of_fold`, ProSE's default): `Scores::createXvalSetsBySpectrum` takes an optional function that
+  `out_of_fold`, VerSE's default): `Scores::createXvalSetsBySpectrum` takes an optional function that
   gives each PSM's fold (no fold is drawn, the empty-fold rule does not apply); `setFixedFolds` passes
   it, nested sets are drawn per fold from a generator state of their own, and each fold's Cneg
   candidates come from its own training set. With fixed folds, where the training stops early (new
@@ -212,7 +212,7 @@ with `-F 0`, 0), so with `-trainFDR 0 -N` the two differ; with any `train_fdr` >
 ### The spline PEP: fixed upstream (#408)
 
 On a90106b the patch set had four more patches for the P-IRLS spline PEP (`pep_method` `nonparametric`,
-ProSE's default; OpenMS' former 03, 35, 06 and 07): tied or padded bin medians made `BaseSpline::initiateQR`
+VerSE's default; OpenMS' former 03, 35, 06 and 07): tied or padded bin medians made `BaseSpline::initiateQR`
 assert `dx > 0` in Debug builds and divide by zero in Release builds (the padding of 1e-20 was lost to
 rounding, and padding scores in [0, 1] past 1 switched the logit to the log transform); entries of g that
 the packed vector code dropped shifted the later values, and an all-zero g was read out of bounds (OpenMS
@@ -222,7 +222,7 @@ refuses a step at equal knots), `LogisticRegression::setData` merges equal knots
 pads distinctly, and `PackedMatrix` is gone. The class tests of the former patches
 (`PercolatorPosteriorEstimator_test`: fewer than 4 bins, bin medians closer than the spline resolves,
 scores between 0 and 1; `Percolator_test`: nonparametric PEP with fewer than 4 distinct scores) pass
-without them. On synthetic PINs (`perc_bench`, ProSE's configuration, 100,000 and 1,000,000 PSMs) the
+without them. On synthetic PINs (`perc_bench`, VerSE's configuration, 100,000 and 1,000,000 PSMs) the
 scores and q-values are bit-identical to those of a90106b with the four patches, the PEPs differ by at
 most 1.3e-14, and `Percolator::rescore` is not slower (1M PSMs: 3.38-3.44 s against 3.65-3.74 s).
 

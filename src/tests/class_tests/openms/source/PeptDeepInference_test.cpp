@@ -468,7 +468,7 @@ END_SECTION
 START_SECTION([EXTRA] ONNXPredictorBase: threads() and forEachBatch() of several calling threads)
 {
     // The constructor's threads, at least 1; with 0, those of the calling thread at each call: threads that share a
-    // predictor (the files of a ProSE search) then each run their batches on their own OpenMP threads.
+    // predictor (the files of a VerSE search) then each run their batches on their own OpenMP threads.
     const ONNXPredictorBase fixed(rt_model, 3), least(rt_model, -2), callers(rt_model, 0);
     TEST_EQUAL(fixed.threads(), 3)
     TEST_EQUAL(least.threads(), 1)
@@ -655,7 +655,7 @@ START_SECTION(std::vector<MSSpectrum> predictSpectra(const std::vector<std::stri
     ABORT_IF(phospho_plain.empty())
     TEST_REAL_SIMILAR(std::max_element(phospho_plain.begin(), phospho_plain.end(), [](const Peak1D& a, const Peak1D& b) { return a.getIntensity() < b.getIntensity(); })->getIntensity(), 1.0)
 
-    // modloss is off by default (as in peptdeep, ProSE and PeptDeepRescoring)
+    // modloss is off by default (as in peptdeep, VerSE and PeptDeepRescoring)
     const MSSpectrum phospho_default = ms2_engine.predictSpectra({"PEPS(Phospho)TIDEK"}, {2}, {30.0f}, {lumos}, 0.0)[0];
     TEST_EQUAL(phospho_default.size(), phospho_plain.size())
     TEST_EQUAL(loss_peaks(phospho_default).empty(), true)
@@ -696,7 +696,7 @@ START_SECTION(static MSSpectrum toSpectrum(const AASequence& peptide, int charge
       TEST_EQUAL(all[i].getMZ(), mz_of.at(all.getStringDataArrays()[0][i])) // exactly
     }
 
-    // fragments at exactly min_intensity are left out (as ProSE leaves out those at 0.01)
+    // fragments at exactly min_intensity are left out (as VerSE leaves out those at 0.01)
     vector<float> synthetic(7 * PeptDeepMS2Inference::ION_CHANNELS, 0.0f);
     synthetic[PeptDeepMS2Inference::ionIndex(8, 'y', 2, 1)] = 1.0f;
     synthetic[PeptDeepMS2Inference::ionIndex(8, 'b', 1, 1)] = 0.5f;

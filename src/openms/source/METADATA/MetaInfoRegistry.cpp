@@ -134,7 +134,7 @@ namespace OpenMS
       }
     }
 
-    // ProSE's registry guard (Internal::metaNameCounts()), for MetaInfo's registry: the index its next name gets, and the
+    // VerSE's registry guard (Internal::metaNameCounts()), for MetaInfo's registry: the index its next name gets, and the
     // names registered there by threads while they counted them; guarded by registryMutex(). Not members, so that the
     // header stays as it is. The global registry is never assigned, so its first index is the constructor's. The flag is
     // per thread: names that OpenMP workers register for a counting thread are not counted (the guard may fire needlessly,
@@ -146,7 +146,7 @@ namespace OpenMS
 
   namespace Internal
   {
-    // (declared for ProSE in ProSEImpl.h)
+    // (declared for VerSE in VerSEImpl.h)
     bool countMetaNamesOfThread(bool on);
     std::pair<UInt, UInt> metaNameCounts();
 

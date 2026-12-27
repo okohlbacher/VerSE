@@ -101,7 +101,7 @@ protected:
     mutable LogType type_;
     mutable time_t last_invoke_;
     /// nesting depth of the running progress displays, shared by all loggers; atomic: loggers of different threads
-    /// (e.g. ProSE's background idXML writer during the next search) start and end displays at the same time
+    /// (e.g. VerSE's background idXML writer during the next search) start and end displays at the same time
     static std::atomic<int> recursion_depth_;
 
     mutable std::unique_ptr<ProgressLoggerImpl> current_logger_;

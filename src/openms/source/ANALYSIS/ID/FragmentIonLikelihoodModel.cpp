@@ -35,7 +35,7 @@ namespace OpenMS
   void FragmentIonLikelihoodModel::PeakLists::clear()
   {
     // The lists of the spectra are freed by the OpenMP threads, in equal static parts as a static loop over the spectra
-    // assigns them (ProSE's preprocessing, which fills them: each thread then frees into the arena it allocated from);
+    // assigns them (VerSE's preprocessing, which fills them: each thread then frees into the arena it allocated from);
     // one after the other, the 2 x 619,000 lists of a timsTOF HeLa run took 0.26 s.
     const SignedSize n = static_cast<SignedSize>(std::min(mz_.size(), rank_bins_.size())); // (equal, see reset())
 #pragma omp parallel for schedule(static) if (n >= 4096)
@@ -83,7 +83,7 @@ namespace OpenMS
     // bin than the last.
     //
     // The ranks are counted: for each candidate the candidates before it in the order (more intense, or as intense and
-    // at a lower index), over all pairs, as the window filter of ProSE's preprocessing counts them. In a list of up to
+    // at a lower index), over all pairs, as the window filter of VerSE's preprocessing counts them. In a list of up to
     // 160 peaks all peaks are candidates. In a longer one they are the peaks above a threshold that 80 to 256 peaks lie
     // above: these contain the 80 most intense peaks, and every other peak has at least 80 before it. The threshold is
     // one of 64 peaks sampled at equal distances: the peaks above it are counted, and it is moved along the ordered

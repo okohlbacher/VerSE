@@ -584,6 +584,11 @@ namespace OpenMS
           } else {
             ParamXMLFile().load(value_ini, param_inifile_);
           }
+          // VerSE continues ProSE and takes its parameter files, too (they would only cause a warning and a search with the defaults)
+          if (tool_name_ == "VerSE" && !param_inifile_.hasSection("VerSE") && param_inifile_.hasSection("ProSE"))
+          {
+            param_inifile_.insert("VerSE:", param_inifile_.copy("ProSE:", true));
+          }
           checkIfIniParametersAreApplicable_(param_inifile_);
 
           // dissect loaded INI parameters
