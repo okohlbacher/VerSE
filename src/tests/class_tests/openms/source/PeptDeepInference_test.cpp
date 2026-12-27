@@ -14,6 +14,7 @@
 #include <OpenMS/CHEMISTRY/TheoreticalSpectrumGenerator.h>
 #include <OpenMS/CONCEPT/Constants.h>
 #include <OpenMS/KERNEL/MSSpectrum.h>
+#include <OpenMS/SYSTEM/SysInfo.h>
 
 #include <algorithm>
 #include <atomic>
@@ -477,11 +478,12 @@ START_SECTION([EXTRA] ONNXPredictorBase: threads() and forEachBatch() of several
     omp_set_num_threads(2);
     TEST_EQUAL(callers.threads(), 2)
     TEST_EQUAL(fixed.threads(), 3)
+    const bool process_wide = SysInfo::ompThreadCountIsGlobal(); // (MSVC: omp_set_num_threads() sets the number of all threads)
     int in_thread = 0;
     std::thread other([&]() { omp_set_num_threads(5); in_thread = callers.threads(); });
     other.join();
     TEST_EQUAL(in_thread, 5)
-    TEST_EQUAL(callers.threads(), 2)
+    TEST_EQUAL(callers.threads(), process_wide ? 5 : 2)
 #else
     TEST_EQUAL(callers.threads(), 1)
 #endif
