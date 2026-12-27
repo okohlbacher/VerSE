@@ -1,0 +1,18 @@
+# Sizes of the data sets and of the searches. Source: log files of ProSE, unless noted.
+quantity	value	note
+hla2_ms2_spectra	32050210	353 runs
+hla2_ms2_spectra_searched	20123215	precursor charge 2 to 5 or not recorded; all spectra of the mzML files
+hla2_mzpeak_bytes	101000000000	size of the 353 mzPeak files, rounded to GB
+hla2_proteins	20416	without decoys
+hla2_peptides	533896813	with decoys and oxidized forms; searches of two or more runs
+hla2_index_entries	13130089966	fragments in the index; searches of two or more runs
+bytes_per_index_entry	4	source code
+astrocyte_ms2_spectra	226750	1 run
+ocean_proteins_1/16	2422587	without decoys
+ocean_peptides_1/16	256683677	with decoys and modified forms
+ocean_proteins_1/4	9690350	without decoys
+ocean_peptides_1/4	876089684	with decoys and modified forms
+ocean_mzpeak_bytes	938067499849	size of the 87 mzPeak files (MS1 and MS2 spectra)
+ocean87_ms2_spectra	44971019	87 runs
+sage_test_spectra	144153	3 runs of the set sage_test, mzML
+sage_test_spectra_skipped	1094	of these, fewer than 15 peaks after deisotoping in Sage

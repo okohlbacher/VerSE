@@ -12,12 +12,12 @@ The repository contains the development version of OpenMS (commit [`9a411ee438`]
 |---|---|---|---|---|---|
 | Server | NVIDIA H200, 141 GB | 96 | 813 | 12.3 | 66× |
 | Server | NVIDIA H100, 80 GB | 64 | 1,039 | 21.2 | 49× |
-| Server | NVIDIA A30, 24 GB | 32 | 3,821 | 60.2 | 64× |
+| Server | NVIDIA A30, 24 GB | 64 | 3,253 | 50.8 | 64× |
 | Mac Studio | Apple M3 Ultra | 32 | 1,567 | 44.6 | 35× |
-| Windows PC | NVIDIA RTX 5070, 12 GB | 12 | 8,119 | 267 | 30× |
-| Server | none | 32 | 3,821 | 200 | 19× |
+| Windows PC | NVIDIA RTX 5070, 12 GB | 12 | 8,119 | 274 | 30× |
+| Server | none | 64 | 3,253 | 138 | 24× |
 
-353 such runs take 35 s instead of 56 min on the H200. Searches of a few files, tryptic searches, and searches of small databases gain less: without a GPU, ten tryptic files are searched 2 to 3 times as fast as with the CPU version, and a single small file gains little.
+353 such runs take 35 s instead of 56 min on the H200. Searches of a few files, tryptic searches, and searches of small databases gain less: without a GPU, ten tryptic files are searched 2 to 3 times as fast as with the CPU version, and a single small file gains little. All measurements, parameters, and scripts are in [`benchmarks/prose-gpu`](benchmarks/prose-gpu/README.md).
 
 ## Install
 
@@ -41,11 +41,12 @@ Unpack the archive; the program is `bin/ProSE` in the folder `prose`.
 
     ProSE -in run1.mzML run2.mzML -out run1.idXML run2.idXML -database human.fasta -threads 0
 
-- **Give all files of a study to one call.** The fragment index is then built once, and the files are read, searched, and rescored at the same time.
+- **Give all files of a study to one call.** The fragment index is then built once, and the next file is read during a search; with 12 or more threads, several files are also searched and rescored at the same time.
 - **`-threads 0`** uses all CPU cores; the default is one thread. The CPU cores still do the reading, the final scoring, and the rescoring, so their number matters with a GPU as well.
-- **`-Search:gpu auto`** is the default: open searches and large closed searches use the GPU, small ones the CPU. `always` uses the GPU for every search and stops with an error if there is none; `off` searches on the CPU.
+- **Output:** `-out` writes one idXML file per run. `-out_qpx DIR` writes the results as Parquet tables in the [QPX](https://github.com/bigbio/qpx) format instead, in less than a tenth of the space.
+- **`-Search:gpu auto`** is the default: open searches and large closed searches use the GPU, small closed searches the CPU. NVIDIA cards of the GTX and RTX 20 series cannot run open searches; the CPU does these. `always` uses the GPU for every search and stops with an error if there is none; `off` searches on the CPU.
 - **Several GPUs:** by default, ProSE uses one NVIDIA card, the one with the most free memory. To use several cards for a closed search, list them in `CUDA_VISIBLE_DEVICES`; cards whose memory another program uses are left out.
-- **Memory:** ProSE splits the database into parts if the main memory does not hold its index and, for three or more files, also if the GPU does not hold it. With fewer files, the GPU searches without an index. The log states the plan and the reason. For an unspecific search of one or two files on a computer with little memory, `-Search:low_memory true` can be faster; it searches on the CPU only.
+- **Memory:** ProSE splits the database into parts if the main memory does not hold its index. If only the GPU does not hold it, ProSE splits the database if there are enough files: at least three, and five for 8 parts, the most with mass calibration. Otherwise, the GPU searches without an index. The log states the plan and the reason. For an unspecific search of one or two files on a computer with little memory, `-Search:low_memory true` can be faster; it searches on the CPU only.
 - **On Windows,** set the environment variable `OMP_WAIT_POLICY=PASSIVE`.
 
 `ProSE --helphelp` lists all options.

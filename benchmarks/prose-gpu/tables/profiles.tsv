@@ -1,0 +1,11 @@
+# Figure 3 and section What Limits the Speed. h100_, h200_: search of all 353 HLA class II runs (mzPeak, with mass calibration); times in s from the start of the program.
+# The search phase lasts from the first to the last batch on the GPU.
+quantity	value	note
+cpu_profile_counting_percent	90.21	share of the CPU samples in OpenMS::FragmentIndex::queryPeaks (counting of shared fragments); a program with the counting function of the CPU version, 6 runs, 32 threads, one sample per 16 ms
+h100_search_start_s	6.36206	time log of ProSE
+h100_search_end_s	60.54023	time log of ProSE
+h100_end_s	63.53365	time log of ProSE
+h200_search_start_s	3.50	NVIDIA Nsight Systems
+h200_search_end_s	33.96	NVIDIA Nsight Systems
+h200_gpu_busy_in_search_s	18.48	time with at least one kernel on the GPU
+h200_deisotoping_percent	13.54	share of the CPU samples of the search phase in OpenMS::Deisotoper and OpenMS::markEnvelopeStarts

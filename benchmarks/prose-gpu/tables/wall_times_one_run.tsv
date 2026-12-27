@@ -1,0 +1,24 @@
+# Table S3: one run (astrocytes, PXD064202, set astrocyte in parameters/runs.tsv) with other searches on the H100 machine, mzML input, 64 threads, without mass calibration. GPU version: default setting; the tryptic search ran on the CPU.
+# search: name in parameters/prose.json.
+search	program	build	repeat	wall_s
+tryptic	CPU version	e408622280	1	5.72
+tryptic	GPU version	prose-gpu-v1.0.0	1	4.69
+tryptic	GPU version	prose-gpu-v1.0.0	2	4.76
+phospho	CPU version	e408622280	1	23.82
+phospho	GPU version	prose-gpu-v1.0.0	1	5.61
+phospho	GPU version	prose-gpu-v1.0.0	2	5.68
+semi	CPU version	e408622280	1	31.40
+semi	GPU version	prose-gpu-v1.0.0	1	7.95
+semi	GPU version	prose-gpu-v1.0.0	2	7.76
+hla1	CPU version	e408622280	1	14.81
+hla1	GPU version	prose-gpu-v1.0.0	1	4.45
+hla1	GPU version	prose-gpu-v1.0.0	2	4.46
+hla1-phospho	CPU version	e408622280	1	37.35
+hla1-phospho	GPU version	prose-gpu-v1.0.0	1	8.38
+hla1-phospho	GPU version	prose-gpu-v1.0.0	2	8.03
+hla2	CPU version	e408622280	1	92.86
+hla2	GPU version	prose-gpu-v1.0.0	1	9.62
+hla2	GPU version	prose-gpu-v1.0.0	2	9.74
+open	CPU version	e408622280	1	156.78
+open	GPU version	prose-gpu-v1.0.0	1	17.80
+open	GPU version	prose-gpu-v1.0.0	2	17.80

@@ -1,0 +1,26 @@
+# Table S2: result files (idXML) of the GPU version compared with those of the CPU version of the same machine (scripts/compare_results.py).
+machine	input	mass_calibration	sets_of_runs	files_compared	files_identical
+H200	mzPeak	false	1, 2, 5, 10, 20, 45, 90, 353 (twice each)	1052	1052
+H200	mzPeak	false	1, 2, 4, 6 ocean runs (twice each)	26	26
+H200	mzPeak	false	2 sets of 9 ocean runs, searched alone and among all 87 runs	36	36
+H200	mzPeak	true	1, 2, 5, 10, 20, 45, 90, 353 (twice each)	1052	1052
+H200	mzPeak	true	6 ocean runs (twice)	12	12
+H200	mzML	false	353 (twice)	706	706
+H200	mzML	true	353 (twice)	706	706
+H200	mzPeak	false	90, GPU off	90	90
+H200	mzPeak	true	90, GPU off	90	90
+H200	mzML	false	353, GPU off	353	353
+H200	mzML	true	353, GPU off	353	353
+H100	mzPeak	false	1, 2, 5, 10, 20, 45, 90 (twice each)	346	346
+H100	mzPeak	true	1, 2, 5, 10, 20, 45, 90 (twice each)	346	346
+H100	mzML	false	astrocyte run, 7 searches of Table S3 (twice each)	14	14
+A30	mzPeak	false	1, 2, 5, 10, 20, 45, 90 (twice each)	346	346
+A30	mzPeak	true	1, 2, 5, 10, 20, 45, 90 (twice each)	346	346
+A30	mzPeak	false	90, GPU off	90	90
+A30	mzPeak	true	90, GPU off	90	90
+RTX 5070	mzPeak	false	1, 2, 5, 10, 20, 45, 90 (twice each)	346	346
+RTX 5070	mzPeak	true	1, 2, 5, 10, 20, 45, 90 (twice each)	346	346
+M3 Ultra	mzPeak	false	1, 2, 5, 10, 20, 45, 90 (twice each)	346	346
+M3 Ultra	mzPeak	true	1, 2, 5, 10, 20, 45, 90 (twice each)	346	346
+M3 Ultra	mzPeak	false	90, GPU off	90	90
+M3 Ultra	mzPeak	true	90, GPU off	90	90
