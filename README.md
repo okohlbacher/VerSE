@@ -37,7 +37,7 @@ Tested with NVIDIA A30, A100, H100, H200, and RTX 5070 and with Apple M3 Ultra a
 
 Unpack the archive; the program is `bin/VerSE` in the folder `verse`.
 
-- On macOS, a browser marks downloaded programs as unsafe: `xattr -dr com.apple.quarantine verse` removes the mark.
+- The macOS package is signed and notarized by Apple. macOS checks it online at the first start.
 - To read Thermo `.raw` files, set the environment variable `DOTNET_ROOT` to the path of the folder `verse/dotnet`.
 
 ## Use
