@@ -17,8 +17,10 @@ The repository contains the development version of OpenMS (commit [`9a411ee438`]
 | Server | NVIDIA A100, 80 GB | 32 | 3,821 | 32.6 | 117× |
 | Server | NVIDIA A30, 24 GB | 64 | 3,253 | 50.8 | 64× |
 | Mac Studio | Apple M3 Ultra | 32 | 1,567 | 44.6 | 35× |
-| Windows PC | NVIDIA RTX 5070, 12 GB | 12 | 8,119 | 274 | 30× |
+| Windows PC (*) | NVIDIA RTX 5070, 12 GB | 12 | 6,851 | 1,211 | 5.7× |
 | Server | none | 64 | 3,253 | 138 | 24× |
+
+(*) Corrected on 28 December 2026: this is the Windows package of VerSE 1.0.0. The 274 s given here before, and in `benchmarks/verse`, were measured with a build that uses the memory allocator mimalloc, which the package does not contain. The results are the same. The time of ProSE is that of the unchanged development version with 24 threads, its fastest setting on this computer.
 
 353 such runs take 35 s instead of 56 min on the H200. Searches of a few files, tryptic searches, and searches of small databases gain less: without a GPU, ten tryptic files are searched 2 to 3 times as fast as with ProSE, and a single small file gains little. Without a GPU, an unspecific search of a single file can take longer than with ProSE if the free memory does not hold the whole index (see *Memory* below). All measurements, parameters, and scripts are in [`benchmarks/verse`](benchmarks/verse/README.md).
 
