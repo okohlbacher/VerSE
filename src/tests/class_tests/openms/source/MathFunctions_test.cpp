@@ -13,6 +13,7 @@
 #include <OpenMS/MATH/MathFunctions.h>
 
 #include <limits>
+#include <numeric>
 ///////////////////////////
 
 using namespace OpenMS;
@@ -276,6 +277,21 @@ START_SECTION((RandomShuffler preserves portable sequences and independent copie
   copy.portable_random_shuffle(values.begin(), values.end());
   unadvanced.portable_random_shuffle(values_copy.begin(), values_copy.end());
   TEST_TRUE(values == values_copy)
+
+  // The overload for indices, which draws ahead: the order of the template, and as many random numbers taken
+  for (const Size n : {0, 1, 2, 12, 63, 64, 65, 66, 129, 1000, 100000})
+  {
+    std::vector<Size> order(n);
+    std::iota(order.begin(), order.end(), Size(0));
+    std::vector<UInt32> general(order.begin(), order.end());
+    Math::RandomShuffler ahead(42), one_by_one(42);
+    for (int round = 0; round < 2; ++round)
+    {
+      ahead.portable_random_shuffle(order.begin(), order.end());
+      one_by_one.portable_random_shuffle(general.begin(), general.end());
+      TEST_TRUE(std::equal(order.begin(), order.end(), general.begin(), general.end()))
+    }
+  }
 }
 END_SECTION
 

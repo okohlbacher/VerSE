@@ -14,6 +14,13 @@
 #include <string>
 #include <vector>
 
+/// The functions that FragmentIndex_gpu_faults_test calls: a Windows DLL shows only what is marked
+#ifdef _WIN32
+  #define OPENMS_GPU_FOR_TESTS __declspec(dllexport)
+#else
+  #define OPENMS_GPU_FOR_TESTS
+#endif
+
 namespace OpenMS::Internal::GPU
 {
   /// Layout of FragmentIndex::Fragment
@@ -69,12 +76,17 @@ namespace OpenMS::Internal::GPU
     ~FragmentCounter();
 
     /// For every query its @p top_n best candidates with at least @p min_count (>= 1) matches, by descending count, then
-    /// ascending peptide: candidates[q * top_n ...], the slots that remain have count 0.
+    /// ascending peptide: candidates[q * top_n ...], the slots that remain have count 0. Unit tests only: @p failing, from 1 on,
+    /// is a command buffer of the counting that fails (Metal).
     void count(const std::vector<Query>& queries, const std::vector<MzWindow>& windows, uint32_t top_n, uint32_t min_count,
-               std::vector<Candidate>& candidates);
+               std::vector<Candidate>& candidates, size_t failing = 0);
 
     /// Number of GPU devices (0 without a driver)
     static int numDevices();
+
+    /// The threads that wait in chooseDevice() although their caller has given them up (TIMEOUT_S): the driver does not answer, and another call
+    /// would wait as well. While there is one, chooseDevice() and the calls below that ask or release a device return at once, as without one.
+    static inline std::atomic<int> driver_hangs{0};
 
     /// Whether @p device has the shared memory per block that the open search needs (NVIDIA: not Turing and older; asks for no context)
     static bool countsOn(int device);
@@ -91,7 +103,7 @@ namespace OpenMS::Internal::GPU
     static int chooseDevice(size_t required, std::vector<size_t>& free, bool claim = true);
 
     /// The free memory in bytes of device @p device, which chooseDevice() chose before (0 if the device fails)
-    static size_t freeMemory(int device);
+    static OPENMS_GPU_FOR_TESTS size_t freeMemory(int device);
 
     /// The largest total memory in bytes of the GPU devices. Unlike chooseDevice(), it creates no CUDA context (which
     /// takes 0.15 to 1 s) and keeps none: a size decision that the free memory is checked for later asks this. 0 without
@@ -126,6 +138,9 @@ namespace OpenMS::Internal::GPU
   {
     if (const auto sink = log_sink.load()) sink(message);
   }
+
+  /// Unit tests only (FragmentIndex's GPU test hooks): less than the GPU takes, for the next kernels that are compiled (Metal)
+  inline std::string metal_limits;
 
   /// Layout of FragmentIndex::Peptide
   struct Peptide
@@ -181,8 +196,11 @@ namespace OpenMS::Internal::GPU
     uint32_t threads = 1;    ///< that the loops of the backend on the host take at most (Metal; those of CUDA ask OpenMP)
     std::string unsuited;    ///< why an index does not suit the search, on any device (empty: it does)
     // Unit tests only (FragmentIndex's GPU test hooks):
-    std::string fault;       ///< failures injected into the index: "smoke" (the build), "load" (its kernels), n (every n-th index batch), "memory" (CUDA: no memory for the index batches), "room" (CUDA: none for the entries beside records put in their place), "shared" (CUDA: a third of the shared memory the build takes at once)
+    std::string fault;       ///< failures injected into the index: "smoke" (the build), "load" (its kernels), n (every n-th index batch), "memory" (CUDA: no memory for the index batches), "room" (CUDA: none for the entries beside records put in their place), "shared" (CUDA: a third of the shared memory the build takes at once), "hang" (CUDA: the batches do not end in time, with a limit of 2 s for the process from then on), "score" (CUDA, also without an index: no memory for the scoring of a batch)
     bool streamed = false;   ///< the peptide records are not kept on the device next to the index (as when memory is short)
+    // Further values of fault. CUDA: "pinned1" and "pinned2" (the first or second pinned block of the batches is not to be had), "upload" (the first
+    // batch on the index fails, and then the upload of the records). Metal: "build_stop" (the build on the GPU stops after its first command buffer),
+    // "build_timeout" (it has no time), n and "hang" as CUDA
   };
 
   /**
@@ -194,7 +212,8 @@ namespace OpenMS::Internal::GPU
     comparisons are float comparisons: the counts are exact.
 
     Every function throws std::runtime_error if the device fails (e.g. out of memory). As with a FragmentCounter, the
-    counter stays usable: a failed batch can be uploaded again.
+    counter stays usable: a failed batch can be uploaded again. After work that did not end in time (TIMEOUT_S), the device
+    gets no more: every call fails from then on, of every counter on it, and none is chosen on it again.
   */
   class PeptideCounter
   {
@@ -297,8 +316,8 @@ namespace OpenMS::Internal::GPU
     /// uploaded from there if the fragment index is dropped (streamed records). Throws std::runtime_error if @p num_peptides differs.
     void setPeptides(const Peptide* peptides, size_t num_peptides);
 
-    /// What the fragment index did over the run, for the log (empty if none was built). CUDA: and the blocks of the counting
-    /// kernel by the shared memory of their launch (also without an index)
+    /// What the fragment index did over the run, for the log (nothing if none was built), and for how many peptides the counting kernel
+    /// does not have the modifications decoded. CUDA: and its blocks by the shared memory of their launch
     std::string indexSummary() const;
 
     /// Waits until the device has done the uploads, the counting and the selections given to it, e.g. when a caller leaves
@@ -307,7 +326,7 @@ namespace OpenMS::Internal::GPU
     void wait() noexcept;
 
     /// Device memory for this many peptides and residues, with some left for the queries
-    static size_t requiredMemory(size_t num_peptides, size_t num_residues);
+    static OPENMS_GPU_FOR_TESTS size_t requiredMemory(size_t num_peptides, size_t num_residues);
 
     /// The most windows of a query (a denser spectrum is left to the CPU)
     size_t maxWindows() const;

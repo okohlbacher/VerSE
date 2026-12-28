@@ -19,6 +19,10 @@
 # "!windows | !static": a static mimalloc has no DLL to redirect through), and a per-port linkage
 # override in the triplet would change the ABI hash of every cached package. pyOpenMS keeps the NT
 # heap: the override needs the executable's import table.
+#
+# Windows on ARM: x64 programs with the redirect are reported to crash at the start under its emulation
+# (https://github.com/microsoft/mimalloc/issues/1558). MIMALLOC_DISABLE_REDIRECT=1 in the environment keeps
+# the NT heap; mimalloc-redirect 1.3.5 repairs it, so raise the version below when a release has it.
 
 option(WITH_MIMALLOC "Windows/MSVC x64 only: the TOPP tools allocate through mimalloc (mimalloc.dll and mimalloc-redirect.dll next to the executables)." OFF)
 

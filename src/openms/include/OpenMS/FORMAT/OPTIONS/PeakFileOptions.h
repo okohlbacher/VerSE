@@ -11,10 +11,13 @@
 #include <OpenMS/DATASTRUCTURES/DRange.h>
 #include <OpenMS/FORMAT/MSNumpressCoder.h>
 
+#include <functional>
 #include <vector>
 
 namespace OpenMS
 {
+  class MSSpectrum;
+
   /**
       @brief Options for loading files containing peak data.
   */
@@ -280,6 +283,19 @@ public:
     void setSkipChromatograms(bool skip);
     bool getSkipChromatograms() const;
 
+    /// [mzPeak only!] Read the centroids of a profile spectrum that is stored with both (e.g. by mzPeakConverter from
+    /// Thermo .raw) and mark it as centroided; default: its profile data. A spectrum stored without centroids is unaffected.
+    void setPreferCentroids(bool prefer);
+    /// [mzPeak only!] Whether the centroids of a spectrum that is stored as profile and centroids are read
+    bool getPreferCentroids() const;
+
+    /// [mzML and mzPeak only!] The spectra for which @p condition returns false are read without their peaks and data arrays,
+    /// which are not decoded either. It is called with the metadata of a spectrum, by several threads at a time. Default
+    /// (empty): all spectra are read with their peaks. SRM spectra always are, as they become chromatograms.
+    void setReadPeaksIf(std::function<bool(const MSSpectrum&)> condition);
+    /// Whether the peaks of @p spectrum, whose metadata are read, are read (see setReadPeaksIf())
+    bool readsPeaksOf(const MSSpectrum& spectrum) const;
+
     /// Whether the sampled noise of the spectra is loaded (see setSampledNoise())
     enum class SampledNoise
     {
@@ -340,6 +356,8 @@ private:
     Size maximal_data_pool_size_ = 100;
     bool precursor_mz_selected_ion_ = true;
     bool skip_chromatograms_ = false;
+    bool prefer_centroids_ = false;
+    std::function<bool(const MSSpectrum&)> read_peaks_if_{}; ///< (empty: of all spectra)
     SampledNoise sampled_noise_ = SampledNoise::FORMAT_DEFAULT;
   };
 

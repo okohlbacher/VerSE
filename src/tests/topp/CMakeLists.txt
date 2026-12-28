@@ -816,6 +816,13 @@ add_test("TOPP_FileConverter_38" ${TOPP_BIN_PATH}/FileConverter -test -in ${DATA
 set_tests_properties("TOPP_FileConverter_38" PROPERTIES PASS_REGULAR_EXPRESSION "The streaming mzML writer .* cannot compress")
 add_test("TOPP_FileConverter_39" ${TOPP_BIN_PATH}/FileConverter -test -in ${DATA_DIR_TOPP}/FileFilter_1_input.mzML -out ${TESTS_TEMP_DIR}/FileConverter_39.tmp.mgf.gz)
 set_tests_properties("TOPP_FileConverter_39" PROPERTIES PASS_REGULAR_EXPRESSION "ends in '.gz', but it would be written uncompressed. OpenMS cannot write mgf compressed")
+# possible charges of a precursor without a known charge are written to MGF with a flag only:
+add_test("TOPP_FileConverter_40" ${TOPP_BIN_PATH}/FileConverter -test -in ${DATA_DIR_TOPP}/FileConverter_40_input.mgf -out ${TESTS_TEMP_DIR}/FileConverter_40.tmp.mgf)
+add_test("TOPP_FileConverter_40_out1" ${DIFF} -in1 ${TESTS_TEMP_DIR}/FileConverter_40.tmp.mgf -in2 ${DATA_DIR_TOPP}/FileConverter_40_output.mgf -whitelist "TITLE")
+set_tests_properties("TOPP_FileConverter_40_out1" PROPERTIES DEPENDS "TOPP_FileConverter_40")
+add_test("TOPP_FileConverter_41" ${TOPP_BIN_PATH}/FileConverter -test -in ${DATA_DIR_TOPP}/FileConverter_40_input.mgf -MGF_possible_charges -out ${TESTS_TEMP_DIR}/FileConverter_41.tmp.mgf)
+add_test("TOPP_FileConverter_41_out1" ${DIFF} -in1 ${TESTS_TEMP_DIR}/FileConverter_41.tmp.mgf -in2 ${DATA_DIR_TOPP}/FileConverter_41_output.mgf -whitelist "TITLE")
+set_tests_properties("TOPP_FileConverter_41_out1" PROPERTIES DEPENDS "TOPP_FileConverter_41")
 # Compressed Thermo .raw input that neither reader can read is rejected before a reader starts (#10645): gzip (by
 # TOPPBase, as FileTypes::supportsCompressedReading() allows ZIP only), and a ZIP archive with more than one .raw file
 # (by FileConverter). No RAW data or .NET runtime needed.
@@ -3743,6 +3750,20 @@ if (NOT MSVC) # currently some minor numeric differences on windows. needs fixin
     -DABSENT_FILE=${TESTS_TEMP_DIR}/OpenNuXL_oligo_not_xl.tmp.idXML
     -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
 
+  # only the prefix DECOY_ marks a decoy: identifiers shorter than it and targets with '_' as 6th character are targets
+  add_test(NAME "TOPP_OpenNuXL_decoy_prefix" COMMAND ${CMAKE_COMMAND}
+    "-DCOMMAND=${TOPP_BIN_PATH}/OpenNuXL;-test;-precursor:mass_tolerance;10.0;-in;${DATA_DIR_TOPP}/OpenNuXL_1_input.mzML;-database;${DATA_DIR_TOPP}/OpenNuXL_decoy_prefix.fasta;-out;${TESTS_TEMP_DIR}/OpenNuXL_decoy_prefix.tmp.idXML;-NuXL:decoys;false"
+    -DEXPECTED_CODE=0
+    "-DEXPECTED_OUTPUT_REGEX=Peptides \\(targets\\): [1-9][0-9]*[^0-9]+Peptides \\(decoys\\): 0[^0-9]"
+    -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
+
+  # decoys of a supplied database are recognized by the prefix that PeptideIndexing detects, not only by DECOY_
+  add_test(NAME "TOPP_OpenNuXL_decoy_prefix_lowercase" COMMAND ${CMAKE_COMMAND}
+    "-DCOMMAND=${TOPP_BIN_PATH}/OpenNuXL;-test;-precursor:mass_tolerance;10.0;-in;${DATA_DIR_TOPP}/OpenNuXL_1_input.mzML;-database;${DATA_DIR_TOPP}/OpenNuXL_decoy_prefix_lowercase.fasta;-out;${TESTS_TEMP_DIR}/OpenNuXL_decoy_prefix_lowercase.tmp.idXML;-NuXL:decoys;false"
+    -DEXPECTED_CODE=0
+    "-DEXPECTED_OUTPUT_REGEX=Peptides \\(targets\\): [1-9][0-9]*[^0-9]+Peptides \\(decoys\\): [1-9]"
+    -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
+
   # -out_qpx: the QPX mz view of the spectra of the PSMs of -out (runs/<basename>.mz.parquet). The search of
   # TOPP_OpenNuXL_2 with -out_qpx and a small peak filter: its -out is that of TOPP_OpenNuXL_2 (compared where that one
   # is), the stale file of an earlier run in the place of the view is replaced, the log has the phase lines, and
@@ -6639,6 +6660,38 @@ add_test("TOPP_VerSE_tool_defaults_ini_check" ${CMAKE_COMMAND} -DINPUT_FILE=${TE
   "-DEXPECTED=name=\"decoys\" value=\"generate\";name=\"decoy_method\" value=\"keep_termini\";LISTITEM value=\"Acetyl (Protein N-term)\";name=\"terminal_features\" value=\"true\";name=\"stratum_q_values\" value=\"true\";name=\"calc_mass_feature\" value=\"false\";name=\"recorded_charge_outside_range\" value=\"skip\";name=\"isotope_error_min\" value=\"-2\";name=\"recalibrate\" value=\"offset\";name=\"recalibrate_rt_chunks\" value=\"10\""
   -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
 set_tests_properties("TOPP_VerSE_tool_defaults_ini_check" PROPERTIES DEPENDS "TOPP_VerSE_tool_defaults_ini")
+# The memory of a SLURM job (SLURM_MEM_PER_NODE, in MB) decides whether the database is searched in parts: with plenty the whole one, with
+# less than its index takes in parts (how many: VerSEResources_test), and with none left the whole one, with a warning.
+# (The log breaks its lines where a space is.)
+set(_verse_plan_in_parts "in[ \n]+([2-9]|[1-9][0-9]+)[ \n]+parts[ \n]+of")
+set(_verse_plan_unfit "database[ \n]+does[ \n]+not[ \n]+fit")
+set(_verse_plan_plenty 1000000 "-DEXPECTED_OUTPUT_REGEX=Plan:[ \n]+the[ \n]+whole[ \n]+database" "-DABSENT_OUTPUT_REGEX=${_verse_plan_in_parts}|${_verse_plan_unfit}")
+set(_verse_plan_less 500 "-DEXPECTED_OUTPUT_REGEX=${_verse_plan_in_parts}" "-DABSENT_OUTPUT_REGEX=${_verse_plan_unfit}")
+set(_verse_plan_nothing 1 "-DEXPECTED_OUTPUT_REGEX=${_verse_plan_unfit}" "-DABSENT_OUTPUT_REGEX=${_verse_plan_in_parts}")
+foreach(_memory plenty less nothing)
+  list(POP_FRONT _verse_plan_${_memory} _megabytes)
+  add_test(NAME "TOPP_VerSE_plan_memory_${_memory}" COMMAND ${CMAKE_COMMAND} -E env SLURM_MEM_PER_NODE=${_megabytes} ${CMAKE_COMMAND}
+    "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/VerSE_raw_database.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_plan_memory_${_memory}.tmp.idXML;-Search:decoys;ignore;-Search:rescore;false;-Search:gpu;off;-Search:low_memory;false;-Search:peptide:enzyme_specificity;none;-Search:peptide:max_size;25;-Search:modifications:variable;Phospho (S);Phospho (T);Phospho (Y)"
+    -DEXPECTED_CODE=0 ${_verse_plan_${_memory}} -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
+endforeach()
+# A build for CUDA without a device: 'always' is refused, 'auto' searches on the CPU as 'off' does and warns of nothing: only its plan
+# gives the reason (an open search, for which 'auto' always asks for a device; without a calibration, about which an open search warns)
+if(WITH_CUDA)
+  set(_verse_no_device_always 6 "-DEXPECTED_OUTPUT_REGEX=No[ \n]+CUDA[ \n]+device,[ \n]+but[ \n]+'gpu'[ \n]+is[ \n]+'always'"
+    -DABSENT_FILE=${TESTS_TEMP_DIR}/VerSE_no_device_always.tmp.idXML)
+  set(_verse_no_device_auto 0 "-DEXPECTED_OUTPUT_REGEX=on[ \n]+the[ \n]+CPU[ \n]+\\(no[ \n]+CUDA[ \n]+device\\)" "-DABSENT_OUTPUT_REGEX=[Ww]arning")
+  set(_verse_no_device_off 0 "-DEXPECTED_OUTPUT_REGEX=on[ \n]+the[ \n]+CPU[ \n]+\\('gpu'[ \n]+is[ \n]+'off'\\)")
+  foreach(_gpu always auto off)
+    list(POP_FRONT _verse_no_device_${_gpu} _code)
+    add_test(NAME "TOPP_VerSE_no_device_${_gpu}" COMMAND ${CMAKE_COMMAND}
+      "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_no_device_${_gpu}.tmp.idXML;-Search:decoys;ignore;-Search:rescore;false;-Search:precursor:mass_tolerance_lower;100;-Search:precursor:mass_tolerance_upper;300;-Search:precursor:mass_tolerance_unit;Da;-Search:calibration:enabled;false;-Search:gpu;${_gpu}"
+      -DEXPECTED_CODE=${_code} ${_verse_no_device_${_gpu}} -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
+    set_tests_properties("TOPP_VerSE_no_device_${_gpu}" PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1")
+  endforeach()
+  add_test("TOPP_VerSE_no_device_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/VerSE_no_device_auto.tmp.idXML
+    -in2 ${TESTS_TEMP_DIR}/VerSE_no_device_off.tmp.idXML -whitelist "IdentificationRun date" "search_engine_version" "name=\"gpu\"")
+  set_tests_properties("TOPP_VerSE_no_device_out" PROPERTIES DEPENDS "TOPP_VerSE_no_device_auto;TOPP_VerSE_no_device_off")
+endif()
 # Reused decoys that rarely start with M (whole-protein reversal, decoys 'auto'): the requested terminal features and
 # stratum q-values are switched off for the search, with a warning, and the output's search parameters record it.
 add_test(NAME "TOPP_VerSE_nterm_options_off" COMMAND ${CMAKE_COMMAND}
@@ -6655,6 +6708,14 @@ add_test(NAME "TOPP_VerSE_nterm_options_on" COMMAND ${CMAKE_COMMAND}
 add_test("TOPP_VerSE_nterm_options_on_recorded" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_nterm_options_on.tmp.idXML
   -DFORBIDDEN=nterm_options_disabled -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
 set_tests_properties("TOPP_VerSE_nterm_options_on_recorded" PROPERTIES DEPENDS "TOPP_VerSE_nterm_options_on")
+
+# WITH_MIMALLOC (Windows): mimalloc reports at the start of the process that it has replaced the allocator of the C runtime
+get_property(_mimalloc_active GLOBAL PROPERTY OPENMS_MIMALLOC_ACTIVE)
+if(_mimalloc_active)
+  add_test("TOPP_VerSE_mimalloc" ${TOPP_BIN_PATH}/VerSE --help)
+  set_tests_properties("TOPP_VerSE_mimalloc" PROPERTIES ENVIRONMENT "MIMALLOC_VERBOSE=1"
+    PASS_REGULAR_EXPRESSION "malloc is redirected")
+endif()
 
 add_test("TOPP_VerSE_1" ${TOPP_BIN_PATH}/VerSE -test ${_verse_library_defaults} -Search:rescore false
 -ini ${DATA_DIR_TOPP}/VerSE_1.ini -in
@@ -6931,6 +6992,14 @@ add_test("TOPP_VerSE_7_merged_info_out" ${DIFF}
   -in2 ${DATA_DIR_TOPP}/VerSE_7_merged_info.tsv
   -whitelist "file name" "database" "search engine")
 set_tests_properties("TOPP_VerSE_7_merged_info_out" PROPERTIES DEPENDS "TOPP_VerSE_7_merged_info")
+# The pooled output cannot be written after the pooling (a file stands where the .idparquet directory goes): the run
+# fails, and the message says that the per-input outputs, which have the pooled protein FDR, are not affected.
+add_test(NAME "TOPP_VerSE_7_merged_fails_prepare" COMMAND ${CMAKE_COMMAND} -E touch ${TESTS_TEMP_DIR}/VerSE_7_merged_fails.tmp.idparquet)
+add_test(NAME "TOPP_VerSE_7_merged_fails" COMMAND ${CMAKE_COMMAND}
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-Search:rescore;false;-ini;${DATA_DIR_TOPP}/VerSE_6_fdr.ini;-in;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML;-database;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_7_merged_fails_a.tmp.idXML;${TESTS_TEMP_DIR}/VerSE_7_merged_fails_b.tmp.idXML;-out_merged;${TESTS_TEMP_DIR}/VerSE_7_merged_fails.tmp.idparquet"
+  -DEXPECTED_CODE=5 "-DEXPECTED_OUTPUT_REGEX=not affected; only the pooled outputs are missing or incomplete"
+  "-DABSENT_OUTPUT_REGEX=not its final result" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
+set_tests_properties("TOPP_VerSE_7_merged_fails" PROPERTIES DEPENDS "TOPP_VerSE_7_merged_fails_prepare")
 
 # Test 8: decoys=auto (VerSEAlgorithm's default; the VerSE tool's default is 'generate') end-to-end, UNCONDITIONAL. The
 # other auto tests live in the WITH_OPENTIMS block below, so without this the auto mode has no standard-CI golden coverage.
@@ -7099,12 +7168,12 @@ foreach(_rescore OFF ON)
 endforeach()
 add_test("TOPP_VerSE_12_pin_rescore_vs_norescore_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/VerSE_12_pin_rescore.tmp.tsv -in2 ${TESTS_TEMP_DIR}/VerSE_12_pin.tmp.tsv)
 set_tests_properties("TOPP_VerSE_12_pin_rescore_vs_norescore_out" PROPERTIES DEPENDS "TOPP_VerSE_12_pin_rescore;TOPP_VerSE_12_pin")
-# Test 12 (open search): -out_pin changes no other output. FDR:PSM 0.0005 removes the PSMs ranked below the one decoy,
+# Test 12 (open search): -out_pin changes no other output. FDR:PSM 0.002 removes the PSMs ranked below the first decoys,
 # so the idXML and the modification-analysis tables count fewer PSMs than the .pin, which equals the .pin without FDR.
 set(_open -Search:rescore false -Search:precursor:mass_tolerance_lower 100 -Search:precursor:mass_tolerance_upper 300
   -Search:precursor:mass_tolerance_unit Da -Search:FDR:protein 0)
 foreach(_v pin nopin nofdr)
-  set(_opt -Search:FDR:PSM 0.0005 -out_idxml ${TESTS_TEMP_DIR}/VerSE_12_open_${_v}.tmp.idXML -out_mod_analysis_dir ${TESTS_TEMP_DIR}/VerSE_12_open_${_v})
+  set(_opt -Search:FDR:PSM 0.002 -out_idxml ${TESTS_TEMP_DIR}/VerSE_12_open_${_v}.tmp.idXML -out_mod_analysis_dir ${TESTS_TEMP_DIR}/VerSE_12_open_${_v})
   if(_v STREQUAL "pin")
     list(APPEND _opt -out_pin ${TESTS_TEMP_DIR}/VerSE_12_open_pin.tmp.tsv)
   elseif(_v STREQUAL "nofdr")
@@ -7119,12 +7188,24 @@ set_tests_properties("TOPP_VerSE_12_open_pin_out" PROPERTIES DEPENDS "TOPP_VerSE
 add_test("TOPP_VerSE_12_open_idXML_out" ${DIFF} -in1 ${TESTS_TEMP_DIR}/VerSE_12_open_pin.tmp.idXML -in2 ${TESTS_TEMP_DIR}/VerSE_12_open_nopin.tmp.idXML
   -whitelist "IdentificationRun date" "search_engine_version")
 set_tests_properties("TOPP_VerSE_12_open_idXML_out" PROPERTIES DEPENDS "TOPP_VerSE_12_open_pin;TOPP_VerSE_12_open_nopin")
+# (PSMs are reported: two empty outputs would be equal as well)
+add_test("TOPP_VerSE_12_open_info" ${TOPP_BIN_PATH}/FileInfo -test -in ${TESTS_TEMP_DIR}/VerSE_12_open_pin.tmp.idXML)
+set_tests_properties("TOPP_VerSE_12_open_info" PROPERTIES DEPENDS "TOPP_VerSE_12_open_pin"
+  PASS_REGULAR_EXPRESSION "peptide hits: +[1-9]")
 foreach(_t DeltaMassStats OutputTable PTMStats)
   add_test("TOPP_VerSE_12_open_${_t}_out" ${DIFF}
     -in1 ${TESTS_TEMP_DIR}/VerSE_12_open_pin/DatabaseSuitability_in_spec_ModificationAnalysis_${_t}.tsv
     -in2 ${TESTS_TEMP_DIR}/VerSE_12_open_nopin/DatabaseSuitability_in_spec_ModificationAnalysis_${_t}.tsv)
   set_tests_properties("TOPP_VerSE_12_open_${_t}_out" PROPERTIES DEPENDS "TOPP_VerSE_12_open_pin;TOPP_VerSE_12_open_nopin")
 endforeach()
+# A table that cannot be written (a directory of its name is there): the run fails and names the option
+add_test(NAME "TOPP_VerSE_12_open_fails_prepare" COMMAND ${CMAKE_COMMAND} -E make_directory
+  ${TESTS_TEMP_DIR}/VerSE_12_open_fails/DatabaseSuitability_in_spec_ModificationAnalysis_PTMStats.tsv)
+add_test(NAME "TOPP_VerSE_12_open_fails" COMMAND ${CMAKE_COMMAND}
+  "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-ini;${DATA_DIR_TOPP}/VerSE_6_fdr.ini;${_open};-out_idxml;${TESTS_TEMP_DIR}/VerSE_12_open_fails.tmp.idXML;-out_mod_analysis_dir;${TESTS_TEMP_DIR}/VerSE_12_open_fails;-in;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML;-database;${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta"
+  -DEXPECTED_CODE=5 "-DEXPECTED_OUTPUT_REGEX=modification-analysis tables .-out_mod_analysis_dir"
+  -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
+set_tests_properties("TOPP_VerSE_12_open_fails" PROPERTIES DEPENDS "TOPP_VerSE_12_open_fails_prepare")
 
 # Test 13: pooled -out_merged output of two inputs (copies of one file) with the default Percolator rescoring: cross-file
 # protein inference, then the picked-protein FDR at 5 % with the decoys removed. It pins the result of the pooling, so that
@@ -7227,6 +7308,16 @@ add_test("TOPP_VerSE_20_out_and_out_idxml" ${TOPP_BIN_PATH}/VerSE -test
   -out_idxml ${TESTS_TEMP_DIR}/VerSE_20_both_b.tmp.idXML)
 set_tests_properties("TOPP_VerSE_20_out_and_out_idxml" PROPERTIES WILL_FAIL 1)
 
+# Windows: each module that imports the OpenMP runtime loads it at its first use, so that VerSE's main() can set
+# OMP_WAIT_POLICY before (see src/topp/CMakeLists.txt).
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND OPENMP_FOUND AND NOT PYOPENMS)
+  cmake_path(GET CMAKE_LINKER PARENT_PATH _msvc_bin)
+  add_test(NAME "TOPP_VerSE_openmp_delay_load"
+    COMMAND ${_msvc_bin}/dumpbin /dependents $<TARGET_FILE:OpenMS> $<TARGET_FILE:OpenMS_CLI> $<TARGET_FILE:VerSE>)
+  set(_delayed "delay load dependencies:[^:]*VCOMP140")
+  set_tests_properties("TOPP_VerSE_openmp_delay_load" PROPERTIES PASS_REGULAR_EXPRESSION "${_delayed}.*${_delayed}.*${_delayed}")
+endif()
+
 # Test 15: a search in which no PSM passes the PSM FDR ends with exit code 0 and valid, empty outputs (the protein FDR
 # aborted it with "Graph empty. Build it first."). The database swaps target and decoy: its targets are the reversed
 # proteins of the DatabaseSuitability database, its decoys (DECOY_, reused by decoys=auto) the real ones, so the spectra
@@ -7282,9 +7373,10 @@ add_test("TOPP_VerSE_15_empty_merged_summary" ${CMAKE_COMMAND}
 set_tests_properties("TOPP_VerSE_15_empty_merged_summary" PROPERTIES DEPENDS "TOPP_VerSE_15_empty_merged")
 
 # Test 16: Search:FDR:protein_inference_PSM. The protein inference and the protein FDR use the PSMs up to it (default 0.1),
-# while FDR:PSM still filters the reported PSMs. With VerSE's own scores and FDR:PSM 0.001 the search leaves PSMs between
-# the two cutoffs (113 on Linux), which the inference uses (the log says how many); with the cutoff at 0 it uses the PSMs of
-# FDR:PSM only. The reported PSMs are the same either way (FileInfo counts, produced-vs-produced).
+# while FDR:PSM still filters the reported PSMs. With VerSE's own scores and FDR:PSM 0.002 the search reports PSMs and
+# leaves others between the two cutoffs (668 and 228 on Linux), which the inference uses (the log says how many); with the
+# cutoff at 0 it uses the PSMs of FDR:PSM only. The reported PSMs are the same either way (FileInfo counts,
+# produced-vs-produced).
 foreach(_v looser fdr_psm)
   set(_opt)
   set(_log "Protein inference on [0-9]+ PSMs \\([1-9][0-9]* of them up to FDR:protein_inference_PSM")
@@ -7293,7 +7385,7 @@ foreach(_v looser fdr_psm)
     set(_log "Protein inference on [0-9]+ PSMs \\(0 of them up to FDR:protein_inference_PSM")
   endif()
   add_test("TOPP_VerSE_16_inference_${_v}" ${TOPP_BIN_PATH}/VerSE -test -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini
-    -Search:rescore false -Search:FDR:PSM 0.001 ${_opt}
+    -Search:rescore false -Search:FDR:PSM 0.002 ${_opt}
     -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
     -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
     -out_idxml ${TESTS_TEMP_DIR}/VerSE_16_inference_${_v}.tmp.idXML)
@@ -7301,17 +7393,24 @@ foreach(_v looser fdr_psm)
   add_test("TOPP_VerSE_16_inference_${_v}_info" ${TOPP_BIN_PATH}/FileInfo -test
     -in ${TESTS_TEMP_DIR}/VerSE_16_inference_${_v}.tmp.idXML
     -out_tsv ${TESTS_TEMP_DIR}/VerSE_16_inference_${_v}_info.tmp.tsv)
-  set_tests_properties("TOPP_VerSE_16_inference_${_v}_info" PROPERTIES DEPENDS "TOPP_VerSE_16_inference_${_v}")
+  set_tests_properties("TOPP_VerSE_16_inference_${_v}_info" PROPERTIES DEPENDS "TOPP_VerSE_16_inference_${_v}"
+    PASS_REGULAR_EXPRESSION "peptide hits: +[1-9]")
 endforeach()
 # The same with Percolator rescoring: the PSMs between FDR:PSM and FDR:protein_inference_PSM are collected from the
-# rescored q-values as well (here every PSM with q <= 0.1 is above FDR:PSM 0.001, so the inference uses only those).
+# rescored q-values as well. An open search, whose rescored PSMs include enough decoys for PSMs on both sides of FDR:PSM
+# (964 reported and 254 more for the inference on Linux).
 add_test("TOPP_VerSE_16_inference_rescore" ${TOPP_BIN_PATH}/VerSE -test -ini ${DATA_DIR_TOPP}/VerSE_6_fdr.ini
-  -Search:rescore true -Search:FDR:PSM 0.001
+  -Search:rescore true -Search:FDR:PSM 0.002 -Search:precursor:mass_tolerance_lower 100
+  -Search:precursor:mass_tolerance_upper 300 -Search:precursor:mass_tolerance_unit Da
   -in ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_in_spec.mzML
   -database ${DATA_DIR_TOPP}/THIRDPARTY/DatabaseSuitability_database.fasta
   -out_idxml ${TESTS_TEMP_DIR}/VerSE_16_inference_rescore.tmp.idXML)
 set_tests_properties("TOPP_VerSE_16_inference_rescore" PROPERTIES
   PASS_REGULAR_EXPRESSION "Protein inference on [1-9][0-9]* PSMs \\([1-9][0-9]* of them up to FDR:protein_inference_PSM")
+add_test("TOPP_VerSE_16_inference_rescore_info" ${TOPP_BIN_PATH}/FileInfo -test
+  -in ${TESTS_TEMP_DIR}/VerSE_16_inference_rescore.tmp.idXML)
+set_tests_properties("TOPP_VerSE_16_inference_rescore_info" PROPERTIES DEPENDS "TOPP_VerSE_16_inference_rescore"
+  PASS_REGULAR_EXPRESSION "peptide hits: +[1-9]")
 add_test("TOPP_VerSE_16_inference_psms" ${DIFF}
   -in1 ${TESTS_TEMP_DIR}/VerSE_16_inference_looser_info.tmp.tsv
   -in2 ${TESTS_TEMP_DIR}/VerSE_16_inference_fdr_psm_info.tmp.tsv
@@ -7515,6 +7614,32 @@ add_test("TOPP_VerSE_14_same_name" ${CMAKE_COMMAND}
   "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-in;${TESTS_TEMP_DIR}/VerSE_14_x/same.mzML;${TESTS_TEMP_DIR}/VerSE_14_y/same.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_qpx;${TESTS_TEMP_DIR}/VerSE_14_same_name"
   -DEXPECTED_CODE=6 "-DEXPECTED_OUTPUT_REGEX=Duplicate input basename 'same'" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
 set_tests_properties("TOPP_VerSE_14_same_name" PROPERTIES DEPENDS "TOPP_VerSE_14_inputs")
+
+# An output that is the same file as another output or as an input is refused: one name twice, two links to one file, a
+# link to an input, one directory for both Parquet formats, and names that differ in case only where the file system
+# ignores the case (elsewhere they are two files).
+set(_dir ${TESTS_TEMP_DIR}/VerSE_same_output)
+file(COPY ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML DESTINATION ${_dir}/x)
+configure_file(${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML ${_dir}/y/SIMPLESearchEngine_1.mzML COPYONLY)
+file(WRITE ${_dir}/file.idXML "")
+file(CREATE_LINK ${_dir}/file.idXML ${_dir}/link.idXML)
+file(CREATE_LINK ${_dir}/x/SimpleSearchEngine_1.mzML ${_dir}/input.idXML)
+set(_out_name "-out;${_dir}/new.idXML;${_dir}/new.idXML")
+set(_out_link "-out;${_dir}/file.idXML;${_dir}/link.idXML")
+set(_out_input "-out;${_dir}/new.idXML;${_dir}/input.idXML")
+set(_out_directory "-out_qpx;${_dir}/parquet;-out_parquet;${_dir}/parquet")
+set(_out_case "-out;${_dir}/case.idXML;${_dir}/CASE.idXML")
+set(_out_case_umlaut "-out;${_dir}/äöü.idXML;${_dir}/ÄÖÜ.idXML")
+set(_out_case_runs "-out_qpx;${_dir}/qpx")
+foreach(_name name link input directory case case_umlaut case_runs)
+  set(_expected -DEXPECTED_CODE=6 "-DEXPECTED_OUTPUT_REGEX=is the same file or directory as")
+  if(_name MATCHES case AND NOT EXISTS ${_dir}/FILE.idXML)
+    set(_expected -DEXPECTED_CODE=0)
+  endif()
+  add_test(NAME "TOPP_VerSE_same_output_${_name}" COMMAND ${CMAKE_COMMAND}
+    "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-in;${_dir}/x/SimpleSearchEngine_1.mzML;${_dir}/y/SIMPLESearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;${_out_${_name}}"
+    ${_expected} -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
+endforeach()
 # -qpx_extended extends -out_qpx: without it, VerSE refuses the run (exit code 6).
 add_test("TOPP_VerSE_14_qpx_extended_needs_qpx" ${CMAKE_COMMAND}
   "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_14_needs_qpx.tmp.idXML;-qpx_extended"

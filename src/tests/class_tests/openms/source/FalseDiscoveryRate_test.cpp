@@ -884,6 +884,54 @@ START_SECTION([EXTRA] applyBasicPeptideLevel gives scores within 1e-12 of each o
 }
 END_SECTION
 
+START_SECTION((void applyBasicPeptideLevel(std::vector<PeptideRow>& rows, bool higher_score_better) const))
+{
+  // 20 hits of 12 peptides: several per peptide, equal scores, peptides that are target and decoy. The rows get what the hits get
+  for (const bool higher_score_better : {true, false})
+  {
+    for (const char* no_qvalues : {"false", "true"})
+    {
+      for (const char* conservative : {"true", "false"})
+      {
+        PeptideIdentificationList ids;
+        std::vector<FalseDiscoveryRate::PeptideRow> rows;
+        for (Size i = 0; i < 20; ++i)
+        {
+          const std::string sequence = std::string("PEP") + "ACDEFGHILMNQ"[i * 5 % 12] + "K";
+          const bool target = i % 5 != 0;
+          const double score = static_cast<double>((i % 2 == 0 ? i : i % 12) * 7 % 13) * (higher_score_better ? 1.0 : -1.0);
+          PeptideHit hit(score, 1, 2, AASequence::fromString(sequence));
+          hit.setMetaValue("target_decoy", target ? "target" : "decoy");
+          PeptideIdentification id;
+          id.setScoreType("score");
+          id.setHigherScoreBetter(higher_score_better);
+          id.setHits({hit});
+          ids.push_back(id);
+          rows.push_back({sequence, score, target});
+        }
+        FalseDiscoveryRate fdr;
+        Param p = fdr.getParameters();
+        p.setValue("add_decoy_peptides", "true");
+        p.setValue("no_qvalues", no_qvalues);
+        p.setValue("conservative", conservative);
+        fdr.setParameters(p);
+        fdr.applyBasicPeptideLevel(ids);
+        fdr.applyBasicPeptideLevel(rows, higher_score_better);
+        Size different = 0;
+        std::set<double> values;
+        for (Size i = 0; i < rows.size(); ++i)
+        {
+          different += ids[i].getHits()[0].getScore() != rows[i].score;
+          values.insert(rows[i].score);
+        }
+        TEST_EQUAL(different, 0)
+        TEST_EQUAL(values.size() > 1, true)
+      }
+    }
+  }
+}
+END_SECTION
+
 START_SECTION([EXTRA] protein FDR without indistinguishable groups skips the group pass)
 {
   // Inference without group annotation (e.g. for '-protein_quantification strictly_unique_peptides')

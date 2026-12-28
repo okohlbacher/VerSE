@@ -10,6 +10,8 @@ The search engine should discover all injected modifications via delta mass anal
 """
 import random
 
+import pytest
+
 from pyopenms import (
     AASequence,
     FASTAEntry,
@@ -313,7 +315,8 @@ def test_synthetic_modification_discovery():
     assert found_unknown, "Missing delta mass bin for artificial unknown modification (~123.456 Da)"
 
 
-def test_closed_search_baseline():
+@pytest.mark.parametrize("gpu", ["off", "auto"])  # ('auto': the CPU where there is no GPU, with the same hits)
+def test_closed_search_baseline(gpu):
     """Closed search: verify standard search works with in-memory overload."""
     fasta_db = _build_fasta_db()[:1]  # single protein
 
@@ -360,6 +363,8 @@ def test_closed_search_baseline():
     p.setValue("peptide:min_size", 7)
     p.setValue("peptide:max_size", 40)
     p.setValue("peptide:missed_cleavages", 1)
+    assert p.exists("gpu")
+    p.setValue("gpu", gpu)
     algo.setParameters(p)
 
     prot_ids = []
@@ -368,7 +373,7 @@ def test_closed_search_baseline():
 
     ExitCodes = VerSEAlgorithm.VerSEAlgorithm_ExitCodes
     assert ec == ExitCodes.EXECUTION_OK
-    assert pep_ids.size() > 0
+    assert [pep.getHits()[0].getSequence().toString() for pep in pep_ids] == test_seqs
     assert len(prot_ids) == 1
     assert prot_ids[0].getSearchEngine() == "VerSE"
 

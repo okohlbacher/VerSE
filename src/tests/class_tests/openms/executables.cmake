@@ -653,7 +653,10 @@ set(analysis_executables_list
   PeptideProteinResolution_test
   PeakGroup_test
   PScore_test
+  FragmentIndex_build_test
   FragmentIndex_test
+  FragmentIndexLimits_test
+  FragmentIndexQuery_test
   FragmentIonLikelihoodModel_test
   HyperScore_test
   MorpheusScore_test
@@ -667,6 +670,19 @@ set(analysis_executables_list
   QTClusterFinder_test
   ReactionMonitoringTransition_test
   VerSEAlgorithm_test
+  VerSEAlgorithm_threads_test
+  VerSECalibration_test
+  VerSEErrors_test
+  VerSEKernels_test
+  VerSELoading_test
+  VerSEOutput_test
+  VerSEParts_test
+  VerSEPreparation_test
+  VerSEProteins_test
+  VerSERescoring_test
+  VerSEResources_test
+  VerSEScoring_test
+  VerSESearchMatrix_test
   SimpleSearchEngineAlgorithm_test
   SimpleSVM_test
   SpectralDeconvolution_test

@@ -24,6 +24,17 @@ if(DEFINED BUILD_TOPP_TOOLS
 endif()
 
 #------------------------------------------------------------------------------
+# The tests of VerSE beyond those that run everywhere, each lane with a label of its own (ctest -L). Nothing in them is skipped
+# without a word: a test without its GPU fails, one without its data (VERSE_TEST_DATA) is reported as not run.
+# src/tests/verse/gpu-lane.cmake configures, builds and runs the first one.
+option(ENABLE_VERSE_GPU_TESTS "Adds the tests of VerSE that need a GPU (label verse-gpu)" OFF)
+option(ENABLE_VERSE_NIGHTLY_TESTS "Adds the long tests of VerSE, on data in VERSE_TEST_DATA (label verse-nightly)" OFF)
+option(ENABLE_VERSE_RELEASE_TESTS "Adds the tests of VerSE before a release, on data in VERSE_TEST_DATA (label verse-release)" OFF)
+if(ENABLE_VERSE_GPU_TESTS AND NOT WITH_CUDA AND NOT WITH_METAL)
+  message(FATAL_ERROR "ENABLE_VERSE_GPU_TESTS needs a GPU backend: WITH_CUDA or WITH_METAL.")
+endif()
+
+#------------------------------------------------------------------------------
 # we only test if we have no package target
 if("${PACKAGE_TYPE}" STREQUAL "none")
   ## configure the regular class ..
@@ -37,6 +48,9 @@ if("${PACKAGE_TYPE}" STREQUAL "none")
   # TOPP Test project ..
   if(ENABLE_TOPP_TESTING)
     add_subdirectory(topp)
+  endif()
+  if(ENABLE_VERSE_GPU_TESTS OR ENABLE_VERSE_NIGHTLY_TESTS OR ENABLE_VERSE_RELEASE_TESTS)
+    add_subdirectory(verse)
   endif()
 elseif( ENABLE_CLASS_TESTING OR ENABLE_TOPP_TESTING)
   message(WARNING "PACKAGE_TYPE specified along with enabled testing. Tests are only enabled when PACKAGE_TYPE is none. Ignoring tests.")

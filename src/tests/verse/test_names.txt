@@ -1,0 +1,663 @@
+FragmentIndexLimits_test: (the constants that the sources of the devices repeat)
+FragmentIndexLimits_test: (the structs of the Metal shader lie in memory as those of the host)
+FragmentIndexLimits_test: (an entry of the index is read as a peptide of the device)
+FragmentIndexLimits_test: (the keys of the candidates hold their fields and sort as the hits do)
+FragmentIndexLimits_test: (the rank of a query orders hits of equal matches as the CPU does, in 16 bits)
+FragmentIndexLimits_test: (the width of a window in bins: the index takes 56, and no such window reaches over a group)
+FragmentIndexLimits_test: (queries with the same peaks and charges share a list of windows, and only those of the jobs are looked at)
+FragmentIndexLimits_test: (the windows of a spectrum as the device takes them)
+FragmentIndexLimits_test: (the arithmetic of the Metal shader with the bits of doubles is that of doubles)
+FragmentIndexLimits_test: (the entries of the peptide masses without the numbers of their modification sites)
+FragmentIndexLimits_test: (fragments in the last bin of the index and beyond it)
+FragmentIndexLimits_test: (the largest number of candidates asked for takes no memory of its own)
+FragmentIndexLimits_test: (the plans of a search count in 64 bits)
+FragmentIndexQuery_test: (the order of the hits: matches, size of the isotope error, its sign, charge, peptide)
+FragmentIndexQuery_test: (fragment:min_matched_ions 0 - 1 - 4 against candidates with 0 - 3 - 4 matches)
+FragmentIndexQuery_test: (precursor:isotope_error_min and precursor:isotope_error_max: one mass for each charge and isotope error)
+FragmentIndexQuery_test: (the borders of the precursor window to one float)
+FragmentIndexQuery_test: (precursor windows below and above and across the ends of the index)
+FragmentIndexQuery_test: (a peak that is not finite changes no hit)
+FragmentIndexQuery_test: (the peptide-mass mode gives the hits of the fragment index: isotope errors and charges and cuts and long peptides)
+FragmentIndexQuery_test: (a closed search on the thread of an open one that counted in more than a million cells)
+FragmentIndexQuery_test: (querySpectrum() of what cannot be searched: no hit and a message where the caller made a mistake)
+FragmentIndex_build_test: ((EXTRA) the peptides of an index are those of a plain digestion)
+FragmentIndex_build_test: ((EXTRA) cleavage sites at the ends of a protein, and the limits of length and mass, each at its value and one step outside)
+FragmentIndex_build_test: ((EXTRA) variable modifications sit where their specificity says: at a residue, an end of a peptide or of a protein, or a residue at an end)
+FragmentIndex_build_test: ((EXTRA) peptidoforms of equal mass and score are kept in the order of the ids of their modifications, not of the parameter or of addresses)
+FragmentIndex_build_test: ((EXTRA) every build of a database gives the same peptides, fragments, buckets and removed occurrences, with any number of threads)
+FragmentIndex_build_test: ((EXTRA) Peptide-mass mode: the candidates do not depend on how the entries are stored, nor on the number of modifiable residues)
+FragmentIndex_build_test: ((EXTRA) Peptide-mass mode: an index built for some spectra holds the entries that these reach, all of them in an open search)
+FragmentIndex_build_test: ((EXTRA) an index built for spectra that reach no peptide is empty, one for spectra without a precursor is whole)
+FragmentIndex_build_test: ((EXTRA) fragments in any order are sorted as those that build() delivers in m/z bins)
+FragmentIndex_build_test: ((EXTRA) the size estimated for a database, or a part of it, is that of the index)
+FragmentIndex_build_test: ((EXTRA) the candidates of a spectrum are those of a scan of all theoretical ions)
+FragmentIndex_build_test: ((EXTRA) query() with a range of peptides at every place gives the fragments of a scan of the index)
+FragmentIndex_build_test: ((EXTRA) an index without proteins, peptides or fragments, and one of a single peptide or fragment)
+FragmentIndex_build_test: ((EXTRA) a fragment at fragment:min_mz or fragment:max_mz is indexed, one a step outside is not)
+FragmentIndex_gpu_faults_test: ((EXTRA) a search without a fault: the device does every spectrum, in the batches planned, with the hits of the CPU)
+FragmentIndex_gpu_faults_test: ((EXTRA) a device without the memory: 'gpu' 'auto' warns once in a process and searches on the CPU, 'always' is an error with both figures)
+FragmentIndex_gpu_faults_test: ((EXTRA) a batch, a device or the fragment index that fails: the other batches keep the device, which has the hits of the CPU, and the log says what happened)
+FragmentIndex_gpu_faults_test: ((EXTRA) with 'gpu' 'always' a batch that fails twice is an error, and the index searches again afterwards)
+FragmentIndex_gpu_faults_test: ((EXTRA) a batch ends at 2,048 spectra or 65,536 queries, and one more begins the next batch)
+FragmentIndex_gpu_faults_test: ((EXTRA) a spectrum past the 16 bits of a match count or of the windows is left to the CPU, one just within them and the rest of the batch are not)
+FragmentIndex_gpu_faults_test: ((EXTRA) a minimum of 254 matches is searched on the device, one of 255 and more is left to the CPU, or an error with 'gpu' 'always')
+FragmentIndex_gpu_faults_test: ((EXTRA) reasons for no fragment index on the device: the plan names them, and the device counts without one, with the hits of the CPU)
+FragmentIndex_gpu_faults_test: ((EXTRA) the hits do not depend on the threads that prepare the batches, the lanes and the devices)
+FragmentIndex_gpu_faults_test: ((EXTRA) queries of 8 threads whose batches fail in turn: each has the hits of its spectra, and every slot of the device is given back)
+FragmentIndex_gpu_faults_test: ((EXTRA) the first queries of a counter come from 16 threads at once, on an index that fails: no peptide is counted before its record is decoded)
+FragmentIndex_gpu_faults_test: ((EXTRA) every third batch and the fragment index fail together, in searches with other ions, modifications, tolerances, lengths and candidates)
+FragmentIndex_gpu_faults_test: ((EXTRA) an open search: fragments and candidates of more than the device takes at once, and a batch that is too large for it)
+FragmentIndex_gpu_faults_test: ((EXTRA) uploads around the sizes at which they are cut into pieces: no peptide and no residue is lost at a border)
+FragmentIndex_gpu_faults_test: ((EXTRA) the memory that a search takes on the device is within that of its plan, and is given back)
+FragmentIndex_gpu_faults_test: ((EXTRA) two searches that start at the same moment on one device, with the memory for both fragment indexes or for one: the hits of the CPU)
+FragmentIndex_gpu_faults_test: ((EXTRA) CUDA: each fault of the fragment index costs no hit and no spectrum, with the records on the device and without them, and the next index is built)
+FragmentIndex_gpu_faults_test: ((EXTRA) CUDA: a context of the caller, its own or the primary one of the device, and the memory in it stay as they are)
+FragmentIndex_gpu_faults_test: ((EXTRA) Metal: an index whose build on the GPU stops or takes too long is built on the CPU, with the same fragments)
+FragmentIndex_gpu_faults_test: ((EXTRA) Metal: the smaller shapes of the kernels, for a GPU with less threadgroup memory or fewer threads, count the same)
+FragmentIndex_gpu_faults_test: ((EXTRA) Metal: kernels that do not compile are an error of that search alone, not of the later ones)
+FragmentIndex_gpu_faults_test: ((EXTRA) Metal: the pages of an index built on the CPU are read ahead by the GPU, and its memory is given back with it)
+FragmentIndex_gpu_faults_test: ((EXTRA) an allocation that fails in a query on the device or in the set-up of the device: an exception of the query, or a batch for the CPU, never the end of the process)
+FragmentIndex_gpu_test: ((EXTRA) there is a device)
+FragmentIndex_gpu_test: ((EXTRA) an allocation failure in an OpenMP region reaches the caller: of an index on the host beside a device, and of a query on it)
+FragmentIndex_gpu_test: ((EXTRA) querySpectraOnGPU() without fragments: batches of more queries than the device counts at a time, and failed batches, keep the device)
+FragmentIndex_gpu_test: ((EXTRA) querySpectraOnGPU() without fragments, once every device is given up: the fragments are indexed on the host in their place, once for all queries, or the caller decides the parts of the database again if the host cannot hold them)
+FragmentIndex_gpu_test: ((EXTRA) querySpectraOnGPU() without fragments: a batch with a spectrum whose windows do not fit the shared memory, spectra over the edge to one more block per SM and small ones)
+FragmentIndex_gpu_test: ((EXTRA) startGPUContext(): the device is chosen on a thread of its own, as build() would choose it)
+FragmentIndex_gpu_test: ((EXTRA) with a device: Size databaseParts(const std::function<VerSEResources::SearchSize(Size)>& largest_part, size_t memory_whole, size_t memory_parts, size_t& index_memory, size_t* by_total = nullptr, size_t reserve = 0, bool parts_for_index = true) const)
+FragmentIndex_gpu_test: ((EXTRA) const std::string& plan() const: where a search stays on the CPU although there is a device, and why, and 'always' makes each reason an error)
+FragmentIndex_gpu_test: ((EXTRA) build() without fragments sets the device up: with 'gpu' 'always', a setup that fails fails build())
+FragmentIndex_gpu_test: ((EXTRA) build() with 'gpu' 'auto', a device whose setup fails and a host that cannot hold the fragments: the GPU context is given up, and a rebuild tries a device again)
+FragmentIndex_gpu_test: ((EXTRA) void indexFragmentsOnHost(const std::vector<FASTAFile::FASTAEntry>& fasta_entries, const std::function<bool(Size)>& fits))
+FragmentIndex_gpu_test: ((EXTRA) databaseParts() asks the GPU for its memory without choosing a device: the GPU context of a search that then stays on the CPU is still given up)
+FragmentIndex_gpu_test: ((EXTRA) querySpectraOnGPU() without fragments, with the fragment index on the device: the hits of querySpectrum(), also after failed batches and at a tolerance the index does not suit)
+FragmentIndex_gpu_test: ((EXTRA) querySpectraOnGPU() without fragments: a job with more candidates at the cut than it has room for is counted again, an index whose entries do not fit beside the records is built again, and a search for more candidates than the device selects is refused)
+FragmentIndex_gpu_test: ((EXTRA) querySpectraOnGPU() without fragments: the best candidates of a query whose peptides are counted by several jobs)
+FragmentIndex_gpu_test: ((EXTRA) querySpectraOnGPU() that scores the candidates: the best ones and the pool of HyperScore::computeMassAccuracy())
+FragmentIndex_gpu_test: ((EXTRA) querySpectraOnGPU() in an open search: the hits of querySpectrum())
+FragmentIndex_gpu_test: ((EXTRA) a GPU driver that does not answer: build() does not wait for it for ever, and the search goes on on the CPU, or fails with 'gpu' 'always')
+FragmentIndex_gpu_test: ((EXTRA) a GPU that does not end its work: after a time limit the CPU searches, nothing waits for the device again, and no later search takes it)
+FragmentIndex_gpu_test: ((EXTRA) every section above has searched on the device)
+FragmentIndex_test: build()
+FragmentIndex_test: (EXTRA) peptide:enzyme_specificity (full / semi / none)
+FragmentIndex_test: (EXTRA) build() skips peptides containing stop codons or other symbols
+FragmentIndex_test: (EXTRA) build() rejects FASTA entries longer than 65535 residues
+FragmentIndex_test: clear()
+FragmentIndex_test: void querySpectrum(const MSSpectrum& spectrum, SpectrumMatchesTopN& sms)
+FragmentIndex_test: isotope_error
+FragmentIndex_test: tolerance
+FragmentIndex_test: lightweight_fragment_count
+FragmentIndex_test: (EXTRA) z+1 ions match TheoreticalSpectrumGenerator
+FragmentIndex_test: (EXTRA) ions:electron_ions are matched only on request
+FragmentIndex_test: multi_mod_per_site
+FragmentIndex_test: fixed_plus_variable_mods
+FragmentIndex_test: (EXTRA) variable modifications take their slots in the order of their full ids
+FragmentIndex_test: cross_validate_vs_ModifiedPeptideGenerator
+FragmentIndex_test: (pair<size_t, size_t> getPeptidesInMassWindow(float, const pair<float, float>&) const)
+FragmentIndex_test: (asymmetric window compensates precursor calibration offset)
+FragmentIndex_test: (static bool isOpenSearchMode(double, double, bool))
+FragmentIndex_test: (open-mode forces isotope_error iteration to (0,0))
+FragmentIndex_test: (asymmetric closed window interacts with isotope_error iteration)
+FragmentIndex_test: (validation: negative magnitude rejected)
+FragmentIndex_test: (validation: zero-width window rejected)
+FragmentIndex_test: (validation: NaN rejected)
+FragmentIndex_test: (getPeptidesInMassWindow half-open contract)
+FragmentIndex_test: ((EXTRA) getPeptidesInMassWindow(): the mass bins give the range of a search among all entries)
+FragmentIndex_test: (FragmentIndex does not score the peptide at range.second (closed-closed regression guard))
+FragmentIndex_test: (mother enumeration on a small protein)
+FragmentIndex_test: (Peptide-mass mode: is skipped when enzyme_specificity != none)
+FragmentIndex_test: (realizePrefixLength locates the correct sub-peptide length)
+FragmentIndex_test: (realizePrefixLength realizes the whole mother and honors an asymmetric tolerance)
+FragmentIndex_test: (Peptide-mass mode: fragment-index size is smaller than naive SPEC_NONE)
+FragmentIndex_test: (reconstructRealizedSubSequence applies fixed modifications)
+FragmentIndex_test: (peptide-mass index admits a candidate whose sub-peptide matches an observed precursor)
+FragmentIndex_test: (peptide-mass query is safe and correct when a smaller index is queried after a larger one on the same thread)
+FragmentIndex_test: (fragment-index query is deterministic across repeated queries and safe when a smaller index is queried after a larger one on the same thread)
+FragmentIndex_test: (Peptide-mass mode: matches candidates when a fixed N-terminal modification is configured)
+FragmentIndex_test: (Peptide-mass mode: counts the ion series of the configuration, as the fragment index)
+FragmentIndex_test: (SpectrumMatch default-initializes subset_bitmask_ and sigma_delta_ to zero)
+FragmentIndex_test: (reconstructModifiedSequence of a mother returns its residues)
+FragmentIndex_test: (computeSigmaDeltaSet_ returns sorted distinct values for typical config)
+FragmentIndex_test: (computeSigmaDeltaSet_ honors include_prot_nterm_mods flag)
+FragmentIndex_test: (updateMembers_ populates the three sigma_delta sets)
+FragmentIndex_test: (reconstructRealizedSubSequence applies mods from subset_bitmask)
+FragmentIndex_test: (peptide-mass query returns candidate with subset_bitmask for variable-mod spectrum)
+FragmentIndex_test: (Peptide-mass mode: emits one SpectrumMatch per valid subset at the same Σ (emit-both))
+FragmentIndex_test: (Peptide-mass mode: subset enumeration rejects position conflicts)
+FragmentIndex_test: (Peptide-mass mode: respects max_variable_mods_per_peptide cap in subset enumeration)
+FragmentIndex_test: (Peptide-mass mode: handles identical-delta variable mods without collapsing subsets)
+FragmentIndex_test: (peptide-mass query admits PROTEIN_N_TERM variable mod only for anchor-0 mothers)
+FragmentIndex_test: (peptide-mass query admits PROTEIN_C_TERM variable mod only for anchor-end mothers)
+FragmentIndex_test: (peptide-mass query-path rejects position-conflicting subsets)
+FragmentIndex_test: (mother generation rejects ambiguous residue spans (X/B/Z))
+FragmentIndex_test: (mother generation rejects spans with a stop codon)
+FragmentIndex_test: (mother generation truncates Single-N mother to unambiguous prefix on X/B/Z)
+FragmentIndex_test: (mother generation starts the mothers after an X/B/Z at the following position)
+FragmentIndex_test: (Peptide-mass mode: realizes a whole mother)
+FragmentIndex_test: ((EXTRA) Peptide-mass mode: finds the candidates of the fragment index, with the same numbers of matched fragments)
+FragmentIndex_test: ((EXTRA) Peptide-mass mode: keeps the candidates of the fragment index at the scoring:max_candidates_per_spectrum cut)
+FragmentIndex_test: ((EXTRA) Peptide-mass mode: grouping the hits count by count up to the cut keeps the candidates of grouping them all)
+FragmentIndex_test: (peptide-mass query honors multi-charge precursor when charge is unset)
+FragmentIndex_test: ((EXTRA) rebuilding replaces the previous peptide and fragment buffers)
+FragmentIndex_test: ((EXTRA) initial methionine clipping preserves coordinates and digestion limits)
+FragmentIndex_test: ((EXTRA) clipped methionine peptides retain protein N - terminal variable modifications)
+FragmentIndex_test: ((EXTRA) Peptide-mass mode: recognizes the mature protein N - terminus after initial methionine loss)
+FragmentIndex_test: (EXTRA) sortPeptides_() leaves exactly the order of std::sort
+FragmentIndex_test: ((EXTRA) optional peptidoform deduplication preserves modification sites and terminal contexts)
+FragmentIndex_test: ((EXTRA) peptidoform deduplication keeps the first entry of every rendered peptidoform)
+FragmentIndex_test: ((EXTRA) a database in parts gives the entries of the whole one, also of peptidoforms rendered alike with other masses)
+FragmentIndex_test: ((EXTRA) peptidoform deduplication keeps the first entry of every peptidoform also in long runs of site isomers)
+FragmentIndex_test: ((EXTRA) build() - an allocation failure in an OpenMP region reaches the caller)
+FragmentIndex_test: ((EXTRA) peptide:deduplicate collapses the repeated spans with many subsets of modification slots only)
+FragmentIndex_test: ((EXTRA) peptide:deduplicate collapses a repeated span with at least as many subsets of modification slots as set)
+FragmentIndex_test: ((EXTRA) peptide:deduplicate reports the entries of the collapsed spans to searched_spectra, also where slots exclude each other)
+FragmentIndex_test: ((EXTRA) a span with a modified form in the peptide mass range is indexed)
+FragmentIndex_test: ((EXTRA) peptide:deduplicate gives the storage of many removed entries back)
+FragmentIndex_test: ((EXTRA) a peptide whose mass rounds to peptide:max_mass is indexed, also with peptide:deduplicate)
+FragmentIndex_test: ((EXTRA) several threads sort the peptides as one does, also inside a parallel region)
+FragmentIndex_test: (static void checkFixedModifications(const StringList& fixed_modifications))
+FragmentIndex_test: ((EXTRA) variable modification enumeration: subsets up to variable_max_per_peptide, at most 31 sites)
+FragmentIndex_test: ((EXTRA) the default isotope error range covers precursors selected at the first and second 13C peak)
+FragmentIndex_test: (static StringList shadowedVariableTerminalModifications(const StringList& fixed_modifications, const StringList& variable_modifications))
+FragmentIndex_test: (static StringList shadowedVariableResidueModifications(const StringList& fixed_modifications, const StringList& variable_modifications))
+FragmentIndex_test: (void getProteinOccurrences(Size peptide_idx, const std::vector<FASTAFile::FASTAEntry>& fasta_entries, std::vector<std::pair<UInt32, UInt32>>& occurrences) const)
+FragmentIndex_test: ((EXTRA) buildAgain() gives the index of build() from the peptides that keepPeptides() took out of it)
+FragmentIndex_test: (bool hasProteinOccurrences(const std::vector<FASTAFile::FASTAEntry>& fasta_entries) const)
+FragmentIndex_test: (void build(const std::vector<FASTAFile::FASTAEntry>& fasta_entries, const std::function<const MSExperiment*(Size)>& searched_spectra, const Tolerances* reach = nullptr))
+FragmentIndex_test: ((EXTRA) the indexed precursor mass of every entry is the mass of its reconstructed sequence)
+FragmentIndex_test: ((EXTRA) a residue-specific terminal variable modification is found and reconstructed as a terminal modification)
+FragmentIndex_test: ((EXTRA) Peptide-mass mode: enumerates nonempty modification subsets whose mass shifts cancel)
+FragmentIndex_test: ((EXTRA) query() matches the fragments on the bounds of a tolerance window, for every bucket layout)
+FragmentIndex_test: ((EXTRA) querySpectrum() counts more than 255 matches of a candidate)
+FragmentIndex_test: ((EXTRA) fragments on bucket boundaries are matched by query() and querySpectrum() exactly within the tolerance window)
+FragmentIndex_test: ((EXTRA) a residue-specific terminal variable modification applies to a residue with a fixed modification)
+FragmentIndex_test: ((EXTRA) Peptide-mass mode: expands a hit into the modification subsets within variable_max_per_peptide only)
+FragmentIndex_test: ((EXTRA) Peptide-mass mode: realizes modification subsets whose total shift is large)
+FragmentIndex_test: ((EXTRA) residue-specific terminal modifications occupy the terminus, on peptide and protein termini)
+FragmentIndex_test: (static void checkSearchParameters(const Param& param, const std::string& name_prefix = ""))
+FragmentIndex_test: (static void restrictSearchParameters(Param& param))
+FragmentIndex_test: (static void checkSharedParameters(const Param& defaults, const std::vector<std::string>& not_shared))
+FragmentIndex_test: (static void precursorCharges(const Precursor& precursor, int min_charge, int max_charge, std::vector<uint16_t>& charges))
+FragmentIndex_test: ((EXTRA) querySpectrum() at tolerances of the query: the hits of an index with these parameters)
+FragmentIndex_test: ((EXTRA) querySpectrum(): the charge range applies to recorded charges, peptide:motif filters the candidates)
+FragmentIndex_test: ((EXTRA) mass routing preserves isotope windows at partition boundaries and modification order)
+FragmentIndex_test: ((EXTRA) startGPUContext() with 'gpu' 'off': no thread, and the fragments are indexed)
+FragmentIndex_test: (Size databaseParts(const std::function<VerSEResources::SearchSize(Size)>& largest_part, size_t memory_whole, size_t memory_parts, size_t& index_memory, size_t* by_total = nullptr, size_t reserve = 0, bool parts_for_index = true) const)
+FragmentIndex_test: ((EXTRA) the sort of the fragments ends early if the search has ended, and gives their order again otherwise)
+FragmentIndex_test: ((EXTRA) an open search without a GPU is one on the CPU from the start)
+FragmentIndex_test: (VerSEResources::SearchSize estimateSize(const std::vector<FASTAFile::FASTAEntry>& db, Size first, Size last, const MSExperiment* spectra))
+VerSEAlgorithm_test: VerSEAlgorithm()
+VerSEAlgorithm_test: ~VerSEAlgorithm()
+VerSEAlgorithm_test: ((EXTRA) annotatePeptideQValues: the names registered, and the same results on one thread as on several)
+VerSEAlgorithm_test: ((EXTRA) default mass tolerances)
+VerSEAlgorithm_test: ((EXTRA) PercolatorTraining defaults: CalcMass off, as the tool default of rescoring:calc_mass_feature)
+VerSEAlgorithm_test: ((EXTRA) resolveDecoyStrategy_ / buildDecoyAugmentedDB_: auto/generate/ignore)
+VerSEAlgorithm_test: (static Size removeDuplicateProteins(std::vector<FASTAFile::FASTAEntry>& db, const std::string& source))
+VerSEAlgorithm_test: ((EXTRA) Synthetic modification discovery - open search)
+VerSEAlgorithm_test: ((EXTRA) FDR-filtered modification discovery)
+VerSEAlgorithm_test: ((EXTRA) Closed search baseline)
+VerSEAlgorithm_test: ((EXTRA) chimeric:enabled identifies a co-isolated precursor in what the best hit leaves of the spectrum)
+VerSEAlgorithm_test: ((EXTRA) residualSpectrum_ leaves out the claimed peaks and keeps the data arrays aligned)
+VerSEAlgorithm_test: ((EXTRA) Closed search with c/z ions toggled - ETD-style fragmentation)
+VerSEAlgorithm_test: ((EXTRA) Closed search with c/z+1 ions - ETD fragmentation)
+VerSEAlgorithm_test: ((EXTRA) ions:by_activation scores electron-activated spectra with c/z+1 ions)
+VerSEAlgorithm_test: ((EXTRA) ions:by_activation selects the candidates of other spectra with their ion series alone)
+VerSEAlgorithm_test: ((EXTRA) ions:by_activation leaves a prepared context unchanged)
+VerSEAlgorithm_test: ((EXTRA) ions:by_activation gives each file of a multi-file search the results it gets alone)
+VerSEAlgorithm_test: ((EXTRA) ions:by_activation rebuilds the index of a single file with the peptides its spectra reach)
+VerSEAlgorithm_test: ((EXTRA) Ion mobility annotation)
+VerSEAlgorithm_test: ((EXTRA) FAIMS compensation voltage annotation)
+VerSEAlgorithm_test: ((EXTRA) Edge cases - empty inputs)
+VerSEAlgorithm_test: ((EXTRA) Stop codons in the database: a trailing one is removed, an inner one does not abort the search)
+VerSEAlgorithm_test: (ExitCodes search(const std::string &, const std::string &, std::vector<ProteinIdentification> &, PeptideIdentificationList &) const)
+VerSEAlgorithm_test: ((EXTRA) file-based single-file search retains decoys when protein FDR is OFF)
+VerSEAlgorithm_test: ((EXTRA) in-memory search applies PSM-level FDR only, never protein FDR)
+VerSEAlgorithm_test: ((EXTRA) in-memory search retains decoys after PSM-level FDR filtering)
+VerSEAlgorithm_test: (SearchResult searchWithModificationAnalysis(const std::string &, const std::string &, const std::string &) const)
+VerSEAlgorithm_test: (void setKeepPreFdrPsms(bool keep))
+VerSEAlgorithm_test: ((EXTRA) prepareContext + context-based search produces same IDs as single-shot search)
+VerSEAlgorithm_test: (MultiFileSearchResult searchWithModificationAnalysis(const std::vector<std::string>&, const std::vector<FASTAFile::FASTAEntry>&, const std::vector<std::string>&, const std::string&, bool) const)
+VerSEAlgorithm_test: (MultiFileSearchResult searchWithModificationAnalysis(const std::vector<std::string>&, const std::string&, const std::vector<std::string>&, const std::string&, bool) const)
+VerSEAlgorithm_test: ((EXTRA) PSM annotations - matched ion counts, longest run, fragment annotations)
+VerSEAlgorithm_test: ((EXTRA) local fragment evidence - density, ambiguity, charge and tolerance)
+VerSEAlgorithm_test: ((EXTRA) local fragment evidence on the ions of the scored charges of an annotation spectrum)
+VerSEAlgorithm_test: ((EXTRA) calibration in a multi-file search: each file gets the results it gets alone, next to files with other mass errors and after one with too few PSMs)
+VerSEAlgorithm_test: ((EXTRA) a multi-file search planned as one part by the total memory of the GPU is planned again by its free memory if that does not hold the index)
+VerSEAlgorithm_test: ((EXTRA) the decoys of a search of several files are made once, for an empty database as well)
+VerSEAlgorithm_test: ((EXTRA) a search that would take longer in parts of the database is planned with the whole database instead)
+VerSEAlgorithm_test: ((EXTRA) the spectra of a GPU batch are scored when the device has counted it, and those of a batch that fails are searched on the CPU: the PSMs of a search on the CPU)
+VerSEAlgorithm_test: ((EXTRA) a search of several files on a device without a fragment index indexes the fragments on the host beside it, and its cores search spectra as well: the PSMs of a search on the CPU)
+VerSEAlgorithm_test: ((EXTRA) a search of several files that starts again: the files whose results the consumer has keep their calibration, and it does not get them again)
+VerSEAlgorithm_test: ((EXTRA) a search that loses the GPU: the fragments are indexed on the host in its place, or the parts of the database are decided again for the CPU, with the PSMs of a search on the CPU)
+VerSEAlgorithm_test: ((EXTRA) calibration preserves asymmetric bias - normal case)
+VerSEAlgorithm_test: ((EXTRA) an open search says once that it is not calibrated, with the whole database and with parts of it)
+VerSEAlgorithm_test: ((EXTRA) the report of a calibration leaves the number format of the log as it was)
+VerSEAlgorithm_test: ((EXTRA) calibration windows are median +/- k sigma of the errors, within the floor and the configured tolerance)
+VerSEAlgorithm_test: ((EXTRA) calibration pass windows: at least 20 ppm@ in Da twice the configured window, up to 0.5 Da)
+VerSEAlgorithm_test: ((EXTRA) calibration with a precursor window above 500 ppm or 0.5 Da: the search of a single run stays a closed one, on all peptides)
+VerSEAlgorithm_test: ((EXTRA) MzRecalibration_::fit models the error per RT chunk, the median or a line in m/z, and correct() removes it)
+VerSEAlgorithm_test: ((EXTRA) MzRecalibration_::fit with 'curve' follows a fragment error that bends with m/z, among random matches)
+VerSEAlgorithm_test: ((EXTRA) calibration:recalibrate 'curve' corrects the measured peaks once and searches the spectra made from them again)
+VerSEAlgorithm_test: ((EXTRA) calibration:recalibrate corrects the precursor m/z and the fragment peaks in place, reports the observed m/z and records the models)
+VerSEAlgorithm_test: ((EXTRA) calibration:recalibrate offset in Da finds highly charged precursors in the index of a single run)
+VerSEAlgorithm_test: ((EXTRA) calibration:recalibrate corrects the co-isolated precursors by the precursor model, keeping their observed m/z)
+VerSEAlgorithm_test: ((EXTRA) calibration:recalibrate offset: the constant error of a spectrum is taken once, and every peak gets the m/z of correct())
+VerSEAlgorithm_test: ((EXTRA) calibration:recalibrate corrects the peak lists of the ion priors as the spectra, by an offset, a line and a curve)
+VerSEAlgorithm_test: ((EXTRA) MzRecalibration_::curveDistance, the convergence measure of the 'curve' calibration passes)
+VerSEAlgorithm_test: ((EXTRA) calibration:recalibrate curve corrects a charge-reduced peak in place at the m/z it was measured at)
+VerSEAlgorithm_test: ((EXTRA) calibration scores candidates with the configured ion series)
+VerSEAlgorithm_test: ((EXTRA) OpenSearchModificationAnalysis received post-calibration tolerance)
+VerSEAlgorithm_test: ((EXTRA) calibration extreme-bias path preserves user bounds)
+VerSEAlgorithm_test: ((EXTRA) collectRunStatistics_: the MS2 spectra recorded as profile spectra and those of a precursor charge outside precursor:min_charge..max_charge)
+VerSEAlgorithm_test: ((EXTRA) readOptions_: the peaks are read of the spectra that are searched)
+VerSEAlgorithm_test: ((EXTRA) rescore_reuse joint: a file rescored after all searches keeps the spectra counts of its search)
+VerSEAlgorithm_test: (void setParameterNamePrefix(const std::string& prefix))
+VerSEAlgorithm_test: ((EXTRA) collectRunStatistics_: signed mass errors of the target PSMs, of the precursor corrected by the isotope error)
+VerSEAlgorithm_test: (static std::string renderTotalTime(const SharedSearchStats& sh))
+VerSEAlgorithm_test: ((EXTRA) computeModMatchTolerance_ returns min(lower, upper))
+VerSEAlgorithm_test: ((EXTRA) preprocessSpectra_ never aborts@ gates deisotoping on the Deisotoper limit (OpenMS#9619))
+VerSEAlgorithm_test: ((EXTRA) an allocation failure in an OpenMP region reaches the caller)
+VerSEAlgorithm_test: ((EXTRA) deisotoping keeps a fragment ion that has a small peak one isotope spacing below it)
+VerSEAlgorithm_test: ((EXTRA) fragment:deisotope_* settings: two-peak envelopes, summed intensity, charges up to the precursor charge)
+VerSEAlgorithm_test: ((EXTRA) peptidoform deduplication preserves protein evidence and candidate statistics across chunks)
+VerSEAlgorithm_test: ((EXTRA) fragment:min_matched_ions counts the ions of the scoring, not only those of the fragment index)
+VerSEAlgorithm_test: ((EXTRA) every hit gets its own delta score and z-score, not those of the best hit of its spectrum)
+VerSEAlgorithm_test: ((EXTRA) the same peptide with I instead of L is no competitor of the best hit)
+VerSEAlgorithm_test: ((EXTRA) a candidate that fragment:min_matched_ions drops is in its pool, but not its best or runner-up)
+VerSEAlgorithm_test: ((EXTRA) peptidoform deduplication keeps separate charge and isotope hypotheses)
+VerSEAlgorithm_test: ((EXTRA) scoring:fragment_charges scores multiply charged fragments of spectra that are not deisotoped)
+VerSEAlgorithm_test: ((EXTRA) raw retrieval recovers a candidate removed by scoring peak selection)
+VerSEAlgorithm_test: ((EXTRA) filterLocalPeaks_ keeps the most intense peaks of each window by counted ranks or by selection, and hands the unfiltered peaks over)
+VerSEAlgorithm_test: ((EXTRA) high resolution local filtering preserves short final windows and aligned peak data)
+VerSEAlgorithm_test: ((EXTRA) auto peak retention (peaks:keep_n=0) is resolution-aware)
+VerSEAlgorithm_test: ((EXTRA) fragment:deisotope parameter + validation (OpenMS#9619))
+VerSEAlgorithm_test: ((EXTRA) preprocessSpectra_ removes only peaks without intensity, so results do not depend on the intensity scale)
+VerSEAlgorithm_test: ((EXTRA) VerSE searches initial methionine loss by default in single and chunked multi - file searches)
+VerSEAlgorithm_test: ((EXTRA) generated decoys preserve initial methionine when clipping is enabled)
+VerSEAlgorithm_test: ((EXTRA) report:isotope_error_convention: isotope_error is reported as observed minus theoretical)
+VerSEAlgorithm_test: ((EXTRA) scoring:method=mass_accuracy agrees with HyperScore for exact matches and discounts shifted ones in every search path)
+VerSEAlgorithm_test: ((EXTRA) self-trained ion priors annotate every hit without changing the native search)
+VerSEAlgorithm_test: ((EXTRA) fixed terminal modifications that apply to some peptides only are rejected with the parameters)
+VerSEAlgorithm_test: ((EXTRA) decoys=auto warns when the supplied decoys do not start with M as often as the targets)
+VerSEAlgorithm_test: ((EXTRA) rescoring:terminal_features is off for every search of a context whose decoys rarely start with M)
+VerSEAlgorithm_test: ((EXTRA) mass accuracy scoring retains its kernel during calibration)
+VerSEAlgorithm_test: (void annotatePsmQValues(PeptideIdentificationList& peptide_ids) const)
+VerSEAlgorithm_test: ((EXTRA) annotatePsmQValues without a decoy PSM gives the conservative q-value 1/T, which FDR:PSM does not lift)
+VerSEAlgorithm_test: (static void tdcQValues_(PeptideIdentificationList& peptide_ids))
+VerSEAlgorithm_test: (static bool annotatePeptideQValues(PeptideIdentificationList& peptide_ids, Size* target_peptides_1pct = nullptr))
+VerSEAlgorithm_test: (static PercolatorRescoring rescoreWithPercolator(std::vector<ProteinIdentification>& protein_ids, PeptideIdentificationList& peptide_ids, int threads))
+VerSEAlgorithm_test: (bool applyDeferredPsmFDR(const std::vector<ProteinIdentification>& protein_ids, PeptideIdentificationList& peptide_ids, bool rescored, double psm_fdr, PeptideIdentificationList* inference_only_psms = nullptr) const)
+VerSEAlgorithm_test: ((EXTRA) rescore: the searches rescore every run with Percolator before the FDR filters, by default)
+VerSEAlgorithm_test: ((EXTRA) the results of a run with many spectra per thread do not depend on the order in which they are searched)
+VerSEAlgorithm_test: ((EXTRA) rescoring:top_hits: Percolator rescores the top hits of each spectrum, independently of report:top_hits)
+VerSEAlgorithm_test: (MergedResult mergeFileResults(MultiFileSearchResult& result, const StringList& in_spectra_files, bool remove_decoys = true) const)
+VerSEAlgorithm_test: ((EXTRA) mergeFileResults keeps files apart that share a basename)
+VerSEAlgorithm_test: ((EXTRA) PSM q-values are (decoys + 1) / targets whether Percolator scored the PSMs or not, and a file without a PSM at FDR:PSM is named)
+VerSEAlgorithm_test: ((EXTRA) a file too small for its own Percolator model gets the scores of a model of the other files, and mergeFileResults ranks the proteins by PEP)
+VerSEAlgorithm_test: ((EXTRA) bestRescoredHitFirst_: of hits tied under the new score, the one Percolator scored best)
+VerSEAlgorithm_test: ((EXTRA) a file rescored with the other files gets the tolerance estimates and modification analysis of its new PSMs)
+VerSEAlgorithm_test: ((EXTRA) a file whose own Percolator model is rejected by the sanity check gets the model of the other files)
+VerSEAlgorithm_test: ((EXTRA) files all too small for their own Percolator model are rescored together)
+VerSEAlgorithm_test: (static std::vector<Size> transferSample_(const PeptideIdentificationList& ids, Size max_psms, Size hits_per_spectrum))
+VerSEAlgorithm_test: ((EXTRA) with a training cap, a multi-file search keeps only the PSMs the transferred model may train on, and the transfer is the same as with all)
+VerSEAlgorithm_test: ((EXTRA) the files of a multi-file search get their meta value names in file order: the idXML files and the names of a search on 16 threads are those of 8 threads, which searches one file after the other)
+VerSEAlgorithm_test: ((EXTRA) percolator:max_train_psms caps the PSMs Percolator trains on, and every PSM is scored)
+VerSEAlgorithm_test: ((EXTRA) mergeFileResults gives the files their PSMs back if the pooled evaluation fails)
+VerSEAlgorithm_test: ((EXTRA) the parts of the files of the pooled result: an input given twice, and a protein FDR that no protein passes)
+VerSEAlgorithm_test: ((EXTRA) mergeFileResults skips failed files)
+VerSEAlgorithm_test: ((EXTRA) mergeFileResults rejects input files that are not those of the search)
+VerSEAlgorithm_test: ((EXTRA) mergeFileResults of a single file keeps the run of the file)
+VerSEAlgorithm_test: ((EXTRA) poolSearchedFiles_ gives the runs one search engine also when no file has a PSM left)
+VerSEAlgorithm_test: ((EXTRA) poolSearchedFiles_ pools files that the calibration gave different tolerances)
+VerSEAlgorithm_test: ((EXTRA) mergeFileResults and the pooled aggregate give each PSM the input position of its file, also after a failed file)
+VerSEAlgorithm_test: ((EXTRA) mergeFileResults without decoys infers proteins but applies no protein FDR)
+VerSEAlgorithm_test: ((EXTRA) mergeFileResults keeps decoys when asked)
+VerSEAlgorithm_test: (static bool applyCompleteSetProteinFDR(std::vector<ProteinIdentification>& protein_ids, PeptideIdentificationList& peptide_ids, const std::string& decoy_string, bool decoy_is_prefix, double protein_fdr, bool remove_decoys, const PeptideIdentificationList& inference_only_psms))
+VerSEAlgorithm_test: (static std::string inferProteins(std::vector<ProteinIdentification>& protein_ids, const PeptideIdentificationList& peptide_ids, const PeptideIdentificationList& inference_only_psms = PeptideIdentificationList()))
+VerSEAlgorithm_test: ((EXTRA) applyCompleteSetProteinFDR infers the proteins on the reported and the inference-only PSMs, by PEP or search engine score)
+VerSEAlgorithm_test: ((EXTRA) applyCompleteSetProteinFDR filters the protein groups at their own q-values and removes the PSMs of failed proteins)
+VerSEAlgorithm_test: (static void splitMergedPsms(MergedResult& merged, MultiFileSearchResult& result))
+VerSEAlgorithm_test: (static void removeUnreportedProteins(std::vector<ProteinIdentification>& protein_ids, const PeptideIdentificationList& peptide_ids, const PeptideIdentificationList& also_referencing = PeptideIdentificationList()))
+VerSEAlgorithm_test: ((EXTRA) inferProteins scores a pooled set of which Percolator rescored only some files by the search engine score)
+VerSEAlgorithm_test: ((EXTRA) FDR:protein_inference_PSM: the protein inference of the searches uses the PSMs up to it, the reported PSMs stay those of FDR:PSM)
+VerSEAlgorithm_test: ((EXTRA) mergeFileResults infers the proteins with the inference-only PSMs of the files)
+VerSEAlgorithm_test: ((EXTRA) the multi-file search reports one outer progress step per file)
+VerSEAlgorithm_test: ((EXTRA) self-trained ion priors write zero features without enough confident PSMs in either half, and nothing in target-only searches)
+VerSEAlgorithm_test: ((EXTRA) self-trained ion priors are cross-fitted: the features of a PSM do not depend on its own half of the spectra)
+VerSEAlgorithm_test: ((EXTRA) closed multi-file mass partitions reproduce unpartitioned peptides with duplicate proteins)
+VerSEAlgorithm_test: ((EXTRA) self-trained ion priors are learned per file and agree between the single-file, chunked and multi-file searches)
+VerSEAlgorithm_test: ((EXTRA) protein mapping from the fragment index writes what PeptideIndexing writes)
+VerSEAlgorithm_test: ((EXTRA) protein mapping of databases with long runs of X writes what PeptideIndexing writes)
+VerSEAlgorithm_test: ((EXTRA) protein mapping from the fragment index leaves PeptideIndexing what it cannot reproduce)
+VerSEAlgorithm_test: ((EXTRA) peptide:protein_mapping index and PeptideIndexing give the same search results)
+VerSEAlgorithm_test: ((EXTRA) resolveDecoyStrategy_ detects the decoy marker of a database as DecoyHelper does)
+VerSEAlgorithm_test: ((EXTRA) buildDecoyAugmentedDB_: targets and generated decoys in the order of the shuffle with a fixed seed)
+VerSEAlgorithm_test: ((EXTRA) fragment:mass_tolerance must be finite and positive for every scoring method)
+VerSEAlgorithm_test: ((EXTRA) every variable modification that a fixed one excludes is reported)
+VerSEAlgorithm_test: ((EXTRA) an exception after the calibration pass leaves the tolerances and the progress display as they were)
+VerSEAlgorithm_test: ((EXTRA) several files searched against a database in parts get the results of the whole database, in input order, also in groups of files)
+VerSEAlgorithm_test: ((EXTRA) rescore_reuse:max_train draws its training spectra at random from the whole run)
+VerSEAlgorithm_test: ((EXTRA) decoy_method keep_termini: the DecoyDatabase construction gives one decoy per target candidate in every subclass)
+VerSEAlgorithm_test: ((EXTRA) decoy_method keep_termini: every enzyme, the decoys have the cleavage sites of their targets)
+VerSEAlgorithm_test: ((EXTRA) decoy_method keep_termini with Chymotrypsin: F, Y, W, L before P stay in place)
+VerSEAlgorithm_test: ((EXTRA) AnnotatedHit_::hasBetterScore orders equal scores as develop, with modifications by id)
+VerSEAlgorithm_test: ((EXTRA) of a peptide that fits a spectrum at several isotope errors, Percolator gets the hit closest to 0 only)
+VerSEAlgorithm_test: ((EXTRA) a peptide that fits a spectrum at several isotope errors is reported at the one closest to 0, whatever searches)
+VerSEAlgorithm_test: (static void stratumQValues(PeptideIdentificationList& peptide_ids))
+VerSEAlgorithm_test: ((EXTRA) IdXMLFile::store() writes the same bytes with any number of threads, also the same partial file)
+VerSEAlgorithm_test: (static FilesInFlight VerSEResources::filesInFlight(Size files, Size threads))
+VerSEAlgorithm_test: (static bool VerSEResources::hostIndexPays(double seconds_left, size_t num_fragments, Size threads))
+VerSEAlgorithm_test: (static void VerSEResources::requireMemory(size_t bytes, const std::string& what, const std::string& advice))
+VerSEAlgorithm_test: (static bool VerSEResources::lowMemoryPays(const SearchSize& size, bool calibrated))
+VerSEAlgorithm_test: (static std::vector<size_t> VerSEResources::estimateSpectra(const std::vector<std::string>& files, const MSExperiment& first))
+VerSEAlgorithm_test: (static size_t VerSEResources::spectraBound(const std::vector<std::string>& files, Size most))
+VerSEAlgorithm_test: (static bool VerSEResources::peptidesKept(size_t peptides, size_t file, Size files, size_t room, Size parts, bool calibrated, bool on_gpu))
+VerSEAlgorithm_test: (static Size VerSEResources::databaseParts(const std::function<SearchSize(Size)>& largest_part, size_t memory_whole, size_t memory_parts, bool without_fragments, const std::function<bool(const SearchSize&)>& fits_gpu, bool gpu_only = false, bool gpu_index_in_memory = false, size_t reserve = 0, const std::function<bool(const SearchSize&)>& fits_gpu_index = {}))
+VerSEAlgorithm_test: ((EXTRA) loadSpectra(): the centroids of an mzPeak spectrum that is stored as profile and centroids)
+VerSEAlgorithm_test: ((EXTRA) OmpRootThread: a job logs the line that the job before it on the same thread logged, too)
+VerSEAlgorithm_test: ((EXTRA) the helper threads of the consumer come on top of the search threads on the GPU hand-over, else as without it)
+VerSEAlgorithm_threads_test: ((EXTRA) a file has the results of its own search with any number of files beside it and of threads, and is taken in file order)
+VerSEAlgorithm_threads_test: ((EXTRA) a file that cannot be read: the search says so, and the files before it have been taken with their results)
+VerSEAlgorithm_threads_test: ((EXTRA) every file has the exit code of its search, and the whole search the first one that is not OK)
+VerSEAlgorithm_threads_test: ((EXTRA) no more files are in flight than planned)
+VerSEAlgorithm_threads_test: ((EXTRA) searches that start, fail and end in quick succession neither hang nor change a result)
+VerSEAlgorithm_threads_test: ((EXTRA) of the errors of a parallel loop the one of the first spectrum reaches the caller)
+VerSEAlgorithm_threads_test: ((EXTRA) copies of an algorithm search and plan at the same time as on their own)
+VerSEAlgorithm_threads_test: ((EXTRA) files with the same peptides share one protein mapping cache and get the same proteins)
+VerSECalibration_test: ((EXTRA) a calibration needs calibration:min_psms PSMs, and without them the search has the configured tolerances)
+VerSECalibration_test: ((EXTRA) calibration:recalibrate curve: if the sample of the first pass has too few PSMs, the pass is done with all spectra)
+VerSECalibration_test: ((EXTRA) a calibration with the database in 3 or 8 parts measures the errors of the whole one, and the search gives its PSMs)
+VerSECalibration_test: ((EXTRA) with more than 8 parts, a curve or low_memory the calibration takes proteins from all of the database, as many as a part has)
+VerSECalibration_test: ((EXTRA) files that are searched next to each other are calibrated once each, with their own errors)
+VerSECalibration_test: ((EXTRA) the peak lists of the ion priors get the corrected m/z, of an offset as of a curve)
+VerSECalibration_test: ((EXTRA) the median and the spread of the errors are those of the sorted values)
+VerSECalibration_test: ((EXTRA) MzRecalibration_::fit finds an exact line and cubic again, and gives finite errors for points that determine none)
+VerSECalibration_test: ((EXTRA) errors that a calibration cannot describe, or that the configured windows cut, give a warning)
+VerSECalibration_test: ((EXTRA) chimeric:enabled: co-isolated precursors that give a PSM, and those that do not)
+VerSEErrors_test: ((EXTRA) parameters and calls that are refused, with the reason)
+VerSEErrors_test: ((EXTRA) 'gpu' 'always' is refused where no GPU searches, with the reason)
+VerSEErrors_test: ((EXTRA) warnings, once each)
+VerSEErrors_test: ((EXTRA) the run summary says that the indexed fragments are those of the GPU only after a search on the GPU)
+VerSEErrors_test: ((EXTRA) a failed allocation in a parallel loop of a search reaches the caller)
+VerSEKernels_test: ((EXTRA) K-WIN: the windows of a query)
+VerSEKernels_test: ((EXTRA) K-COUNT: the matches of the fragments)
+VerSEKernels_test: ((EXTRA) K-FRAG: the fragments of a peptide)
+VerSEKernels_test: ((EXTRA) K-FRAG-07: more variable modifications than the device takes)
+VerSEKernels_test: ((EXTRA) K-SEL: the best candidates of a query)
+VerSEKernels_test: ((EXTRA) K-INDEX: the fragment index on the device)
+VerSEKernels_test: ((EXTRA) K-OPEN: the open search)
+VerSEKernels_test: ((EXTRA) K-SCORE: candidates scored on the device give the PSMs of the CPU, and those it cannot score are left to the CPU)
+VerSELoading_test: ((EXTRA) a FASTA file read in pieces by several threads gives the entries of FASTAFile)
+VerSELoading_test: ((EXTRA) an mzML file read in pieces by several threads gives the spectra of MzMLFile)
+VerSELoading_test: ((EXTRA) spectra that are not in the order of their retention times are put into it, equal ones as in the file)
+VerSELoading_test: ((EXTRA) the peaks of the first, a middle and the last spectrum are put into the order of m/z, by several readers at a time)
+VerSELoading_test: ((EXTRA) a run as mzPeak file gives the spectra and hits of the mzML file)
+VerSELoading_test: ((EXTRA) (open) a retention time in an mzPeak file is off by its last bit where minutes have too few digits for it)
+VerSELoading_test: ((EXTRA) a Bruker .d folder gives its MS2 spectra with their precursors and ion mobilities)
+VerSELoading_test: ((EXTRA) an error of a file that is read in the background reaches the caller, and a read ends before what it uses)
+VerSEOutput_test: ((EXTRA) every value that a search annotates comes back from its idXML file with its name and type)
+VerSEOutput_test: ((EXTRA) (open) the specificity of the enzyme is written twice when a file is read and stored again)
+VerSEOutput_test: ((EXTRA) texts with special characters come back as they were, and a decimal comma of the locale changes nothing)
+VerSEOutput_test: ((EXTRA) a run without a protein identification is kept, also after another one)
+VerSEParts_test: ((EXTRA) generator, probe spectra and digest are the same on every platform)
+VerSEParts_test: ((EXTRA) the candidates of a small search on the CPU are the stored ones)
+VerSEParts_test: ((EXTRA) the results do not depend on the parts of the database)
+VerSEParts_test: ((EXTRA) mass partitions are refused where they would change the results)
+VerSEParts_test: ((EXTRA) parts planned for the memory of a device give the results of the same parts set by hand)
+VerSEPreparation_test: ((EXTRA) a modification of the file of custom modifications is searched by its name, an unknown one is refused)
+VerSEPreparation_test: ((EXTRA) a minimum may be equal to its maximum, but not larger)
+VerSEPreparation_test: ((EXTRA) the precursor window must be finite and wider than zero, on both sides and in both units)
+VerSEPreparation_test: ((EXTRA) a value at the limit of its parameter is accepted, one a step outside is refused)
+VerSEPreparation_test: ((EXTRA) options that need another one, or a number, are refused without it)
+VerSEPreparation_test: ((EXTRA) what auto stands for depends on the fragment tolerance, up to 0.1 Da or 100 ppm, and an explicit value on nothing)
+VerSEPreparation_test: ((EXTRA) an option that does not apply to a search changes nothing)
+VerSEPreparation_test: ((EXTRA) decoys of a database are used from one decoy for two targets to two for one, and a marker inside an accession is none)
+VerSEPreparation_test: ((EXTRA) the decoys are made by their rule, the same ones and in the same order with any number of threads)
+VerSEPreparation_test: ((EXTRA) decoy_parity_report gives the FNV-1a hash of the decoys in the order of their targets)
+VerSEPreparation_test: ((EXTRA) a database of no and of one entry)
+VerSEPreparation_test: ((EXTRA) preprocessSpectra_: spectra of no, one and two peaks)
+VerSEPreparation_test: ((EXTRA) preprocessSpectra_: the filters at the borders of the windows and at the numbers of peaks they keep)
+VerSEPreparation_test: ((EXTRA) preprocessSpectra_: data arrays do not change the peaks and stay with them, and no list keeps storage it does not need)
+VerSEPreparation_test: ((EXTRA) preprocessSpectra_: a peak of infinite intensity counts as none and leaves the others as they are)
+VerSEPreparation_test: ((EXTRA) preprocessSpectra_: an exception of a spectrum on any thread reaches the caller)
+VerSEPreparation_test: ((EXTRA) peaks that are not sorted are, spectra by their retention times too, and profile spectra give a warning)
+VerSEProteins_test: ((EXTRA) the places of peptides anywhere in long proteins are those of a plain string search)
+VerSEProteins_test: ((EXTRA) the proteins of peptides at the ends of a protein, in several, twice in one, and in targets and decoys)
+VerSEProteins_test: ((EXTRA) without the memory for the table of the places where a peptide may start, the proteins are found by a pass over the database)
+VerSEProteins_test: ((EXTRA) PeptideIndexing misplaces peptides of more than 127 residues (open))
+VerSERescoring_test: ((EXTRA) Percolator rescores a run with 100 PSMs and one decoy, and says why it does not rescore a smaller one)
+VerSERescoring_test: ((EXTRA) models for a run with other features: the run gets a model of its own)
+VerSERescoring_test: ((EXTRA) two runs rescored at the same time get the scores they get alone, also with nested cross-validation)
+VerSERescoring_test: ((EXTRA) rescore_method reset: the scores and the stem table are those of Percolator with the same options)
+VerSERescoring_test: ((EXTRA) how several files are rescored depends on their sizes and the mode, each has its own outcome, and the log says what was not as asked)
+VerSERescoring_test: ((EXTRA) the training sample of a file: all of it below its share, whole spectra in file order above)
+VerSERescoring_test: ((EXTRA) the proteins of files of which the first has no PSM are those of the other files)
+VerSERescoring_test: ((EXTRA) the meta values of a PSM are those its options name)
+VerSERescoring_test: ((EXTRA) rescoring:terminal_features: protein_nterm at the start of a protein, met_clipped behind its Met only)
+VerSERescoring_test: ((EXTRA) with no, one and two candidates every feature is finite)
+VerSERescoring_test: ((EXTRA) the ion priors are trained with annotate:ion_prior_min_psms PSMs in each half, and with one less the log says so)
+VerSERescoring_test: ((EXTRA) PeptDeep annotates the PSMs after they are mapped to proteins: it leaves decoys out of its calibration)
+VerSEResources_test: ((EXTRA) the constants of the platform are those of its row)
+VerSEResources_test: ((EXTRA) databaseParts(): one byte less than n parts need makes them n + 1, up to 256)
+VerSEResources_test: ((EXTRA) databaseParts() on the devices of every platform)
+VerSEResources_test: ((EXTRA) the memory that a search needs on a device)
+VerSEResources_test: ((EXTRA) the lanes of a device by the memory that its index leaves)
+VerSEResources_test: ((EXTRA) CUDA: what the shared memory of a block holds)
+VerSEResources_test: ((EXTRA) CUDA: the blocks per SM by the windows of a launch)
+VerSEResources_test: ((EXTRA) CUDA: the launches of a batch)
+VerSEResources_test: ((EXTRA) CUDA: the counting kernel by the peptides that are not decoded)
+VerSEResources_test: ((EXTRA) the devices that a search takes by their free memory)
+VerSEResources_test: ((EXTRA) the build of the index on a device: its chunks, and when it is given up)
+VerSEResources_test: ((EXTRA) Metal: who builds the index, by the memory of the machine)
+VerSEResources_test: ((EXTRA) the end of a batch, and the spectra that are left to the CPU)
+VerSEResources_test: ((EXTRA) the bounds of the spectra of a Bruker .d folder come from its peaks, not from its other files)
+VerSEScoring_test: (the scores of the hits are those of the ions of TheoreticalSpectrumGenerator, to the last bit)
+VerSEScoring_test: (of 52 candidates the 5 best are kept, equal scores in the order of the sequences)
+VerSEScoring_test: (hits of equal scores: isomers and labels in one order, however and whenever their modifications were made)
+VerSEScoring_test: (a search in parts gives the hits and scores of the whole database, also where the least matches so far cut a part short)
+VerSEScoring_test: (scoreSpectraAgainstIndex_() refuses arguments that do not belong together)
+VerSEScoring_test: (a hit with more than 65535 matched ions of a side)
+VerSEScoring_test: (precursor charges 8 to 11 with fragments up to charge 10)
+VerSEScoring_test: (what a device scores: the limits of its model)
+VerSEScoring_test: (isotope errors of the PSMs: 5 below and above, in both conventions)
+VerSEScoring_test: (equal matches at two isotope errors: the candidate kept is that closer to 0, of -1 and 1 that at -1)
+VerSEScoring_test: (the features of a PSM, against values by hand)
+VerSEScoring_test: (an open search has one query per charge, no calibration, and gives the mass difference of each hit)
+VerSEScoring_test: (the modification analysis of three files, one of them without a PSM)
+VerSEScoring_test: (a peak whose intensity is infinite or not a number counts as none)
+VerSESearchMatrix_test: (every pair of settings: the hits with and without fragments are those of all pairs of peaks and fragments, on every platform)
+VerSESearchMatrix_test: (the cases at the borders of the kernels: the hits with and without fragments are those of all pairs of peaks and fragments, on every platform)
+VerSESearchMatrix_test: (the PSMs of a whole search and their scores are the same with and without fragments)
+VerSESearchMatrix_test: (gpu 'auto' searches little data on the CPU and does not take a device for it)
+VerSESearch_gpu_test: (every pair of settings: the hits on the device are those of the CPU)
+VerSESearch_gpu_test: (the cases at the borders of the kernels: the hits on the device are those of the CPU)
+VerSESearch_gpu_test: (the hits do not depend on the way that the device searches, nor on the order in which its threads count and write)
+VerSESearch_gpu_test: (the PSMs of a search whose candidates the device scores are those of the CPU, to the byte)
+VerSESearch_gpu_test: (open searches with windows of 5, 100 and 500 Da: the hits on the device are those of the CPU)
+VerSESearch_gpu_test: (the calibration on the device finds the errors of the masses of each file that it finds on the CPU, and the same PSMs)
+VerSESearch_gpu_test: (a database in 1, 3 and 9 parts, with and without calibration: the results of the CPU, of the whole database up to 8 parts and with a few PSMs that differ from there on)
+VerSESearch_gpu_test: (cores and device share the spectra: the results of the CPU, whichever blocks the cores take and with any number of threads)
+VerSESearch_gpu_test: (several files in flight on the device, of one to several batches: each gets the results of the CPU with one thread, in the order of the files)
+VerSESearch_gpu_test: (a search routed by mass next to a device: it is done by the CPU, says so, and finds what it finds without the device)
+TOPP_VerSE_raw
+TOPP_VerSE_raw_check
+TOPP_VerSE_raw_psm_count
+TOPP_VerSE_raw_zip_prepare
+TOPP_VerSE_raw_zip
+TOPP_VerSE_raw_zip_out1
+TOPP_VerSE_FAIMS_DDA
+TOPP_VerSE_FAIMS_DDA_check
+TOPP_FalseDiscoveryRate_VerSE_FAIMS_DDA
+TOPP_FalseDiscoveryRate_VerSE_FAIMS_DDA_psm_count
+TOPP_ProteomicsLFQ_FAIMS_DDA_VerSE
+TOPP_ProteomicsLFQ_FAIMS_DDA_VerSE_psm_count
+TOPP_VerSE_tool_defaults
+TOPP_VerSE_tool_defaults_ini
+TOPP_VerSE_tool_defaults_ini_check
+TOPP_VerSE_plan_memory_${_memory}
+TOPP_VerSE_no_device_${_gpu}
+TOPP_VerSE_no_device_out
+TOPP_VerSE_nterm_options_off
+TOPP_VerSE_nterm_options_off_recorded
+TOPP_VerSE_nterm_options_on
+TOPP_VerSE_nterm_options_on_recorded
+TOPP_VerSE_mimalloc
+TOPP_VerSE_1
+TOPP_VerSE_1_out
+TOPP_VerSE_ini_of_ProSE
+TOPP_VerSE_ini_of_ProSE_upgrade
+TOPP_VerSE_ini_of_ProSE_upgraded
+TOPP_VerSE_unspecific_decoys
+TOPP_VerSE_unspecific_decoys_out
+TOPP_VerSE_2
+TOPP_VerSE_2_out
+TOPP_VerSE_3_multi
+TOPP_VerSE_3_multi_idXML_out
+TOPP_VerSE_3_qpx_clean
+TOPP_VerSE_3_qpx
+TOPP_VerSE_3_qpx_psm_exists
+TOPP_VerSE_3_qpx_pg_absent
+TOPP_VerSE_3_qpx_merged_exists
+TOPP_VerSE_3_qpx_merged_pg_absent
+TOPP_VerSE_3_qpx_merged_identity
+TOPP_VerSE_3_names_clean
+TOPP_VerSE_3_names_input_${_part}
+TOPP_VerSE_3_names
+TOPP_VerSE_3_names_qpx_${_name}
+TOPP_VerSE_3_names_qpx_aggregate
+TOPP_VerSE_3_names_${_name}
+TOPP_VerSE_4
+TOPP_VerSE_4_out
+TOPP_VerSE_4_recalibrate
+TOPP_VerSE_4_recalibrate_check
+TOPP_VerSE_4_window_warning
+TOPP_VerSE_4_calibration_records
+TOPP_VerSE_4_fragment_window_warning
+TOPP_VerSE_5_chunked
+TOPP_VerSE_5_chunked_out
+TOPP_VerSE_6_fdr
+TOPP_VerSE_6_fdr_info
+TOPP_VerSE_6_fdr_info_proteins
+TOPP_VerSE_6_fdr_info_psms
+TOPP_VerSE_6_fdr_structure
+TOPP_VerSE_6_fdr_chunked
+TOPP_VerSE_6_fdr_chunked_out
+TOPP_VerSE_7_merged
+TOPP_VerSE_7_merged_info
+TOPP_VerSE_7_merged_info_out
+TOPP_VerSE_7_merged_fails_prepare
+TOPP_VerSE_7_merged_fails
+TOPP_VerSE_8_auto
+TOPP_VerSE_8_auto_info
+TOPP_VerSE_8_auto_info_proteins
+TOPP_VerSE_9_summary
+TOPP_VerSE_9_summary_exists
+TOPP_VerSE_10
+TOPP_VerSE_10_out
+TOPP_VerSE_11_rescore
+TOPP_VerSE_11_rescore_info
+TOPP_VerSE_11_rescore_structure
+TOPP_VerSE_11_rescore_multi
+TOPP_VerSE_11_rescore_multi_info_${_part}
+TOPP_VerSE_11_rescore_mixed_clean
+TOPP_VerSE_11_rescore_mixed
+TOPP_VerSE_11_rescore_mixed_merged
+TOPP_VerSE_11_rescore_mixed_run
+TOPP_VerSE_11_rescore_mixed_run_out
+TOPP_VerSE_11_rescore_mixed_info_${_part}
+TOPP_VerSE_11_rescore_skip
+TOPP_VerSE_11_rescore_skip_info
+TOPP_VerSE_12_pin_rescore_vs_norescore_out
+TOPP_VerSE_12_open_${_v}
+TOPP_VerSE_12_open_pin_out
+TOPP_VerSE_12_open_idXML_out
+TOPP_VerSE_12_open_info
+TOPP_VerSE_12_open_${_t}_out
+TOPP_VerSE_12_open_fails_prepare
+TOPP_VerSE_12_open_fails
+TOPP_VerSE_13_merged_input_${_part}
+TOPP_VerSE_13_merged
+TOPP_VerSE_13_merged_info
+TOPP_VerSE_13_merged_info_proteins
+TOPP_VerSE_13_merged_info_psms
+TOPP_VerSE_13_merged_structure
+TOPP_VerSE_20_idparquet
+TOPP_VerSE_20_idparquet_convert
+TOPP_VerSE_20_idparquet_info
+TOPP_VerSE_20_idxml_info
+TOPP_VerSE_20_idparquet_info_out
+TOPP_VerSE_20_multi_idxml
+TOPP_VerSE_20_multi_idparquet
+TOPP_VerSE_20_out_and_out_idxml
+TOPP_VerSE_openmp_delay_load
+TOPP_VerSE_15_empty_clean
+TOPP_VerSE_15_empty
+TOPP_VerSE_15_empty_idXML
+TOPP_VerSE_15_empty_qpx_schema
+TOPP_VerSE_15_empty_${_name}
+TOPP_VerSE_15_empty_${_name}_rows
+TOPP_VerSE_15_empty_summary
+TOPP_VerSE_15_empty_input_${_part}
+TOPP_VerSE_15_empty_merged
+TOPP_VerSE_15_empty_merged_idXML
+TOPP_VerSE_15_empty_merged_summary
+TOPP_VerSE_16_inference_${_v}
+TOPP_VerSE_16_inference_${_v}_info
+TOPP_VerSE_16_inference_rescore
+TOPP_VerSE_16_inference_rescore_info
+TOPP_VerSE_16_inference_psms
+TOPP_VerSE_peptdeep
+TOPP_VerSE_peptdeep_${_name}_fails
+TOPP_VerSE_peptdeep_missing_model_fails
+TOPP_VerSE_peptdeep_no_psms
+TOPP_VerSE_peptdeep_no_psms_out
+TOPP_VerSE_peptdeep_requires_onnx
+TOPP_VerSE_pin_enzyme
+TOPP_VerSE_pin_enzyme_out
+TOPP_VerSE_14_inputs
+TOPP_VerSE_14_clean
+TOPP_VerSE_14
+TOPP_VerSE_14_${_name}_dump
+TOPP_VerSE_14_${_name}_out
+TOPP_VerSE_14_${_name}_pg
+TOPP_VerSE_14_provenance_dump
+TOPP_VerSE_14_provenance_out
+TOPP_VerSE_14_same_name
+TOPP_VerSE_same_output_${_name}
+TOPP_VerSE_14_qpx_extended_needs_qpx
+TOPP_VerSE_17_refuses_${_name}
+TOPP_VerSE_17_ms1_only
+TOPP_VerSE_18_inputs
+TOPP_VerSE_18_twice_pg
+TOPP_VerSE_19_final_clean
+TOPP_VerSE_19_final
+TOPP_VerSE_19_final_merged_info
+TOPP_VerSE_19_final_merged_info_out
+TOPP_VerSE_19_final_a_info
+TOPP_VerSE_19_final_a_info_out
+TOPP_VerSE_19_final_pg
+TOPP_VerSE_19_final_pg_out
+TOPP_VerSE_19_final_without_merged
+TOPP_VerSE_19_final_without_merged_out
+TOPP_VerSE_19_parts_clean
+TOPP_VerSE_19_parts
+TOPP_VerSE_19_parts_pg
+TOPP_VerSE_19_parts_a_info
+TOPP_VerSE_19_parts_a_info_out
+TOPP_VerSE_19_parts_merged_info
+TOPP_VerSE_19_parts_merged_info_out
+TOPP_VerSE_DDA
+TOPP_FalseDiscoveryRate_VerSEDDA
+TOPP_FalseDiscoveryRate_VerSEDDA_psm_count
+TOPP_VerSE_DDA_calibrated
+TOPP_FalseDiscoveryRate_VerSEDDA_calibrated
+TOPP_FalseDiscoveryRate_VerSEDDA_calibrated_psm_count
+TOPP_VerSE_DDA_chunked_calibrated
+TOPP_FalseDiscoveryRate_VerSEDDA_chunked_calibrated
+TOPP_FalseDiscoveryRate_VerSEDDA_chunked_calibrated_psm_count
+TOPP_VerSE_DDA_IM_check
+TOPP_VerSE_DDA_dzip_prepare
+TOPP_VerSE_DDA_dzip
+TOPP_VerSE_DDA_dzip_out1
+TOPP_VerSE_DDA_rescored
+TOPP_ProteomicsLFQ_DDA_PASEF_VerSE
+TOPP_ProteomicsLFQ_DDA_PASEF_VerSE_psm_count

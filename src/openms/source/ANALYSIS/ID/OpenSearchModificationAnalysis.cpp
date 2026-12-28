@@ -46,6 +46,18 @@ namespace OpenMS
       return upper;
     }
 
+    /// Closes a table that was written to @p file. Returns false, and logs an error, if not all of it could be written
+    bool closeTable_(std::ofstream& table, const std::string& file)
+    {
+      table.close(); // (writes what is still buffered)
+      if (!table)
+      {
+        OPENMS_LOG_ERROR << "Error writing file: " << file << " is incomplete (e.g. disk full or I/O error)." << std::endl;
+        return false;
+      }
+      return true;
+    }
+
     /// The entries of a table that is ordered by mass (the key) that name a cluster of mass @p mass:
     /// the nearest entry if it is within @p tolerance, and all entries within @p tolerance whose distance to
     /// @p mass is at most @p ambiguity_tolerance larger than that of the nearest one (these cannot be told apart).
@@ -525,7 +537,7 @@ namespace OpenMS
     return peaks;
   }
 
-  void OpenSearchModificationAnalysis::writeModificationSummary_(const std::vector<ModificationSummary>& modifications,
+  bool OpenSearchModificationAnalysis::writeModificationSummary_(const std::vector<ModificationSummary>& modifications,
                                                                 const std::string& output_file) const
   {
     // Remove 'idxml' extension and add '_OutputTable.tsv'
@@ -547,7 +559,7 @@ namespace OpenMS
     if (!output_stream.is_open())
     {
       OPENMS_LOG_ERROR << "Error opening file: " << output_table << std::endl;
-      return;
+      return false;
     }
 
     output_stream << "Name\tMass\tModified Peptides (incl. charge variants)\tModified Peptides\n";
@@ -571,7 +583,7 @@ namespace OpenMS
                    << mod_data.count << '\n';
     }
 
-    output_stream.close();
+    return closeTable_(output_stream, output_table);
   }
 
   // New methods for structured statistics tables
@@ -590,8 +602,7 @@ namespace OpenMS
 
     // Map to modifications and annotate peptides (also fills legacy summaries)
     result.summaries = mapDeltaMassesToModifications(histogram, charge_counts, peptide_ids,
-                                                     precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm,
-                                                     output_file);
+                                                     precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm);
 
     // Generate structured statistics tables
     result.delta_mass_stats = generateDeltaMassStatistics(histogram, charge_counts, peptide_ids,
@@ -602,13 +613,14 @@ namespace OpenMS
     // Write statistics tables if output file is specified
     if (!output_file.empty())
     {
+      result.tables_written = writeModificationSummary_(result.summaries, output_file);
       std::string base_name = output_file;
       if (StringUtils::hasSuffix(base_name, ".idXML") || StringUtils::hasSuffix(base_name, ".idxml"))
       {
         base_name = StringUtils::substr(base_name, 0, base_name.size() - 6);
       }
-      writeDeltaMassStatistics(result.delta_mass_stats, base_name + "_DeltaMassStats.tsv");
-      writePTMStatistics(result.ptm_stats, base_name + "_PTMStats.tsv");
+      result.tables_written = writeDeltaMassStatistics(result.delta_mass_stats, base_name + "_DeltaMassStats.tsv") && result.tables_written;
+      result.tables_written = writePTMStatistics(result.ptm_stats, base_name + "_PTMStats.tsv") && result.tables_written;
     }
 
     return result;
@@ -893,14 +905,14 @@ namespace OpenMS
     return residue_counts;
   }
 
-  void OpenSearchModificationAnalysis::writeDeltaMassStatistics(const DeltaMassStatistics& stats,
+  bool OpenSearchModificationAnalysis::writeDeltaMassStatistics(const DeltaMassStatistics& stats,
                                                                 const std::string& output_file) const
   {
     std::ofstream output_stream(to_path(output_file));
     if (!output_stream.is_open())
     {
       OPENMS_LOG_ERROR << "Error opening file: " << output_file << std::endl;
-      return;
+      return false;
     }
 
     // Write header
@@ -926,18 +938,19 @@ namespace OpenMS
                     << (entry.is_known_modification ? "true" : "false") << '\n';
     }
 
-    output_stream.close();
+    if (!closeTable_(output_stream, output_file)) { return false; }
     OPENMS_LOG_INFO << "Delta mass statistics written to: " << output_file << std::endl;
+    return true;
   }
 
-  void OpenSearchModificationAnalysis::writePTMStatistics(const PTMStatistics& stats,
+  bool OpenSearchModificationAnalysis::writePTMStatistics(const PTMStatistics& stats,
                                                           const std::string& output_file) const
   {
     std::ofstream output_stream(to_path(output_file));
     if (!output_stream.is_open())
     {
       OPENMS_LOG_ERROR << "Error opening file: " << output_file << std::endl;
-      return;
+      return false;
     }
 
     // Write header
@@ -970,8 +983,9 @@ namespace OpenMS
       output_stream << '\n';
     }
 
-    output_stream.close();
+    if (!closeTable_(output_stream, output_file)) { return false; }
     OPENMS_LOG_INFO << "PTM statistics written to: " << output_file << std::endl;
+    return true;
   }
 
   std::map<double, std::string, OpenSearchModificationAnalysis::FuzzyDoubleComparator>

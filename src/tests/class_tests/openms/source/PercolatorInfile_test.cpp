@@ -1052,6 +1052,50 @@ START_SECTION(([EXTRA] enzyme name "+keep_termini": a protein terminus counts as
 }
 END_SECTION
 
+START_SECTION(([EXTRA] load: optional columns, a missing extra score and a row with another number of columns))
+{
+  std::string pin_file;
+  NEW_TMP_FILE(pin_file);
+  const auto load = [&](const std::string& text, const StringList& extra_scores, StringList& filenames)
+  {
+    { std::ofstream(pin_file, std::ios::binary) << text; }
+    return PercolatorInfile::load(pin_file, true, "score", extra_scores, filenames, "DECOY_");
+  };
+  const std::string columns = "SpecId\tLabel\tScanNr\tExpMass\tCalcMass\tretentiontime\tscore\trank\tcharge2\tcharge3\tz=other\tion_mobility\tFileName\tPeptide\tProteins\n";
+  StringList filenames;
+  std::ostringstream log;
+  getGlobalLogWarn().insert(log);
+  const PeptideIdentificationList psms = load(columns
+    + "a\t1\t5\t1000\t999.5\t2\t1.5\t1\t0\t1\t0\t0.9\tone.mzML\tSAMPLER\tP1;P2\n"
+    + "b\t1\t6\t1000\t1000\t3\t2.5\t2\t0\t0\t4\t0\ttwo.mzML\tSAMPLEK\tP1;DECOY_P3\n"
+    + "c\t1\t7\t1000\t1000\t4\t3.5\t1\t0\t0\t0\t0\tone.mzML\tMPEPR\tDECOY_P3\n", {"CalcMass", "absent"}, filenames);
+  getGlobalLogWarn().remove(log);
+  TEST_EQUAL(log.str().find("Extra score: absent not found in Percolator input file.") != std::string::npos, true)
+  TEST_STRING_EQUAL(ListUtils::concatenate(filenames, " "), "one.mzML two.mzML")
+  struct Expected { double rt, score; int rank, charge, file; std::string mobility, label; };
+  const std::vector<Expected> expected = {{120.0, 1.5, 0, 3, 0, "0.9", "target"}, {180.0, 2.5, 1, 4, 1, "", "target+decoy"}, {240.0, 3.5, 0, 0, 0, "", "decoy"}};
+  ABORT_IF(psms.size() != expected.size())
+  for (Size i = 0; i < expected.size(); ++i)
+  {
+    const Expected& e = expected[i];
+    const PeptideHit& hit = psms[i].getHits()[0];
+    TEST_REAL_SIMILAR(psms[i].getRT(), e.rt)
+    TEST_REAL_SIMILAR(hit.getScore(), e.score)
+    TEST_EQUAL(hit.getRank(), e.rank)
+    TEST_EQUAL(hit.getCharge(), e.charge)
+    TEST_EQUAL(int(psms[i].getMetaValue(Constants::UserParam::ID_MERGE_INDEX)), e.file)
+    TEST_EQUAL(psms[i].hasMZ(), e.charge != 0)
+    if (e.charge != 0) { TEST_REAL_SIMILAR(psms[i].getMZ(), 1000.0 / e.charge + Constants::PROTON_MASS_U) }
+    TEST_STRING_EQUAL(psms[i].getMetaValue(Constants::UserParam::IM, "").toString(), e.mobility)
+    TEST_STRING_EQUAL(hit.getMetaValue("target_decoy").toString(), e.label)
+    TEST_EQUAL(hit.metaValueExists("CalcMass"), true)
+    TEST_EQUAL(hit.metaValueExists("absent"), false)
+  }
+  TEST_REAL_SIMILAR(double(psms[0].getHits()[0].getMetaValue("DeltaMass")), 0.5)
+  TEST_EXCEPTION(Exception::ParseError, load(columns + "a\t1\t5\n", {}, filenames))
+}
+END_SECTION
+
 START_SECTION(([EXTRA] load: an extra score column with non-ASCII characters in its header is reported with the file))
 {
   // the headers of the extra score columns become meta value names, which have to be ASCII ("Groesse" with umlaut and sharp s)

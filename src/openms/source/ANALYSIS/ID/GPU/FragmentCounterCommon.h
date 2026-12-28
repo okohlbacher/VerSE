@@ -17,6 +17,10 @@ namespace OpenMS::Internal::GPU
 {
   constexpr uint32_t BINS = 256; ///< of the count histograms; the last one holds all larger counts
 
+  /// A GPU that has not finished its work, or a driver that has not made the context, after so many seconds hangs: the
+  /// search goes on without it ('gpu' 'auto') or ends with an error
+  constexpr double TIMEOUT_S = 300.0;
+
   // Sort key of a candidate: query << 48 | (0xFFFF - count) << 32 | peptide (by query, then descending count, then peptide)
   inline OPENMS_GPU_HOST_DEVICE uint64_t makeKey(uint32_t query, uint32_t count, uint32_t peptide)
   {
@@ -77,7 +81,7 @@ namespace OpenMS::Internal::GPU
     {
       Query* const query = queries + job.query;
       const uint32_t count = query->window_end - query->window_begin;
-      if (lists.empty() || lists.back().begin != query->window_begin || lists.back().count != count || lists.back().series != query->series)
+      if (lists.empty() || lists.back().begin != query->window_begin || lists.back().count != count || lists.back().series != query->series) // [B037]
       {
         lists.push_back({query->window_begin, count, query->series, uint32_t(total)});
         total += count;

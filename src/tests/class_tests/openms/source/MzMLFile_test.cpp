@@ -1070,10 +1070,12 @@ START_SECTION([EXTRA] load with the peaks of chosen MS levels skipped)
     ms2 += s.getMSLevel() == 2;
   }
   TEST_EQUAL(ms1_with_peaks > 0 && ms2 > 0, true)
+  for (const bool by_condition : {false, true}) // (setReadPeaksIf())
   for (const Int skipped : {1, 2})
   {
     MzMLFile skipping;
-    skipping.getOptions().setSkipPeaksMSLevels({skipped});
+    if (by_condition) { skipping.getOptions().setReadPeaksIf([skipped](const MSSpectrum& s) { return Int(s.getMSLevel()) != skipped; }); }
+    else { skipping.getOptions().setSkipPeaksMSLevels({skipped}); }
     PeakMap exp;
     skipping.load(file_name, exp);
     // ... and streamed

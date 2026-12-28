@@ -162,6 +162,23 @@ the OpenMS interface.
   Otherwise it returns false and appends nothing, and `Spectrum::decode_()` reads the spectrum with `select()` as
   before (chunked layout, ion mobility, other value types, nulls, unsorted files). Same peaks. Not in the fork yet:
   to be proposed there; drop this entry when an update brings it.
+- Reader, array index of the current specification (`src/data/array_index.cpp`): an entry with the buffer format
+  `index` (the column of the spectrum index) is skipped, `unit` may be null or missing, and the sorting ranks are
+  counted from the lowest one, because the index column takes rank 0 there and `needs_delta_model()` looks for the
+  main axis at rank 0. Such archives did not open ("value is not a string").
+- Reader, m/z interpolation model (`src/util/metadata_model.cpp`): the column is also found under its later names,
+  `polynomial_delta_coordinate_interpolation` and `polynomial_delta_coordinate_interpolation_parameters` (current).
+- Reader, Numpress and uncompressed m/z chunks in one spectrum (`include/mzpeak/data/encoding.h`): a main axis with
+  both columns is decoded row by row by its `chunk_encoding` (`Decoder::grid()`). Only the Numpress column was read
+  before, so that a spectrum with a chunk of one point, which mzPeakConverter stores uncompressed, failed with a
+  count error.
+- Reader, delta encoded and uncompressed m/z chunks (`include/mzpeak/data/transformer/primary.h`): a `chunk_end` of 0,
+  which the reference writer records for a chunk of one point, is accepted, as for grid chunks. Such archives failed
+  with "chunk_start exceeds chunk_end".
+- `Spectra::prefer_peaks()` (`include/mzpeak/spectra.h`, `src/spectra.cpp`): the centroids of a profile spectrum that is
+  stored with both. Not in the fork yet: to be proposed there; drop this entry when an update brings it.
+- Run metadata (`src/run_metadata.cpp`): the names of Draft 6 of the specification (`c376de7`) are written, `software_id` (before:
+  `software_reference`) and `default_instrument_configuration_id` (before: `default_instrument_id`); both are read.
 - `sources.cmake`, `CMakeLists.txt`, this file.
 
 ## Updating

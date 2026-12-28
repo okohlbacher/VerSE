@@ -61,19 +61,19 @@ kernel void tileStartKernel(constant IndexParams& index [[buffer(0)]],
                             device ushort* tile_start [[buffer(2)]],
                             uint i [[thread_position_in_grid]])
 {
-  if (i >= index.count) return;
+  if (i >= index.count) return; // [B001]
   const uint row = index.num_tiles + 1;
   const uint bucket = i / row;
   const ulong peptide = ulong(i % row) << TILE_BITS;
   device const Fragment* begin = fragments + ulong(bucket) * index.bucket_size;
   uint lo = 0;
-  uint hi = uint(min(ulong(index.bucket_size), index.num_fragments - ulong(bucket) * index.bucket_size));
+  uint hi = uint(min(ulong(index.bucket_size), index.num_fragments - ulong(bucket) * index.bucket_size)); // [B002]
   while (lo < hi)
   {
     const uint mid = (lo + hi) / 2;
-    if (ulong(begin[mid].peptide) < peptide) lo = mid + 1; else hi = mid;
+    if (ulong(begin[mid].peptide) < peptide) lo = mid + 1; else hi = mid; // [B003]
   }
-  tile_start[i] = ushort(lo);
+  tile_start[i] = ushort(lo); // [B004]
 }
 
 /// The buckets [begin, end) a window reaches, as FragmentIndex::queryPeaks()
@@ -83,16 +83,16 @@ inline void bucketRange(constant IndexParams& index, device const float* bucket_
   while (lo < hi)
   {
     const uint mid = (lo + hi) / 2;
-    if (bucket_min_mz[mid] < w.lo) lo = mid + 1; else hi = mid;
+    if (bucket_min_mz[mid] < w.lo) lo = mid + 1; else hi = mid; // [B007]
   }
-  begin = lo != 0 ? lo - 1 : 0;
+  begin = lo != 0 ? lo - 1 : 0; // [B008]
   hi = index.num_buckets;               // upper_bound(w.hi)
   while (lo < hi)
   {
     const uint mid = (lo + hi) / 2;
-    if (!(w.hi < bucket_min_mz[mid])) lo = mid + 1; else hi = mid;
+    if (!(w.hi < bucket_min_mz[mid])) lo = mid + 1; else hi = mid; // [B009]
   }
-  end = max(lo, begin);
+  end = max(lo, begin); // [B010]
 }
 
 /// The number of buckets every window reaches; one element more than windows (0): the total after the scan
@@ -102,9 +102,9 @@ kernel void countVisitsKernel(constant IndexParams& index [[buffer(0)]],
                               device uint* visit_start [[buffer(3)]],
                               uint i [[thread_position_in_grid]])
 {
-  if (i > index.count) return;
+  if (i > index.count) return; // [B005]
   uint begin = 0, end = 0;
-  if (i < index.count) bucketRange(index, bucket_min_mz, windows[i], begin, end);
+  if (i < index.count) bucketRange(index, bucket_min_mz, windows[i], begin, end); // [B006]
   visit_start[i] = end - begin;
 }
 
@@ -121,7 +121,7 @@ kernel void fillVisitsKernel(constant IndexParams& index [[buffer(0)]],
   const MzWindow w = windows[i];
   bucketRange(index, bucket_min_mz, w, begin, end);
   device Visit* out = visits + visit_start[i];
-  for (uint b = begin; b < end; ++b) *out++ = Visit{b, w.lo, w.hi};
+  for (uint b = begin; b < end; ++b) *out++ = Visit{b, w.lo, w.hi}; // [B011]
 }
 
 /// The 16-bit counter of cell @p c (two per word, the even cell in the low half, as the little-endian uint16 view of CUDA)
@@ -155,24 +155,24 @@ kernel void countKernel(constant IndexParams& index [[buffer(0)]],
   const uint lane = tid % WARP;
   const uint warp = tid / WARP;
 
-  for (uint i = tid; i < TILE / 2; i += BLOCK) counters[i] = 0;
+  for (uint i = tid; i < TILE / 2; i += BLOCK) counters[i] = 0; // [B012]
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // a simdgroup per visit; its lanes read the fragments of the tile side by side
   const uint visit_end = visit_start[query.window_end];
-  for (uint v = visit_start[query.window_begin] + warp; v < visit_end; v += BLOCK / WARP)
+  for (uint v = visit_start[query.window_begin] + warp; v < visit_end; v += BLOCK / WARP) // [B013]
   {
     const Visit visit = visits[v];
-    device const ushort* start = tile_start + ulong(visit.bucket) * (index.num_tiles + 1) + job.tile;
+    device const ushort* start = tile_start + ulong(visit.bucket) * (index.num_tiles + 1) + job.tile; // [B014]
     const uint end = start[1];
     device const Fragment* bucket = fragments + ulong(visit.bucket) * index.bucket_size;
-    for (uint i = uint(start[0]) + lane; i < end; i += WARP)
+    for (uint i = uint(start[0]) + lane; i < end; i += WARP) // [B015]
     {
       const Fragment f = bucket[i];
-      if (f.mz >= visit.lo && f.mz <= visit.hi && f.peptide >= query.first && f.peptide < query.last)
+      if (f.mz >= visit.lo && f.mz <= visit.hi && f.peptide >= query.first && f.peptide < query.last) // [B016] [B017]
       {
         const uint cell = f.peptide & (TILE - 1);
-        atomic_fetch_add_explicit((threadgroup atomic_uint*)&counters[cell / 2], 1u << (16 * (cell & 1)), memory_order_relaxed);
+        atomic_fetch_add_explicit((threadgroup atomic_uint*)&counters[cell / 2], 1u << (16 * (cell & 1)), memory_order_relaxed); // [B018]
       }
     }
   }
@@ -187,7 +187,7 @@ kernel void countKernel(constant IndexParams& index [[buffer(0)]],
   for (uint c = cells; c < cells + CELLS; ++c)
   {
     const uint n = countAt(counters, c);
-    if (n >= min_count) atomic_fetch_add_explicit((threadgroup atomic_uint*)&histogram[min(n, BINS - 1)], 1u, memory_order_relaxed);
+    if (n >= min_count) atomic_fetch_add_explicit((threadgroup atomic_uint*)&histogram[min(n, BINS - 1)], 1u, memory_order_relaxed); // [B019] [B020]
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -197,7 +197,7 @@ kernel void countKernel(constant IndexParams& index [[buffer(0)]],
   if (tid < BINS)
   {
     const uint own = histogram[tid];
-    histogram[tid] = own + atomic_fetch_add_explicit(&query_histogram[tid], own, memory_order_relaxed);
+    histogram[tid] = own + atomic_fetch_add_explicit(&query_histogram[tid], own, memory_order_relaxed); // [B021]
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0)
@@ -207,16 +207,16 @@ kernel void countKernel(constant IndexParams& index [[buffer(0)]],
     for (; bin > min_count; --bin)
     {
       sum += histogram[bin];
-      if (sum >= top_n) break;
+      if (sum >= top_n) break; // [B022]
     }
-    cut_shared = max(bin, min_count);
+    cut_shared = max(bin, min_count); // [B023]
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint cut = cut_shared;
 
   // Candidates at the cut: only the first top_n of the threadgroup (ties go to the smaller peptide index). In the last bin,
   // which holds different counts, all.
-  const bool limit_ties = cut < BINS - 1;
+  const bool limit_ties = cut < BINS - 1; // [B024]
   uint above = 0, at = 0;
   for (uint c = cells; c < cells + CELLS; ++c)
   {
@@ -230,7 +230,7 @@ kernel void countKernel(constant IndexParams& index [[buffer(0)]],
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint w = 0; w < warp; ++w) before += histogram[w];
 
-  const uint take = before >= top_n ? 0 : min(at, top_n - before);
+  const uint take = before >= top_n ? 0 : min(at, top_n - before); // [B025]
   const uint n = above + take;
   // One reservation per threadgroup (as indexKernel): a scan of the threads' keys, then a 32-bit CAS that never passes the
   // capacity (no 64-bit atomic add in MSL); a threadgroup whose keys do not fit sets the overflow word and writes none, and
@@ -246,7 +246,7 @@ kernel void countKernel(constant IndexParams& index [[buffer(0)]],
     uint reserved = total == 0 ? 0 : atomic_load_explicit(&num_keys[0], memory_order_relaxed);
     while (total != 0)
     {
-      if (ulong(reserved) + total > ulong(params.capacity))
+      if (ulong(reserved) + total > ulong(params.capacity)) // [B027]
       {
         atomic_fetch_or_explicit(&num_keys[1], 1u, memory_order_relaxed);
         reserved = 0xFFFFFFFFu;
@@ -257,7 +257,7 @@ kernel void countKernel(constant IndexParams& index [[buffer(0)]],
     base_shared = reserved;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (n == 0 || base_shared == 0xFFFFFFFFu) return;
+  if (n == 0 || base_shared == 0xFFFFFFFFu) return; // [B026]
   uint out = base_shared + mine;
   uint taken = 0;
   const uint first_peptide = job.tile << TILE_BITS;
@@ -265,7 +265,7 @@ kernel void countKernel(constant IndexParams& index [[buffer(0)]],
   {
     const uint count = countAt(counters, c);
     const bool tie = limit_ties && count == cut;
-    if (count < cut || (tie && taken == take)) continue;
+    if (count < cut || (tie && taken == take)) continue; // [B028]
     taken += tie ? 1u : 0u;
     keys[out++] = makeKey(job.query, count, first_peptide + c);
   }
@@ -303,7 +303,7 @@ inline float2 windowBounds(float m, constant WindowTolerance& tolerance)
 {
 #pragma METAL fp contract(off)
   const float relative = tolerance.relative * m;
-  const float width = relative + tolerance.absolute;
+  const float width = relative + tolerance.absolute; // [B036]
   return float2(m - width, m + width);
 }
 
@@ -327,11 +327,11 @@ kernel void mergeKernel(device const WindowList* lists [[buffer(0)]],
     {
       const uint end = as_type<uint>(masses[list.begin - 1 - s]);
       uint first = begin, last = end;
-      if (i >= begin && i < end) first = last = i;
-      while (first < last)
+      if (i >= begin && i < end) first = last = i; // [B033]
+      while (first < last) // [B034]
       {
         const uint mid = (first + last) / 2;
-        if (i >= end ? middle[mid] <= m : middle[mid] < m) first = mid + 1; else last = mid;
+        if (i >= end ? middle[mid] <= m : middle[mid] < m) first = mid + 1; else last = mid; // [B035]
       }
       rank += first - begin;
       begin = end;
@@ -351,7 +351,7 @@ kernel void touchKernel(device const uint* data [[buffer(0)]],
                         uint gid [[thread_position_in_grid]])
 {
   const ulong i = ulong(gid) * 4096;
-  if (i < words && data[i] == 0xA5A5A5A5u) atomic_fetch_add_explicit(sink, 1u, memory_order_relaxed);
+  if (i < words && data[i] == 0xA5A5A5A5u) atomic_fetch_add_explicit(sink, 1u, memory_order_relaxed); // [B132]
 }
 
 /// Mirrors IndexViewParams of FragmentCounterMetal.mm (the rows of slice s start at s * bin_row and s * num_groups)
@@ -396,7 +396,7 @@ kernel void indexKernel(constant IndexView& v [[buffer(0)]],
   threadgroup uint base_shared;
 
   const IndexJob job = jobs[params.job_offset + group];
-  if (job.slice < v.first_slice || job.slice >= v.last_slice)
+  if (job.slice < v.first_slice || job.slice >= v.last_slice) // [B124]
   {
     if (tid == 0) atomic_fetch_or_explicit(error, OUTSIDE_INDEX, memory_order_relaxed);
     return; // (the whole threadgroup: job is uniform)
@@ -415,7 +415,7 @@ kernel void indexKernel(constant IndexView& v [[buffer(0)]],
 
   // A simdgroup per 32 windows: their entries end to end, each lane loads STEP of them per step
   bool wide = false;
-  for (uint w0 = query.window_begin + tid - lane; w0 < query.window_end; w0 += INDEX_BLOCK)
+  for (uint w0 = query.window_begin + tid - lane; w0 < query.window_end; w0 += INDEX_BLOCK) // [B125]
   {
     // Window w: its entries [begin, begin + n) and its bounds as bits relative to the first bits of its first bin bl (lo's
     // bin): lo's low 9 bits, hi's below 64 << 9, in bits 6-14 and 15-29, with bl's place in its group in bits 0-5
@@ -425,11 +425,11 @@ kernel void indexKernel(constant IndexView& v [[buffer(0)]],
     {
       const float2 own = windowBounds(masses[w], tolerance);
       const float l = fmax(own.x, v.min_mz), h = fmin(own.y, v.max_mz);
-      if (l <= h)
+      if (l <= h) // [B126]
       {
         const uint lo = as_type<uint>(l), hi = as_type<uint>(h);
         const uint bl = (lo >> MZ_SHIFT) - v.bin0, bh = (hi >> MZ_SHIFT) - v.bin0; // (bh < num_bins)
-        if (bh - bl >= GROUP)
+        if (bh - bl >= GROUP) // [B127]
         {
           wide = true;
         }
@@ -446,7 +446,7 @@ kernel void indexKernel(constant IndexView& v [[buffer(0)]],
     const uint total = simd_shuffle(at, WARP - 1);
     at -= n;
     const uint offset = begin - at; // entry x of the sequence, in this lane's window, is entries[offset + x] (32-bit wrap)
-    for (uint step = 0; step < total; step += STEP * WARP)
+    for (uint step = 0; step < total; step += STEP * WARP) // [B128]
     {
       uint owner[STEP], entry[STEP];
       for (uint u = 0; u < STEP; ++u)
@@ -466,7 +466,7 @@ kernel void indexKernel(constant IndexView& v [[buffer(0)]],
         const uint e = entry[u], b = owner[u];
         const uint mz = (((e >> (MZ_SHIFT + SLICE_BITS)) - b) & (GROUP - 1)) << MZ_SHIFT | (e & LOW);
         const uint cell = e >> MZ_SHIFT & (SLICE - 1);
-        if (step + u * WARP + lane < total && (b >> 6 & LOW) <= mz && mz <= b >> 15 && cell - first < width)
+        if (step + u * WARP + lane < total && (b >> 6 & LOW) <= mz && mz <= b >> 15 && cell - first < width) // [B129] [B130]
         {
           atomic_fetch_add_explicit((threadgroup atomic_uint*)&counters[cell / 2], 1u << (16 * (cell & 1)), memory_order_relaxed);
         }
@@ -496,13 +496,13 @@ kernel void indexKernel(constant IndexView& v [[buffer(0)]],
   }
   if (simd_any(any) && lane == 0) any_shared = 1;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (any_shared == 0) return; // (uniform over the threadgroup)
+  if (any_shared == 0) return; // (uniform over the threadgroup) [B091]
   device atomic_uint* query_histogram = query_histograms + ulong(job.query) * BINS;
   if (tid < BINS && tid >= min_count) // (the bins below min_count stay 0, and the cut reads none up to min_count)
   {
     const uint own = histogram[tid];
     if (own > 0) histogram[tid] = own + atomic_fetch_add_explicit(&query_histogram[tid], own, memory_order_relaxed);
-    else if (tid > min_count) histogram[tid] = atomic_load_explicit(&query_histogram[tid], memory_order_relaxed);
+    else if (tid > min_count) histogram[tid] = atomic_load_explicit(&query_histogram[tid], memory_order_relaxed); // [B131]
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0)
@@ -593,21 +593,21 @@ constant constexpr ulong F64_FRAC = 0x000FFFFFFFFFFFFFul;
 
 inline ulong shiftRightJam64(ulong a, uint dist)
 {
-  return dist < 63 ? (a >> dist) | ulong((a << ((0u - dist) & 63u)) != 0) : ulong(a != 0);
+  return dist < 63 ? (a >> dist) | ulong((a << ((0u - dist) & 63u)) != 0) : ulong(a != 0); // [B133]
 }
 
 inline ulong roundPackF64(ulong sign, int exp, ulong sig)
 {
   uint round_bits = uint(sig & 0x3FF);
-  if (uint(exp) >= 0x7FDu && exp < 0)
+  if (uint(exp) >= 0x7FDu && exp < 0) // [B134]
   {
     sig = shiftRightJam64(sig, uint(-exp));
     exp = 0;
     round_bits = uint(sig & 0x3FF);
   }
   sig = (sig + 0x200) >> 10;
-  if (round_bits == 0x200) sig &= ~ulong(1);
-  if (sig == 0) exp = 0;
+  if (round_bits == 0x200) sig &= ~ulong(1); // [B135]
+  if (sig == 0) exp = 0; // [B136]
   return (sign << 63) + (ulong(uint(exp)) << 52) + sig;
 }
 
@@ -626,9 +626,9 @@ inline ulong addMagsF64(ulong a, ulong b, ulong sign)
   const int diff = exp_a - exp_b;
   int exp_z;
   ulong sig_z;
-  if (diff == 0)
+  if (diff == 0) // [B138]
   {
-    if (exp_a == 0) return a + sig_b;
+    if (exp_a == 0) return a + sig_b; // [B137]
     exp_z = exp_a;
     sig_z = (0x0020000000000000ul + sig_a + sig_b) << 9;
   }
@@ -636,7 +636,7 @@ inline ulong addMagsF64(ulong a, ulong b, ulong sign)
   {
     sig_a <<= 9;
     sig_b <<= 9;
-    if (diff < 0)
+    if (diff < 0) // [B139]
     {
       exp_z = exp_b;
       sig_a = exp_a != 0 ? sig_a + 0x2000000000000000ul : sig_a << 1;
@@ -649,7 +649,7 @@ inline ulong addMagsF64(ulong a, ulong b, ulong sign)
       sig_b = shiftRightJam64(sig_b, uint(diff));
     }
     sig_z = 0x2000000000000000ul + sig_a + sig_b;
-    if (sig_z < 0x4000000000000000ul)
+    if (sig_z < 0x4000000000000000ul) // [B140]
     {
       --exp_z;
       sig_z <<= 1;
@@ -666,7 +666,7 @@ inline ulong subMagsF64(ulong a, ulong b, ulong sign)
   if (diff == 0)
   {
     long sig_diff = long(sig_a) - long(sig_b);
-    if (sig_diff == 0) return 0; // (+0 when rounding to nearest)
+    if (sig_diff == 0) return 0; // (+0 when rounding to nearest) [B141]
     if (exp_a != 0) --exp_a;
     if (sig_diff < 0)
     {
@@ -675,7 +675,7 @@ inline ulong subMagsF64(ulong a, ulong b, ulong sign)
     }
     int shift = int(clz(ulong(sig_diff))) - 11;
     int exp_z = exp_a - shift;
-    if (exp_z < 0)
+    if (exp_z < 0) // [B142]
     {
       shift = exp_a;
       exp_z = 0;
@@ -686,7 +686,7 @@ inline ulong subMagsF64(ulong a, ulong b, ulong sign)
   sig_b <<= 10;
   int exp_z;
   ulong sig_z;
-  if (diff < 0)
+  if (diff < 0) // [B143]
   {
     sign ^= 1;
     sig_a += exp_a != 0 ? 0x4000000000000000ul : sig_a;
@@ -710,7 +710,7 @@ inline ulong subMagsF64(ulong a, ulong b, ulong sign)
 inline ulong f64Add(ulong a, ulong b)
 {
   const ulong sign_a = a >> 63;
-  return sign_a == (b >> 63) ? addMagsF64(a, b, sign_a) : subMagsF64(a, b, sign_a);
+  return sign_a == (b >> 63) ? addMagsF64(a, b, sign_a) : subMagsF64(a, b, sign_a); // [B144]
 }
 
 /// float(a) of the double with the bits @p a
@@ -720,7 +720,7 @@ inline float f64ToF32(ulong a)
   int exp = int((a >> 52) & 0x7FF);
   const ulong frac = a & F64_FRAC;
   uint sig = uint(frac >> 22) | uint((frac & 0x3FFFFFul) != 0);
-  if (exp == 0 && sig == 0) return as_type<float>(sign << 31);
+  if (exp == 0 && sig == 0) return as_type<float>(sign << 31); // [B145]
   if (exp == 0x7FF) return as_type<float>(sign << 31 | 0x7F800000u | (sig != 0 ? 0x400000u : 0u));
   exp -= 0x381;
   sig |= 0x40000000u;
@@ -740,7 +740,7 @@ inline float f64ToF32(ulong a)
     }
   }
   sig = (sig + 0x40) >> 7;
-  if (round_bits == 0x40) sig &= ~1u;
+  if (round_bits == 0x40) sig &= ~1u; // [B146]
   if (sig == 0) exp = 0;
   return as_type<float>((sign << 31) + (uint(exp) << 23) + sig);
 }
@@ -793,9 +793,9 @@ constant bool WINDOWS_TG [[function_constant(1)]]; ///< the windows of a query i
 /// The bin of an m/z, ascending with it
 inline uint mzBin(constant PeptideView& v, float mz)
 {
-  if (!(mz >= 1.0f)) return 0;
+  if (!(mz >= 1.0f)) return 0; // [B044]
   const uint bin = as_type<uint>(mz) >> MZ_SHIFT;
-  return bin <= v.first_bin ? 0 : min(bin - v.first_bin, v.last_bin);
+  return bin <= v.first_bin ? 0 : min(bin - v.first_bin, v.last_bin); // [B045] [B046]
 }
 
 /// The peaks of a query: a bit per m/z bin, the ranks of the bounds per word of 64 bins, the bounds (threadgroup memory or
@@ -820,13 +820,13 @@ struct Peaks
       const uint b = as_type<uint>(mz) >> MZ_SHIFT;
       bin = b <= first_bin ? 0 : min(b - first_bin, last_bin);
     }
-    if (((bins[bin / 32] >> (bin % 32)) & 1) == 0) return 0;
+    if (((bins[bin / 32] >> (bin % 32)) & 1) == 0) return 0; // [B049]
     const uint word = bin / 64;
     uint below = lo_rank[word]; // lower bounds <= mz
-    for (const uint end = lo_rank[word + 1]; below < end && lo[below] <= mz; ++below) {}
+    for (const uint end = lo_rank[word + 1]; below < end && lo[below] <= mz; ++below) {} // [B050]
     uint ended = hi_rank[word]; // upper bounds < mz
-    for (const uint end = hi_rank[word + 1]; ended < end && hi[ended] < mz; ++ended) {}
-    return below - ended;
+    for (const uint end = hi_rank[word + 1]; ended < end && hi[ended] < mz; ++ended) {} // [B051]
+    return below - ended; // [B052]
   }
 };
 
@@ -844,7 +844,7 @@ struct ResidueReader
       word = i / 8;
       value = words[word];
     }
-    return uint(value >> (8 * (i % 8))) & 0x7F;
+    return uint(value >> (8 * (i % 8))) & 0x7F; // [B060]
   }
 };
 
@@ -854,14 +854,14 @@ inline bool applies(uint site, thread const PeptideEnds& ends)
 {
   switch (site)
   {
-    case SITE_ANYWHERE: return true;
-    case SITE_N_TERM: return ends.first;
-    case SITE_PROTEIN_N_TERM: return ends.first && ends.protein_first;
-    case SITE_C_TERM: return ends.last;
-    default: return ends.last && ends.protein_last;
+    case SITE_ANYWHERE: return true; // [B064]
+    case SITE_N_TERM: return ends.first; // [B065]
+    case SITE_PROTEIN_N_TERM: return ends.first && ends.protein_first; // [B066]
+    case SITE_C_TERM: return ends.last; // [B067]
+    default: return ends.last && ends.protein_last; // [B068]
   }
 }
-inline bool active(uint bits, uint slot) { return slot < 32 && ((bits >> slot) & 1) != 0; }
+inline bool active(uint bits, uint slot) { return slot < 32 && ((bits >> slot) & 1) != 0; } // [B074]
 
 inline uint residueSlots(constant PeptideModel& model, uint aa, thread const PeptideEnds& ends)
 {
@@ -896,8 +896,8 @@ struct Matches
 
   void lookUp(ulong mass)
   {
-    const float mz = f64ToF32(mass);
-    if (mz >= min_mz && mz <= max_mz) matches += peaks.count(mz);
+    const float mz = f64ToF32(mass); // [B075]
+    if (mz >= min_mz && mz <= max_mz) matches += peaks.count(mz); // [B071]
   }
 };
 
@@ -907,7 +907,7 @@ template <typename S>
 void slotFragments(constant PeptideModel& model, device const ulong* residue_words, device const uint* protein_start,
                    threadgroup const ulong* total_mass, Peptide p, bool electron, thread S& sink)
 {
-  const uint num_prefix = electron ? model.num_prefix_electron : model.num_prefix;
+  const uint num_prefix = electron ? model.num_prefix_electron : model.num_prefix; // [B072]
   const uint num_suffix = electron ? model.num_suffix_electron : model.num_suffix;
   const uint protein = protein_start[p.protein];
   const ulong begin = ulong(protein) + p.start;
@@ -921,7 +921,7 @@ void slotFragments(constant PeptideModel& model, device const ulong* residue_wor
   uint slot = 0;
   if (bits != 0)
   {
-    ends.protein_first = p.start == 0 || (model.clip_nterm_methionine != 0 && p.start == 1 && residue_at.at(protein) == 'M');
+    ends.protein_first = p.start == 0 || (model.clip_nterm_methionine != 0 && p.start == 1 && residue_at.at(protein) == 'M'); // [B069]
     ends.protein_last = begin + length == ulong(protein_start[p.protein + 1]);
     for (uint m = model.nterm_mods; m < model.cterm_mods; ++m)
     {
@@ -934,10 +934,10 @@ void slotFragments(constant PeptideModel& model, device const ulong* residue_wor
   ulong prefix = 0;
   for (uint i = 0; i < length; ++i)
   {
-    if (bits == 0 && i + 1 == length) break;
+    if (bits == 0 && i + 1 == length) break; // [B061]
     const uint aa = residue_at.at(begin + i);
     ulong mass = total_mass[aa];
-    if (bits != 0 && model.residue_mods[aa] != model.residue_mods[aa + 1])
+    if (bits != 0 && model.residue_mods[aa] != model.residue_mods[aa + 1]) // [B062]
     {
       ends.first = i == 0;
       ends.last = i + 1 == length;
@@ -946,10 +946,10 @@ void slotFragments(constant PeptideModel& model, device const ulong* residue_wor
       slot += residueSlots(model, aa, ends);
       mass = f64Add(model.residue_mass[aa], delta);
     }
-    if (i == 0) prefix = f64Add(model.proton, nterm);
+    if (i == 0) prefix = f64Add(model.proton, nterm); // [B063]
     if (i + 1 == length) break;
     prefix = f64Add(prefix, mass);
-    if (i + 1 <= model.min_ion_index) continue;
+    if (i + 1 <= model.min_ion_index) continue; // [B070]
     for (uint k = 0; k < num_prefix; ++k) sink.lookUp(f64Add(prefix, model.prefix_offsets[k]));
   }
   if (bits != 0)
@@ -974,7 +974,7 @@ void slotFragments(constant PeptideModel& model, device const ulong* residue_wor
     {
       ends.first = false;
       ends.last = i == 0;
-      slot -= residueSlots(model, aa, ends);
+      slot -= residueSlots(model, aa, ends); // [B073]
       ulong delta = model.fixed_delta[aa];
       applySlots(model, aa, ends, bits, slot, delta, ignored, ignored);
       mass = f64Add(model.residue_mass[aa], delta);
@@ -991,7 +991,7 @@ uint countPeptide(constant PeptideModel& model, device const ulong* residue_word
 {
   sink.matches = 0;
   slotFragments(model, residue_words, protein_start, total_mass, p, electron, sink);
-  return sink.matches;
+  return sink.matches; // [B090]
 }
 
 /// decodedFragments() + countDecoded() of FragmentCounter.cu for decoded modifications (not SLOT_PATH): the same sums in
@@ -1014,7 +1014,7 @@ uint countDecoded(constant PeptideModel& model, device const ulong* residue_word
   {
     const uint aa = residue_at.at(begin + i);
     ulong mass = total_mass[aa];
-    if (ahead != 0 && (next & 0xFF) >> 2 == i)
+    if (ahead != 0 && (next & 0xFF) >> 2 == i) // [B087]
     {
       mass = f64Add(model.residue_mass[aa], f64Add(model.fixed_delta[aa], model.modifications[model.residue_mods[aa] + (next & 3)].delta));
       next >>= 8;
@@ -1024,11 +1024,11 @@ uint countDecoded(constant PeptideModel& model, device const ulong* residue_word
     {
       ulong nterm = model.fixed_nterm;
       const uint code = mods & 7;
-      if (code != 0) nterm = f64Add(nterm, model.modifications[code < 4 ? model.nterm_mods + code - 1 : model.residue_mods[aa] + code - 4].delta);
+      if (code != 0) nterm = f64Add(nterm, model.modifications[code < 4 ? model.nterm_mods + code - 1 : model.residue_mods[aa] + code - 4].delta); // [B088]
       prefix = f64Add(model.proton, nterm);
     }
     prefix = f64Add(prefix, mass);
-    if (i + 1 <= model.min_ion_index) continue;
+    if (i + 1 <= model.min_ion_index) continue; // [B089]
     for (uint k = 0; k < num_prefix; ++k) sink.lookUp(f64Add(prefix, model.prefix_offsets[k]));
   }
 
@@ -1070,13 +1070,13 @@ void countCells(constant PeptideModel& model, device const Peptide* peptides, de
   {
     const uint i = k * PEPTIDE_BLOCK + tid;
     uint count = 0;
-    if (i < job.count)
+    if (i < job.count) // [B053]
     {
       const Peptide p = peptides[job.first + i];
-      if (MOD_PATH == 0 || (MOD_PATH == 1 && p.mods == SLOT_PATH)) count = countPeptide(model, residues, protein_start, total_mass, p, electron, sink);
-      else count = countDecoded(model, residues, protein_start, total_mass, p, electron, sink);
+      if (MOD_PATH == 0 || (MOD_PATH == 1 && p.mods == SLOT_PATH)) count = countPeptide(model, residues, protein_start, total_mass, p, electron, sink); // [B054] [B055]
+      else count = countDecoded(model, residues, protein_start, total_mass, p, electron, sink); // [B056]
     }
-    counts[i] = ushort(count);
+    counts[i] = ushort(count); // [B057]
   }
 }
 
@@ -1122,7 +1122,7 @@ kernel void peptideKernel(constant PeptideModel& model [[buffer(0)]],
 
   for (uint i = tid; i < 128; i += PEPTIDE_BLOCK) total_mass[i] = f64Add(model.residue_mass[i], model.fixed_delta[i]);
   for (uint i = tid; i < 2 * WORDS; i += PEPTIDE_BLOCK) bins[i] = 0;
-  if (WINDOWS_TG)
+  if (WINDOWS_TG) // [B043]
   {
     for (uint i = tid; i < num_windows; i += PEPTIDE_BLOCK)
     {
@@ -1135,14 +1135,14 @@ kernel void peptideKernel(constant PeptideModel& model [[buffer(0)]],
   for (uint i = tid; i < num_windows; i += PEPTIDE_BLOCK)
   {
     const uint last = mzBin(view, hi_device[i]);
-    for (uint b = mzBin(view, lo_device[i]); b <= last; b = (b / 32 + 1) * 32)
+    for (uint b = mzBin(view, lo_device[i]); b <= last; b = (b / 32 + 1) * 32) // [B047]
     {
       const uint upto = min(last, b | 31u) % 32;
       atomic_fetch_or_explicit((threadgroup atomic_uint*)&bins[b / 32], (0xFFFFFFFFu << (b % 32)) & (0xFFFFFFFFu >> (31 - upto)),
                                memory_order_relaxed);
     }
   }
-  for (uint w = tid; w <= WORDS; w += PEPTIDE_BLOCK)
+  for (uint w = tid; w <= WORDS; w += PEPTIDE_BLOCK) // [B048]
   {
     uint first = 0, last = num_windows;
     while (first < last)
@@ -1162,13 +1162,13 @@ kernel void peptideKernel(constant PeptideModel& model [[buffer(0)]],
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const bool electron = query.electron != 0;
+  const bool electron = query.electron != 0; // [B058]
   if (WINDOWS_TG)
   {
     const Peaks<threadgroup const float*> peaks{bins, lo_rank, hi_rank, lo_tg, hi_tg, view.first_bin, view.last_bin};
     countCells(model, peptides, residues, protein_start, total_mass, job, electron, peaks, counts, tid);
   }
-  else
+  else // [B042]
   {
     const Peaks<device const float*> peaks{bins, lo_rank, hi_rank, lo_device, hi_device, view.first_bin, view.last_bin};
     countCells(model, peptides, residues, protein_start, total_mass, job, electron, peaks, counts, tid);
@@ -1183,7 +1183,7 @@ kernel void peptideKernel(constant PeptideModel& model [[buffer(0)]],
   for (uint c = cells; c < cells + PEPTIDE_CELLS; ++c)
   {
     const uint n = counts[c];
-    if (n >= min_count) atomic_fetch_add_explicit((threadgroup atomic_uint*)&histogram[min(n, BINS - 1)], 1u, memory_order_relaxed);
+    if (n >= min_count) atomic_fetch_add_explicit((threadgroup atomic_uint*)&histogram[min(n, BINS - 1)], 1u, memory_order_relaxed); // [B092]
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   device atomic_uint* query_histogram = query_histograms + ulong(job.query) * BINS;
@@ -1200,7 +1200,7 @@ kernel void peptideKernel(constant PeptideModel& model [[buffer(0)]],
     for (; bin > min_count; --bin)
     {
       sum += histogram[bin];
-      if (sum >= top_n) break;
+      if (sum >= top_n) break; // [B093]
     }
     cut_shared = max(bin, min_count);
   }
@@ -1220,7 +1220,7 @@ kernel void peptideKernel(constant PeptideModel& model [[buffer(0)]],
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint k = 0; k < warp; ++k) before += histogram[k];
 
-  const uint take = before >= top_n ? 0 : min(at, top_n - before);
+  const uint take = before >= top_n ? 0 : min(at, top_n - before); // [B094]
   const uint n = above + take;
   uint mine = simd_prefix_exclusive_sum(n);
   if (lane == WARP - 1) key_totals[warp] = mine + n;
@@ -1233,18 +1233,18 @@ kernel void peptideKernel(constant PeptideModel& model [[buffer(0)]],
     uint reserved = total == 0 ? 0 : atomic_load_explicit(&num_keys[0], memory_order_relaxed);
     while (total != 0)
     {
-      if (ulong(reserved) + total > ulong(params.capacity))
+      if (ulong(reserved) + total > ulong(params.capacity)) // [B095]
       {
         atomic_fetch_or_explicit(&num_keys[1], 1u, memory_order_relaxed);
         reserved = 0xFFFFFFFFu;
         break;
       }
-      if (atomic_compare_exchange_weak_explicit(&num_keys[0], &reserved, reserved + total, memory_order_relaxed, memory_order_relaxed)) break;
+      if (atomic_compare_exchange_weak_explicit(&num_keys[0], &reserved, reserved + total, memory_order_relaxed, memory_order_relaxed)) break; // [B059]
     }
     base_shared = reserved;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (n == 0 || base_shared == 0xFFFFFFFFu) return;
+  if (n == 0 || base_shared == 0xFFFFFFFFu) return; // [B096]
   uint out = base_shared + mine;
   uint taken = 0;
   for (uint c = cells; c < cells + PEPTIDE_CELLS; ++c)
@@ -1334,7 +1334,7 @@ struct BinWriter
     if (!(mz >= min_mz && mz <= max_mz)) return;
     const uint bits = as_type<uint>(mz);
     const uint bin = (bits >> MZ_SHIFT) - bin0;
-    if (at < end) out[at] = ulong(bin) << 32 | ((bits & ((1u << MZ_SHIFT) - 1)) | local << MZ_SHIFT | (bin & (GROUP - 1)) << (MZ_SHIFT + SLICE_BITS));
+    if (at < end) out[at] = ulong(bin) << 32 | ((bits & ((1u << MZ_SHIFT) - 1)) | local << MZ_SHIFT | (bin & (GROUP - 1)) << (MZ_SHIFT + SLICE_BITS)); // [B119]
     ++at;
   }
 };
@@ -1371,16 +1371,16 @@ kernel void binCountKernel(constant PeptideModel& model [[buffer(0)]],
   const uint n = uint(min(ulong(SLICE), v.num_peptides - first));
   BinCounter counter{(device atomic_uint*)row, v.bin0, v.min_mz, v.max_mz, false, 0};
   device const Peptide* mine = peptides + (ulong(group) << SLICE_BITS);
-  for (uint p = tid * BUILD_BLOCK, end = min(p + BUILD_BLOCK, n); p < end; ++p)
+  for (uint p = tid * BUILD_BLOCK, end = min(p + BUILD_BLOCK, n); p < end; ++p) // [B114]
   {
     if (cancelled(cancel)) break;
-    slotFragments(model, residues, protein_start, total_mass, mine[p], false, counter);
+    slotFragments(model, residues, protein_start, total_mass, mine[p], false, counter); // [B115]
   }
   block_total[ulong(s) * BUILD_THREADS + tid] = counter.n;
-  if (counter.overflow) atomic_fetch_or_explicit(&errors, BUILD_BIN_OVERFLOW, memory_order_relaxed);
+  if (counter.overflow) atomic_fetch_or_explicit(&errors, BUILD_BIN_OVERFLOW, memory_order_relaxed); // [B116]
   if (tid == 0) stop = cancelled(cancel) ? 1u : 0u;
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-  if (stop != 0) return; // (the same for the whole threadgroup)
+  if (stop != 0) return; // (the same for the whole threadgroup) [B123]
 
   // the bin starts within each group: a simdgroup per group, a lane per word of two bins
   for (uint g = simd; g < v.num_groups; g += BUILD_SIMDS)
@@ -1393,7 +1393,7 @@ kernel void binCountKernel(constant PeptideModel& model [[buffer(0)]],
     if (lane == WARP - 1)
     {
       group_total[g] = sum;
-      if (sum > 0xFFFFu) atomic_fetch_or_explicit(&errors, BUILD_GROUP_OVERFLOW, memory_order_relaxed);
+      if (sum > 0xFFFFu) atomic_fetch_or_explicit(&errors, BUILD_GROUP_OVERFLOW, memory_order_relaxed); // [B117]
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1404,7 +1404,7 @@ kernel void binCountKernel(constant PeptideModel& model [[buffer(0)]],
     const uint per = (v.num_groups + WARP - 1) / WARP;
     const uint lo = min(lane * per, v.num_groups), hi = min(lo + per, v.num_groups);
     uint own = 0;
-    for (uint g = lo; g < hi; ++g) own += group_total[g];
+    for (uint g = lo; g < hi; ++g) own += group_total[g]; // [B118]
     uint at = simd_prefix_exclusive_sum(own);
     device uint* groups = group_start + ulong(s) * v.num_groups;
     for (uint g = lo; g < hi; ++g)
@@ -1492,7 +1492,7 @@ kernel void binFillKernel(constant PeptideModel& model [[buffer(0)]],
       writer.local = p;
       slotFragments(model, residues, protein_start, total_mass, mine[p], false, writer);
     }
-    if (writer.at != writer.end && !cancelled(cancel)) atomic_fetch_or_explicit(error, BUILD_MISMATCH, memory_order_relaxed);
+    if (writer.at != writer.end && !cancelled(cancel)) atomic_fetch_or_explicit(error, BUILD_MISMATCH, memory_order_relaxed); // [B121]
   }
   // the buckets: bucket k holds the bins b with floor(start(b) * 256 / total) = k (whole bins, consecutive)
   {
@@ -1583,12 +1583,12 @@ kernel void binFillKernel(constant PeptideModel& model [[buffer(0)]],
       if ((i - lo) % BUILD_POLL == BUILD_POLL - 1 && cancelled(cancel)) return;
       const ulong it = b[i];
       const uint bin = uint(it >> 32);
-      if (bin < b0 || bin >= b1) // (cannot happen with consistent rows)
+      if (bin < b0 || bin >= b1) // (cannot happen with consistent rows) [B122]
       {
         atomic_fetch_or_explicit(error, BUILD_MISMATCH, memory_order_relaxed);
         return;
       }
-      const uint at = cursor[bin]++;
+      const uint at = cursor[bin]++; // [B120]
       if (at < total) entries[at] = uint(it);
     }
   }

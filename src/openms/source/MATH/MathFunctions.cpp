@@ -91,6 +91,26 @@ void RandomShuffler::portable_random_shuffle(std::string::iterator first, std::s
   }
 }
 
+void RandomShuffler::portable_random_shuffle(std::vector<Size>::iterator first, std::vector<Size>::iterator last)
+{
+  // the same algorithm as the template. The draws do not depend on the elements: they are made some swaps ahead, and the
+  // memory they point to, all over a range that no cache holds, arrives for several of them at a time
+  constexpr std::ptrdiff_t ahead = 64;
+  std::array<std::ptrdiff_t, ahead> drawn;
+  for (auto i = last - first; i > 1;)
+  {
+    const std::ptrdiff_t n = std::min(ahead, i - 1);
+    for (std::ptrdiff_t k = 0; k < n; ++k)
+    {
+      drawn[k] = drawIndex(rng_, i - k - 1);
+#if defined(__GNUC__) || defined(__clang__)
+      __builtin_prefetch(&first[drawn[k]], 1);
+#endif
+    }
+    for (std::ptrdiff_t k = 0; k < n; ++k, --i) { std::iter_swap(first + i - 1, first + drawn[k]); }
+  }
+}
+
 double log_binomial_coef(unsigned n, unsigned k)
 {
   // Handle edge cases for improved numerical stability

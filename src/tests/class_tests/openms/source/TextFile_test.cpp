@@ -15,6 +15,11 @@
 #include <iostream>
 #include <vector>
 
+#ifndef _WIN32
+#include <csignal>
+#include <sys/resource.h>
+#endif
+
 using namespace OpenMS;
 using namespace std;
 
@@ -153,6 +158,31 @@ START_SECTION((void store(const std::string& filename) ))
   TEST_EQUAL(StringUtils::trimmed(std::string(*file_it)) == "line2",true);
   ++file_it;
   TEST_EQUAL(StringUtils::trimmed(std::string(*file_it)) == "line3",true);
+
+#ifndef _WIN32
+  // a file that cannot be written completely: a limit of the file size makes the writes fail like a full disk does
+  // (the 100 bytes are written by the close only)
+  rlimit old_limit;
+  ABORT_IF(getrlimit(RLIMIT_FSIZE, &old_limit) != 0)
+  rlimit limit = old_limit;
+  limit.rlim_cur = 64;
+  const auto old_handler = std::signal(SIGXFSZ, SIG_IGN);
+  for (const Size size : {100, 200000})
+  {
+    TextFile text;
+    text.addLine(std::string(size, 'x'));
+    std::string cut;
+    NEW_TMP_FILE(cut)
+    bool reported = false;
+    setrlimit(RLIMIT_FSIZE, &limit);
+    try { text.store(cut); }
+    catch (const Exception::UnableToCreateFile&) { reported = true; }
+    setrlimit(RLIMIT_FSIZE, &old_limit);
+    STATUS(size << " bytes")
+    TEST_TRUE(reported)
+  }
+  std::signal(SIGXFSZ, old_handler);
+#endif
 END_SECTION
 
 

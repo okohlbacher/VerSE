@@ -381,6 +381,7 @@ namespace OpenMS
     /// protein that starts with M, a site of @p rule) with the key of the @p key_length residues from there, sorted.
     /// Filled in parallel by chunks of proteins, grouped by the first three residues (the highest bytes of the key), then
     /// each group sorted on its own (as metStartTable(), with the counts of a chunk next to each other, and a radix sort).
+    /// Throws std::bad_alloc if the memory for the table is not free.
     SiteStartTable siteStartTable(const std::vector<FASTAFile::FASTAEntry>& db, const Size key_length, const SegmentRule& rule)
     {
       const auto group_of = [&](const std::string& protein, Size position)
@@ -419,6 +420,10 @@ namespace OpenMS
       }
       SiteStartTable table;
       table.size = group_start[groups];
+      // (for 38.8 million proteins an estimated 21 to 24 GiB: Linux grants them also where they are not free, and ends the
+      // process while they are filled)
+      const size_t memory = VerSEResources::availableMemory(); // (0: unknown)
+      if (memory > 0 && table.size * sizeof(SiteStart) > memory) { throw std::bad_alloc(); }
       table.starts.reset(new SiteStart[table.size]); // (not initialised: every element is filled below)
       SiteStart* const starts = table.starts.get();
 #pragma omp parallel for schedule(dynamic, 1)
@@ -561,8 +566,8 @@ namespace OpenMS
     }
 
     /// The site-start table (siteStartTable()) of @p db for @p key_length (<= 8) and @p rule of the enzyme
-    /// @p enzyme_name; nullptr if the table of this key length was built for another enzyme or could not be allocated
-    /// (then the caller passes over the database)
+    /// @p enzyme_name; nullptr if the table of this key length was built for another enzyme or the memory for it was not
+    /// free (then the caller passes over the database)
     const SiteStartTable* siteStarts(const std::vector<FASTAFile::FASTAEntry>& db, const Size key_length,
                                      const std::string& enzyme_name, const SegmentRule& rule)
     {
@@ -689,13 +694,22 @@ namespace OpenMS
     }
     std::vector<std::string_view> residues(candidates.size());
     std::vector<std::vector<Occurrence>> occurrences(candidates.size());
+    FirstError error; // (an allocation failure)
 #pragma omp parallel for schedule(dynamic, 64)
     for (SignedSize i = 0; i < static_cast<SignedSize>(candidates.size()); ++i)
     {
-      const FragmentIndex::Peptide& peptide = peptides[candidates[i]];
-      residues[i] = std::string_view(db[peptide.protein_idx].sequence).substr(peptide.sequence_.first, peptide.sequence_.second);
-      if (index_occurrences) index.getProteinOccurrences(candidates[i], db, occurrences[i]);
+      try
+      {
+        const FragmentIndex::Peptide& peptide = peptides[candidates[i]];
+        residues[i] = std::string_view(db[peptide.protein_idx].sequence).substr(peptide.sequence_.first, peptide.sequence_.second);
+        if (index_occurrences) index.getProteinOccurrences(candidates[i], db, occurrences[i]);
+      }
+      catch (...)
+      {
+        error.set(i);
+      }
     }
+    error.rethrow();
     mapSequences_(mapping, residues, std::move(occurrences), index_occurrences, db, indexer_parameters, cache);
     return mapping;
   }
@@ -1051,18 +1065,27 @@ namespace OpenMS
     }
     std::vector<Size> hit_entry(first_hit.back());
     bool all_mapped = true;
+    FirstError error; // (an allocation failure)
 #pragma omp parallel for schedule(dynamic, 64) reduction(&& : all_mapped)
     for (SignedSize i = 0; i < static_cast<SignedSize>(peptide_ids.size()); ++i)
     {
-      const std::vector<PeptideHit>& hits = peptide_ids[i].getHits();
-      for (Size h = 0; h < hits.size(); ++h)
+      try
       {
-        const Size entry = mapping.find(hits[h].getSequence().toUnmodifiedString());
-        const bool mapped = entry < mapping.sequences.size() && !mapping.occurrences[entry].empty();
-        all_mapped = all_mapped && mapped;
-        if (mapped) hit_entry[first_hit[i] + h] = entry;
+        const std::vector<PeptideHit>& hits = peptide_ids[i].getHits();
+        for (Size h = 0; h < hits.size(); ++h)
+        {
+          const Size entry = mapping.find(hits[h].getSequence().toUnmodifiedString());
+          const bool mapped = entry < mapping.sequences.size() && !mapping.occurrences[entry].empty();
+          all_mapped = all_mapped && mapped;
+          if (mapped) hit_entry[first_hit[i] + h] = entry;
+        }
+      }
+      catch (...)
+      {
+        error.set(i);
       }
     }
+    error.rethrow();
     if (!all_mapped)
     {
       fallback_reason = "a hit whose sequence was not mapped: with an ambiguous residue, longer than 127 residues, or no longer than aaa_max";
@@ -1113,43 +1136,59 @@ namespace OpenMS
     for (SignedSize i = 0; i < static_cast<SignedSize>(peptide_ids.size()); ++i)
     {
       std::vector<PeptideHit>& hits = peptide_ids[i].getHits();
-      for (Size h = 0; h < hits.size(); ++h)
+      try
       {
-        PeptideHit& hit = hits[h];
-        const std::vector<Occurrence>& occurrences = mapping.occurrences[hit_entry[first_hit[i] + h]];
-        const Size length = hit.getSequence().size();
-        std::vector<PeptideEvidence> evidences;
-        evidences.reserve(occurrences.size());
-        bool in_target = false, in_decoy = false;
-        Size protein_count = 0;
-        UInt32 last_protein = std::numeric_limits<UInt32>::max();
-        for (const auto& [protein, position] : occurrences)
+        for (Size h = 0; h < hits.size(); ++h)
         {
-          const std::string& sequence = db[protein].sequence;
-          const char before = (position == 0) ? PeptideEvidence::N_TERMINAL_AA : sequence[position - 1];
-          const char after = (position + length >= sequence.size()) ? PeptideEvidence::C_TERMINAL_AA : sequence[position + length];
-          evidences.emplace_back(db[protein].identifier, static_cast<Int>(position), static_cast<Int>(position + length) - 1, before, after);
-          if (protein != last_protein)
+          PeptideHit& hit = hits[h];
+          const std::vector<Occurrence>& occurrences = mapping.occurrences[hit_entry[first_hit[i] + h]];
+          const Size length = hit.getSequence().size();
+          std::vector<PeptideEvidence> evidences;
+          evidences.reserve(occurrences.size());
+          bool in_target = false, in_decoy = false;
+          Size protein_count = 0;
+          UInt32 last_protein = std::numeric_limits<UInt32>::max();
+          for (const auto& [protein, position] : occurrences)
           {
-            last_protein = protein;
-            ++protein_count;
+            const std::string& sequence = db[protein].sequence;
+            const char before = (position == 0) ? PeptideEvidence::N_TERMINAL_AA : sequence[position - 1];
+            const char after = (position + length >= sequence.size()) ? PeptideEvidence::C_TERMINAL_AA : sequence[position + length];
+            evidences.emplace_back(db[protein].identifier, static_cast<Int>(position), static_cast<Int>(position + length) - 1, before, after);
+            if (protein != last_protein)
+            {
+              last_protein = protein;
+              ++protein_count;
+            }
+            (is_decoy[protein] ? in_decoy : in_target) = true;
           }
-          (is_decoy[protein] ? in_decoy : in_target) = true;
+          hit.setPeptideEvidences(std::move(evidences));
+          hit.setMetaValue(target_decoy, (in_target && in_decoy) ? target_and_decoy : (in_target ? target : decoy));
+          hit.setMetaValue(protein_references, protein_count == 1 ? unique : non_unique);
         }
-        hit.setPeptideEvidences(std::move(evidences));
-        hit.setMetaValue(target_decoy, (in_target && in_decoy) ? target_and_decoy : (in_target ? target : decoy));
-        hit.setMetaValue(protein_references, protein_count == 1 ? unique : non_unique);
+      }
+      catch (...)
+      {
+        error.set(i);
       }
     }
+    error.rethrow();
 
     // the protein hits: the proteins of the hits (keep_unreferenced_proteins = false), in database order
     std::vector<ProteinHit> protein_hits(proteins.size());
 #pragma omp parallel for schedule(static)
     for (SignedSize k = 0; k < static_cast<SignedSize>(proteins.size()); ++k)
     {
-      protein_hits[k].setAccession(db[proteins[k]].identifier);
-      protein_hits[k].setMetaValue(target_decoy, is_decoy[proteins[k]] ? decoy : target);
+      try
+      {
+        protein_hits[k].setAccession(db[proteins[k]].identifier);
+        protein_hits[k].setMetaValue(target_decoy, is_decoy[proteins[k]] ? decoy : target);
+      }
+      catch (...)
+      {
+        error.set(k);
+      }
     }
+    error.rethrow();
     protein_ids[0].getHits() = std::move(protein_hits);
 
     // PeptideIndexing's settings, as it records them

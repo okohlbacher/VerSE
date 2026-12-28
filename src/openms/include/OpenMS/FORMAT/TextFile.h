@@ -75,7 +75,8 @@ public:
 
       @note This function uses platform-dependent line breaks
 
-      @exception Exception::UnableToCreateFile is thrown if the file could not be created
+      @exception Exception::UnableToCreateFile is thrown if the file could not be created or could not be written completely
+                 (e.g. disk full); then a partial file may remain
     */
     void store(const std::string& filename);
 

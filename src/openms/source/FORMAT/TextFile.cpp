@@ -106,7 +106,12 @@ namespace OpenMS
         os << it << "\n";
       }
     }
-    os.close();
+    os.close(); // (writes what is still buffered)
+    if (!os)
+    {
+      throw Exception::UnableToCreateFile(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, filename,
+                                          "writing the file failed (e.g. disk full or I/O error)");
+    }
   }
 
   std::istream& TextFile::getLine(std::istream& is, std::string& t)

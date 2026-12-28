@@ -436,6 +436,42 @@ START_SECTION(([EXTRA] the progress position is the file size after the last ent
 }
 END_SECTION
 
+START_SECTION(([EXTRA] position() after an entry is the start of the next one with any line ends and lengths, and readNext() goes on from there))
+{
+  const vector<FASTAFile::FASTAEntry> entries{{"P1", "the first one", "PEPTIDE"}, {"P2", "", std::string(100000, 'A') + "K"}, {"P3", "x", "SEQ"}, {"P4", "", "K"}};
+  for (const std::string end : {"\n", "\r\n"})
+  {
+    for (const Size line_length : {60, 200000}) // (the second one: a line longer than the buffer of any stream)
+    {
+      std::string content;
+      vector<std::streamoff> starts;
+      for (const FASTAFile::FASTAEntry& entry : entries)
+      {
+        starts.push_back(static_cast<std::streamoff>(content.size()));
+        content += ">" + entry.identifier + (entry.description.empty() ? "" : " " + entry.description) + end;
+        for (Size at = 0; at < entry.sequence.size(); at += line_length) { content += entry.sequence.substr(at, line_length) + end; }
+      }
+      FASTAFile file;
+      file.readStart(writeFASTA(content));
+      FASTAFile::FASTAEntry entry;
+      for (Size i = 0; i < entries.size(); ++i)
+      {
+        TEST_EQUAL(static_cast<std::streamoff>(file.position()), starts[i])
+        TEST_EQUAL(file.readNext(entry), true)
+        TEST_EQUAL(entry == entries[i], true)
+      }
+      TEST_EQUAL(file.atEnd(), true)
+      for (const Size i : {3, 1, 2, 0})
+      {
+        TEST_EQUAL(file.setPosition(starts[i]), true)
+        TEST_EQUAL(file.readNext(entry), true)
+        TEST_EQUAL(entry == entries[i], true)
+      }
+    }
+  }
+}
+END_SECTION
+
 /////////////////////////////////////////////////////////////
 /////////////////////////////////////////////////////////////
 END_TEST

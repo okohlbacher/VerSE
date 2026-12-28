@@ -37,6 +37,8 @@
 #include <array>
 #include <cmath>
 #include <exception>
+#include <functional>
+#include <string>
 #include <utility>
 
 #ifdef _OPENMP
@@ -48,6 +50,21 @@ using namespace std;
 namespace OpenMS
 {
   using namespace Internal::VerSEAlgorithmHelpers;
+
+  UInt64 VerSEAlgorithm::CandidatePoolStats_::peptideKey(const AASequence& peptide)
+  {
+    // The one-letter codes outside the brackets of modifications are the residues. (I and L with a modification keep
+    // its name, so "I(Label:13C(6))" and "L(Label:13C(6))" are the same peptide too.)
+    std::string sequence = peptide.toString();
+    int depth = 0;
+    for (char& c : sequence)
+    {
+      if (c == '(' || c == '[') { ++depth; }
+      else if (c == ')' || c == ']') { --depth; }
+      else if (depth == 0 && (c == 'I' || c == 'J')) { c = 'L'; }
+    }
+    return std::hash<std::string>{}(sequence);
+  }
 
   double VerSEAlgorithm::CandidatePoolStats_::zScore(double score) const
   {
@@ -345,7 +362,8 @@ namespace OpenMS
     std::vector<float> delta_scores(annotated_hits.size(), 0.0f);
     std::vector<float> hyperscore_zscores(annotated_hits.size(), 0.0f);
     std::vector<float> ln_num_candidates(annotated_hits.size(), 0.0f);
-#pragma omp parallel for default(none) shared(annotated_hits, top_hits, pool_stats, delta_scores, hyperscore_zscores, ln_num_candidates)
+    FirstError error; // (an allocation failure)
+#pragma omp parallel for default(none) shared(annotated_hits, top_hits, pool_stats, delta_scores, hyperscore_zscores, ln_num_candidates, error)
     for (SignedSize scan_index = 0; scan_index < (SignedSize)annotated_hits.size(); ++scan_index)
     {
       const CandidatePoolStats_& stats = pool_stats[scan_index];
@@ -361,8 +379,10 @@ namespace OpenMS
       Size topn = top_hits > hits.size() ? hits.size() : top_hits;
       std::partial_sort(hits.begin(), hits.begin() + topn, hits.end(), AnnotatedHit_::hasBetterScore);
       hits.resize(topn);
-      hits.shrink_to_fit();
+      try { hits.shrink_to_fit(); } // (allocates)
+      catch (...) { error.set(scan_index); }
     }
+    error.rethrow();
 
     bool annotation_precursor_error_ppm = std::find(annotate_psm_.begin(), annotate_psm_.end(), Constants::UserParam::PRECURSOR_ERROR_PPM_USERPARAM) != annotate_psm_.end();
     bool annotation_fragment_error_ppm = std::find(annotate_psm_.begin(), annotate_psm_.end(), Constants::UserParam::FRAGMENT_ERROR_MEDIAN_PPM_USERPARAM) != annotate_psm_.end();
@@ -539,15 +559,19 @@ namespace OpenMS
     AlignmentScratch_ alignment_scratch;
     std::vector<double> evidence_alternatives;
     // the theoretical spectrum without ion names, see below
-    MSSpectrum coded_spec;
+    std::optional<MSSpectrum> coded_spec_of_thread;
+    try { coded_spec_of_thread.emplace(); } // (allocates)
+    catch (...) { error.set(-1); }
     std::vector<uint8_t> coded_series;
     std::vector<UInt> coded_ordinals;
     std::vector<Int> coded_charges;
 #pragma omp for schedule(dynamic, 16)
     for (SignedSize scan_index = 0; scan_index < (SignedSize)annotated_hits.size(); ++scan_index)
     {
-      if (!annotated_hits[scan_index].empty())
+      if (annotated_hits[scan_index].empty() || !coded_spec_of_thread) continue;
+      try
       {
+        MSSpectrum& coded_spec = *coded_spec_of_thread;
         const MSSpectrum& spec = exp[scan_index];
         const TheoreticalSpectrumGenerator& tsg = generators.forSpectrum(spec);
         // create empty PeptideIdentification object and fill meta data
@@ -680,11 +704,12 @@ namespace OpenMS
 
           // The pool features describe the hit they are on: the best hit gets best minus runner-up and the z-score of
           // the best score; a hit below it (the runner-up that rescoring:top_hits 2 gives Percolator, or a hit of
-          // report:top_hits > 1) gets its own score minus the best (<= 0, as Sage's delta_best) and the z-score of
+          // report:top_hits > 1) gets its own score minus the best (<= 0, as Sage's delta_best; its I/L twin has the
+          // same runner-up as the best hit) and the z-score of
           // its own score against the same pool. With the values of the best hit, the runner-up looked as well
           // separated from the other candidates as the best hit to Percolator. (The best score of the pool is that of
           // the best hit, except for a co-isolated precursor, whose hits leave out the peptide of its spectrum.)
-          ph.setMetaValue(mv_delta_score, best_hit ? delta_scores[scan_index] : static_cast<float>(ah.score - stats.best));
+          ph.setMetaValue(mv_delta_score, best_hit ? delta_scores[scan_index] : static_cast<float>(stats.deltaScore(ah.score, sequence)));
 
           if (annotation_hyperscore_zscore)
           {
@@ -909,12 +934,18 @@ namespace OpenMS
 #pragma omp critical (peptide_ids_access)
           {
             //clang-tidy: seems to be a false-positive in combination with omp
-            peptide_ids.push_back(std::move(pi));
+            try { peptide_ids.push_back(std::move(pi)); }
+            catch (...) { error.set(scan_index); } // (it must not leave the critical section either)
           }
         }
       }
+      catch (...)
+      {
+        error.set(scan_index);
+      }
     }
     } // omp parallel
+    error.rethrow();
 
 #ifdef _OPENMP
     // we need to sort the peptide_ids by scan_index in order to have the same output in the idXML-file
@@ -1211,16 +1242,25 @@ namespace OpenMS
     struct Row { double score; bool decoy; Size index; };
     std::vector<Row> candidate(n_ids);
     std::vector<signed char> label(n_ids, -1);
+    FirstError error; // (an allocation failure)
 #pragma omp parallel for schedule(static)
     for (SignedSize i = 0; i < static_cast<SignedSize>(n_ids); ++i)
     {
       if (scans[i] < 0) continue;
       const PeptideHit& top = best_hit(peptide_ids[i]);
       if (!top.metaValueExists(mv_target_decoy)) continue;
-      const bool decoy = top.getMetaValue(mv_target_decoy).toString() == "decoy";
-      candidate[i] = {peptide_ids[i].isHigherScoreBetter() ? top.getScore() : -top.getScore(), decoy, static_cast<Size>(i)};
-      label[i] = decoy ? 1 : 0;
+      try
+      {
+        const bool decoy = top.getMetaValue(mv_target_decoy).toString() == "decoy";
+        candidate[i] = {peptide_ids[i].isHigherScoreBetter() ? top.getScore() : -top.getScore(), decoy, static_cast<Size>(i)};
+        label[i] = decoy ? 1 : 0;
+      }
+      catch (...)
+      {
+        error.set(i);
+      }
     }
+    error.rethrow();
     std::array<std::vector<Row>, 2> rows;
     for (Size i = 0; i < n_ids; ++i)
     {
@@ -1272,20 +1312,31 @@ namespace OpenMS
         std::vector<std::vector<FragmentIonLikelihoodModel::Ion>> signal(psms.size()), noise(psms.size());
 #pragma omp parallel
         {
-          IonScratch scratch; // per thread, reused from PSM to PSM
+          std::optional<IonScratch> scratch; // per thread, reused from PSM to PSM
+          try { scratch.emplace(); }
+          catch (...) { error.set(-1); }
 #pragma omp for schedule(dynamic, 16)
           for (SignedSize t = 0; t < static_cast<SignedSize>(psms.size()); ++t)
           {
-            const Size scan = static_cast<Size>(scans[psms[t]]);
-            const PeptideHit& hit = best_hit(peptide_ids[psms[t]]);
-            const int charge = hit.getCharge();
-            const TheoreticalSpectrumGenerator& tsg = generators.forSpectrum(spectra[scan]);
-            match_ions(model, tsg, scan, hit.getSequence(), charge, scratch, signal[t]);
-            const AASequence reversed = reversedNoiseSequence_(hit.getSequence());
-            if (reversed == hit.getSequence()) continue; // no noise hypothesis (a palindrome)
-            match_ions(model, tsg, scan, reversed, charge, scratch, noise[t]);
+            if (!scratch) continue;
+            try
+            {
+              const Size scan = static_cast<Size>(scans[psms[t]]);
+              const PeptideHit& hit = best_hit(peptide_ids[psms[t]]);
+              const int charge = hit.getCharge();
+              const TheoreticalSpectrumGenerator& tsg = generators.forSpectrum(spectra[scan]);
+              match_ions(model, tsg, scan, hit.getSequence(), charge, *scratch, signal[t]);
+              const AASequence reversed = reversedNoiseSequence_(hit.getSequence());
+              if (reversed == hit.getSequence()) continue; // no noise hypothesis (a palindrome)
+              match_ions(model, tsg, scan, reversed, charge, *scratch, noise[t]);
+            }
+            catch (...)
+            {
+              error.set(t);
+            }
           }
         }
+        error.rethrow();
         for (Size t = 0; t < psms.size(); ++t)
         {
           model.addObservations(signal[t], false);
@@ -1314,35 +1365,46 @@ namespace OpenMS
     Size annotated = 0;
 #pragma omp parallel reduction(+ : annotated)
     {
-      IonScratch scratch; // per thread, reused from PSM to PSM
+      std::optional<IonScratch> scratch; // per thread, reused from PSM to PSM
+      try { scratch.emplace(); }
+      catch (...) { error.set(-1); }
       std::vector<FragmentIonLikelihoodModel::Ion> ions;
 #pragma omp for schedule(dynamic, 16)
       for (SignedSize i = 0; i < static_cast<SignedSize>(n_ids); ++i)
       {
-        PeptideIdentification& pi = peptide_ids[i];
-        const SignedSize scan = scans[i];
-        const bool scorable = trained && scan >= 0;
-        const FragmentIonLikelihoodModel& model = models[scorable ? 1 - static_cast<Size>(scan) % 2 : 0];
-        for (PeptideHit& hit : pi.getHits())
+        if (!scratch) continue;
+        try
         {
-          FragmentIonLikelihoodModel::Features features;
-          if (scorable)
+          PeptideIdentification& pi = peptide_ids[i];
+          const SignedSize scan = scans[i];
+          const bool scorable = trained && scan >= 0;
+          const FragmentIonLikelihoodModel& model = models[scorable ? 1 - static_cast<Size>(scan) % 2 : 0];
+          for (PeptideHit& hit : pi.getHits())
           {
-            const int charge = hit.getCharge();
-            match_ions(model, generators.forSpectrum(spectra[scan]), static_cast<Size>(scan), hit.getSequence(), charge, scratch, ions);
-            features = model.score(ions);
+            FragmentIonLikelihoodModel::Features features;
+            if (scorable)
+            {
+              const int charge = hit.getCharge();
+              match_ions(model, generators.forSpectrum(spectra[scan]), static_cast<Size>(scan), hit.getSequence(), charge, *scratch, ions);
+              features = model.score(ions);
+            }
+            // A few ulps of libm variation in log/exp can break an otherwise exact
+            // tie between localization isomers in Percolator. Quantize the two
+            // continuous features at the model boundary, before training and scoring.
+            const auto stable_feature = [](double x) { return std::round(x * 1.0e8) / 1.0e8; };
+            if (write_llr) hit.setMetaValue(mv_llr, stable_feature(features.log_likelihood_ratio));
+            if (write_explained) hit.setMetaValue(mv_explained, stable_feature(features.explained_presence));
+            if (write_topk) hit.setMetaValue(mv_topk, features.top_predicted_observed);
+            ++annotated;
           }
-          // A few ulps of libm variation in log/exp can break an otherwise exact
-          // tie between localization isomers in Percolator. Quantize the two
-          // continuous features at the model boundary, before training and scoring.
-          const auto stable_feature = [](double x) { return std::round(x * 1.0e8) / 1.0e8; };
-          if (write_llr) hit.setMetaValue(mv_llr, stable_feature(features.log_likelihood_ratio));
-          if (write_explained) hit.setMetaValue(mv_explained, stable_feature(features.explained_presence));
-          if (write_topk) hit.setMetaValue(mv_topk, features.top_predicted_observed);
-          ++annotated;
+        }
+        catch (...)
+        {
+          error.set(i);
         }
       }
     }
+    error.rethrow();
     sw_annotate.stop();
     OPENMS_LOG_INFO << "[VerSE] Ion priors (" << (rich ? "rich" : "basic") << " model, "
                     << (ion_prior_scored_peaks_ ? "scored" : "all") << " peaks): "

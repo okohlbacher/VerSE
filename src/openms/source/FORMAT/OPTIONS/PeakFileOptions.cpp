@@ -8,6 +8,8 @@
 
 #include <OpenMS/FORMAT/OPTIONS/PeakFileOptions.h>
 
+#include <OpenMS/KERNEL/MSSpectrum.h>
+
 using namespace std;
 
 namespace OpenMS
@@ -361,6 +363,26 @@ namespace OpenMS
   bool PeakFileOptions::getSkipChromatograms() const
   {
     return skip_chromatograms_;
+  }
+
+  void PeakFileOptions::setPreferCentroids(bool prefer)
+  {
+    prefer_centroids_ = prefer;
+  }
+
+  bool PeakFileOptions::getPreferCentroids() const
+  {
+    return prefer_centroids_;
+  }
+
+  void PeakFileOptions::setReadPeaksIf(std::function<bool(const MSSpectrum&)> condition)
+  {
+    read_peaks_if_ = std::move(condition);
+  }
+
+  bool PeakFileOptions::readsPeaksOf(const MSSpectrum& spectrum) const
+  {
+    return !read_peaks_if_ || spectrum.getInstrumentSettings().getScanMode() == InstrumentSettings::ScanMode::SRM || read_peaks_if_(spectrum);
   }
 
   void PeakFileOptions::setSampledNoise(SampledNoise sampled_noise)

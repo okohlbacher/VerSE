@@ -18,6 +18,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <exception>
+#include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <array>
 
@@ -452,12 +455,25 @@ PeptideIndexing::ExitCodes PeptideIndexing::run_(FASTAContainer<T>& proteins, st
     // use very large target value for progress if DB size is unknown (did not fit into first chunk)
     this->startProgress(0, proteins.size() == PROTEIN_CACHE_SIZE ? std::numeric_limits<SignedSize>::max() : proteins.size(), "Aho-Corasick");
     std::atomic<int> progress_prots(0);
+    std::exception_ptr error; // the first one of the threads (e.g. too little memory): it must not leave the parallel region
+    std::mutex error_mutex;
+    const auto keep_error = [&error, &error_mutex]()
+    {
+      const std::lock_guard<std::mutex> lock(error_mutex);
+      if (!error) error = std::current_exception();
+    };
     
     #pragma omp parallel
     {
-      FoundProteinFunctor func_threads(enzyme, xtandem_fix_parameters);
+      std::optional<FoundProteinFunctor> func_of_thread;
+      std::optional<ACTrieState> state_of_thread; // (its queue allocates memory at once with libstdc++)
+      try
+      {
+        func_of_thread.emplace(enzyme, xtandem_fix_parameters);
+        state_of_thread.emplace();
+      }
+      catch (...) { keep_error(); }
       std::unordered_map<std::string, Size> acc_to_prot_thread; // map: accessions --> FASTA protein index
-      ACTrieState ac_state;
       std::string prot;    ///< original protein sequence (only '*' removed); used for enzyme specificity and flanking residues
       std::string prot_IL; ///< I/L-substituted copy of 'prot'; only filled when 'IL_equivalent_' is set (otherwise stays empty)
 
@@ -466,118 +482,145 @@ PeptideIndexing::ExitCodes PeptideIndexing::run_(FASTAContainer<T>& proteins, st
         #pragma omp barrier // all threads need to be here, since we are about to swap protein data
         #pragma omp single
         {
-          has_active_data = proteins.activateCache(); // swap in last cache
-          protein_accessions.resize(proteins.getChunkOffset() + proteins.chunkSize());
+          try
+          {
+            has_active_data = !error && proteins.activateCache(); // swap in last cache (all threads stop after an error)
+            protein_accessions.resize(proteins.getChunkOffset() + proteins.chunkSize());
+          }
+          catch (...)
+          {
+            keep_error();
+            has_active_data = false;
+          }
         } // implicit barrier here
         
         if (!has_active_data) break; // leave while-loop
+        FoundProteinFunctor& func_threads = *func_of_thread;
+        ACTrieState& ac_state = *state_of_thread;
         SignedSize prot_count = (SignedSize)proteins.chunkSize();
 
         #pragma omp master
         {
-          proteins.cacheChunk(PROTEIN_CACHE_SIZE);
-          protein_is_decoy.resize(proteins.getChunkOffset() + prot_count);
-          for (SignedSize i = 0; i < prot_count; ++i)
-          { // do this in master only, to avoid false sharing
-            const std::string& seq = proteins.chunkAt(i).identifier;
-            protein_is_decoy[i + proteins.getChunkOffset()] = (prefix_ ? StringUtils::hasPrefix(seq, decoy_string_) : StringUtils::hasSuffix(seq, decoy_string_));
+          try
+          {
+            proteins.cacheChunk(PROTEIN_CACHE_SIZE);
+            protein_is_decoy.resize(proteins.getChunkOffset() + prot_count);
+            for (SignedSize i = 0; i < prot_count; ++i)
+            { // do this in master only, to avoid false sharing
+              const std::string& seq = proteins.chunkAt(i).identifier;
+              protein_is_decoy[i + proteins.getChunkOffset()] = (prefix_ ? StringUtils::hasPrefix(seq, decoy_string_) : StringUtils::hasSuffix(seq, decoy_string_));
+            }
           }
+          catch (...) { keep_error(); }
         }
 
         // search all peptides in each protein
         #pragma omp for schedule(dynamic, 100) nowait
         for (SignedSize i = 0; i < prot_count; ++i)
         {
-          ++progress_prots; // atomic
-          #ifdef _OPENMP // without OMP, we always set progress
-          if (omp_get_thread_num() == 0)
-          #endif
+          try
           {
-            this->setProgress(progress_prots);
-          }
+            ++progress_prots; // atomic
+            #ifdef _OPENMP // without OMP, we always set progress
+            if (omp_get_thread_num() == 0)
+            #endif
+            {
+              this->setProgress(progress_prots);
+            }
 
-          prot = proteins.chunkAt(i).sequence;
-          StringUtils::remove(prot, '*');
+            prot = proteins.chunkAt(i).sequence;
+            StringUtils::remove(prot, '*');
 
-          // check for invalid sequences with modifications
-          if (StringUtils::has(prot, '[') || StringUtils::has(prot, '('))
-          { 
-              invalid_protein_sequence = true; // not omp-critical because its write-only
-              // we cannot throw an exception here, since we'd need to catch it within the parallel region
-          }
+            // check for invalid sequences with modifications
+            if (StringUtils::has(prot, '[') || StringUtils::has(prot, '('))
+            { 
+                invalid_protein_sequence = true; // not omp-critical because its write-only
+                // we cannot throw an exception here, since we'd need to catch it within the parallel region
+            }
           
-          // convert  L/J to I; also replace 'J' in proteins
-          // Note: the substitution is done on a *copy*, since the original sequence is required to correctly
-          //       evaluate enzyme specificity (some enzymes, e.g. Chymotrypsin, cleave after 'L', but not after 'I')
-          //       and to report the true flanking residues; see https://github.com/OpenMS/OpenMS/issues/1793
-          if (IL_equivalent_)
-          { // single pass: copy and map 'L'/'J' to 'I' in one go (this is in the hot loop over all proteins)
-            prot_IL.resize(prot.size());
-            std::transform(prot.begin(), prot.end(), prot_IL.begin(), [](const char c) { return (c == 'L' || c == 'J') ? 'I' : c; });
-          }
-          else
-          { // warn if 'J' is found (it eats into aaa_max)
-            if (StringUtils::has(prot, 'J'))
-            {
-              #pragma omp atomic
-              ++count_j_proteins;
+            // convert  L/J to I; also replace 'J' in proteins
+            // Note: the substitution is done on a *copy*, since the original sequence is required to correctly
+            //       evaluate enzyme specificity (some enzymes, e.g. Chymotrypsin, cleave after 'L', but not after 'I')
+            //       and to report the true flanking residues; see https://github.com/OpenMS/OpenMS/issues/1793
+            if (IL_equivalent_)
+            { // single pass: copy and map 'L'/'J' to 'I' in one go (this is in the hot loop over all proteins)
+              prot_IL.resize(prot.size());
+              std::transform(prot.begin(), prot.end(), prot_IL.begin(), [](const char c) { return (c == 'L' || c == 'J') ? 'I' : c; });
             }
-          }
-          // the sequence which is fed to the Aho-Corasick search; aliases 'prot' if no substitution took place
-          // (i.e. no extra memory is used unless 'IL_equivalent' is enabled)
-          const std::string& prot_search = IL_equivalent_ ? prot_IL : prot;
+            else
+            { // warn if 'J' is found (it eats into aaa_max)
+              if (StringUtils::has(prot, 'J'))
+              {
+                #pragma omp atomic
+                ++count_j_proteins;
+              }
+            }
+            // the sequence which is fed to the Aho-Corasick search; aliases 'prot' if no substitution took place
+            // (i.e. no extra memory is used unless 'IL_equivalent' is enabled)
+            const std::string& prot_search = IL_equivalent_ ? prot_IL : prot;
 
-          const Hit::T prot_idx = Hit::T(i + proteins.getChunkOffset());
+            const Hit::T prot_idx = Hit::T(i + proteins.getChunkOffset());
           
-          // grab #hits before searching protein; we know its a hit if this number changes
-          const Size hits_total = func_threads.filter_passed + func_threads.filter_rejected;
+            // grab #hits before searching protein; we know its a hit if this number changes
+            const Size hits_total = func_threads.filter_passed + func_threads.filter_rejected;
 
-          // check if there are stretches of 'X' in the protein, but not in the peptide
-          if (!peptide_has_X && StringUtils::has(prot_search, 'X'))
-          {
-            // create chunks of the protein (splitting it at stretches of 'X..X') and feed them to AC one by one
-            size_t offset = -1, start = 0;
-            while ((offset = prot_search.find(jumpX, offset + 1)) != std::string::npos)
+            // check if there are stretches of 'X' in the protein, but not in the peptide
+            if (!peptide_has_X && StringUtils::has(prot_search, 'X'))
             {
-              //std::cout << "found X..X at " << offset << " in protein " << proteins[i].identifier << "\n";
-              search(ac_trie, ac_state, StringUtils::substr(prot_search, start, offset + jumpX.size() - start), prot, start, prot_idx, func_threads,
-                     allow_nterm_protein_cleavage_);
-              // skip ahead while we encounter more X...
-              while (offset + jumpX.size() < prot_search.size() && prot_search[offset + jumpX.size()] == 'X') ++offset;
-              start = offset;
-              //std::cout << "  new start: " << start << "\n";
+              // create chunks of the protein (splitting it at stretches of 'X..X') and feed them to AC one by one
+              size_t offset = -1, start = 0;
+              while ((offset = prot_search.find(jumpX, offset + 1)) != std::string::npos)
+              {
+                //std::cout << "found X..X at " << offset << " in protein " << proteins[i].identifier << "\n";
+                search(ac_trie, ac_state, StringUtils::substr(prot_search, start, offset + jumpX.size() - start), prot, start, prot_idx, func_threads,
+                       allow_nterm_protein_cleavage_);
+                // skip ahead while we encounter more X...
+                while (offset + jumpX.size() < prot_search.size() && prot_search[offset + jumpX.size()] == 'X') ++offset;
+                start = offset;
+                //std::cout << "  new start: " << start << "\n";
+              }
+              // last chunk
+              if (start < prot_search.size())
+              {
+                search(ac_trie, ac_state, StringUtils::substr(prot_search, start), prot, start, prot_idx, func_threads, allow_nterm_protein_cleavage_);
+              }
             }
-            // last chunk
-            if (start < prot_search.size())
+            else // search the whole protein at once
             {
-              search(ac_trie, ac_state, StringUtils::substr(prot_search, start), prot, start, prot_idx, func_threads, allow_nterm_protein_cleavage_);
+              search(ac_trie, ac_state, prot_search, prot, 0, prot_idx, func_threads, allow_nterm_protein_cleavage_);
+            }
+            // was protein found?
+            if (hits_total < func_threads.filter_passed + func_threads.filter_rejected)
+            {
+              protein_accessions[prot_idx] = proteins.chunkAt(i).identifier;
+              acc_to_prot_thread[protein_accessions[prot_idx]] = prot_idx;
             }
           }
-          else // search the whole protein at once
-          {
-            search(ac_trie, ac_state, prot_search, prot, 0, prot_idx, func_threads, allow_nterm_protein_cleavage_);
-          }
-          // was protein found?
-          if (hits_total < func_threads.filter_passed + func_threads.filter_rejected)
-          {
-            protein_accessions[prot_idx] = proteins.chunkAt(i).identifier;
-            acc_to_prot_thread[protein_accessions[prot_idx]] = prot_idx;
-          }
+          catch (...) { keep_error(); }
         } // end parallel FOR
 
         // join results
         #pragma omp critical(PeptideIndexer_joinAC)
         {
           s.start();
-          // hits (sorted once, after the parallel region)
-          func.merge(func_threads);
-          // accession -> index
-          acc_to_prot.insert(acc_to_prot_thread.begin(), acc_to_prot_thread.end());
+          try
+          {
+            // hits (sorted once, after the parallel region)
+            func.merge(func_threads);
+            // accession -> index
+            acc_to_prot.insert(acc_to_prot_thread.begin(), acc_to_prot_thread.end());
+          }
+          catch (...) { keep_error(); }
           acc_to_prot_thread.clear();
           s.stop();
         } // OMP end critical
       } // end readChunk
     } // OMP end parallel
+    if (error)
+    {
+      this->endProgress();
+      std::rethrow_exception(error);
+    }
     // sort hits by peptide index (then protein index, position and flanking residues: a total order, so the
     // result does not depend on the order in which the threads joined); part of the merge time, as before
     s.start();

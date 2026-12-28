@@ -13,6 +13,9 @@
 #include <OpenMS/CONCEPT/ProgressLogger.h>
 #include <OpenMS/KERNEL/ConsensusMap.h>
 
+#include <atomic>
+#include <exception>
+#include <mutex>
 #include <ostream>
 #ifdef _OPENMP
 #include <omp.h>
@@ -31,6 +34,18 @@ namespace OpenMS
     bool isTargetProteinOrThrow_(const ProteinHit* ph)
     {
       return IDBoostGraph::GetScoreTgTVisitor::isTargetOrThrow(ph);
+    }
+
+    /// Adds an indistinguishable protein group. Callable from an OpenMP region
+    void addProteinGroup(ProteinIdentification& prot_ids, ProteinIdentification::ProteinGroup&& group)
+    {
+      std::exception_ptr error; // (an exception must not leave the critical section)
+      #pragma omp critical (ProteinGroups)
+      {
+        try { prot_ids.getIndistinguishableProteins().push_back(std::move(group)); }
+        catch (...) { error = std::current_exception(); }
+      }
+      if (error) { std::rethrow_exception(error); }
     }
 
     /// Validate target/decoy annotations before entering code that may run in an OpenMP region,
@@ -348,18 +363,27 @@ namespace OpenMS
     else
     {
       pl.startProgress(0, ccs_.size(), progress_label);
-      Size cnt(0);
-      #pragma omp parallel for schedule(dynamic) default(none) shared(functor, cnt, pl)
+      std::atomic<Size> cnt(0);
+      std::exception_ptr error; // the first one: it must not leave the parallel region (e.g. an allocation failure)
+      std::mutex error_mutex;
+      #pragma omp parallel for schedule(dynamic) default(none) shared(functor, cnt, pl, error, error_mutex)
       for (int i = 0; i < static_cast<int>(ccs_.size()); i += 1)
       {
-        functor(ccs_.at(i));
+        try
+        {
+          functor(ccs_.at(i));
+        }
+        catch (...)
+        {
+          const std::lock_guard<std::mutex> lock(error_mutex);
+          if (!error) { error = std::current_exception(); }
+        }
 
-        #pragma omp atomic
         ++cnt;
-
         IF_MASTERTHREAD pl.setProgress(cnt);
       }
       pl.endProgress();
+      if (error) { std::rethrow_exception(error); }
     }
   }
 
@@ -412,8 +436,7 @@ namespace OpenMS
       // TODO you could allocate as many groups as proteins in the beginning
       //  then you do not need a critical section. Resize afterwards.
       //  Or make a local vector of Groups and merge in a single threaded section
-      #pragma omp critical (ProteinGroups)
-      {protIDs_.getIndistinguishableProteins().push_back(std::move(pg));}
+      addProteinGroup(protIDs_, std::move(pg));
     }
   }
 
@@ -444,8 +467,7 @@ namespace OpenMS
           // TODO you could allocate as many groups as proteins in the beginning
           //  then you do not need a critical section. Resize afterwards.
           //  Or make a local vector of Groups and merge in a single threaded section
-          #pragma omp critical (ProteinGroups)
-          {protIDs_.getIndistinguishableProteins().push_back(std::move(pg));}
+          addProteinGroup(protIDs_, std::move(pg));
         }
       }
     }

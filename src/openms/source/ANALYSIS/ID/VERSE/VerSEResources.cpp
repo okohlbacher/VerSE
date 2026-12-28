@@ -8,13 +8,16 @@
 
 #include <OpenMS/ANALYSIS/ID/VERSE/VerSEResources.h>
 
+#include <OpenMS/CONCEPT/Exception.h>
 #include <OpenMS/CONCEPT/LogStream.h>
+#include <OpenMS/DATASTRUCTURES/StringUtils.h>
 #include <OpenMS/FORMAT/FileHandler.h>
 #include <OpenMS/KERNEL/MSExperiment.h>
 #include <OpenMS/SYSTEM/PathUtils.h>
 #include <OpenMS/SYSTEM/SysInfo.h>
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -75,7 +78,7 @@ namespace OpenMS
 #ifdef __APPLE__
     int performance_cores = 0;
     size_t length = sizeof(performance_cores);
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &performance_cores, &length, nullptr, 0) == 0) return performance_cores <= 16;
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &performance_cores, &length, nullptr, 0) == 0) return indexOnGPU(performance_cores);
 #endif
     return true;
   }
@@ -149,6 +152,22 @@ namespace OpenMS
     return std::accumulate(bounds.begin(), bounds.begin() + std::min(bounds.size(), most), size_t(0));
   }
 
+  std::vector<size_t> VerSEResources::estimateSpectra(const std::vector<std::string>& files, const MSExperiment& first)
+  {
+    const size_t first_spectra = spectraMemory(first);
+    size_t first_bytes = 0;
+    std::vector<size_t> spectra;
+    for (const std::string& file : files)
+    {
+      size_t bytes = inputBytes(file); // (a folder, Bruker .d: its files)
+      if (FileHandler::getTypeByFileName(file) == FileTypes::MZPEAK) { bytes *= 5; }
+      if (spectra.empty()) { first_bytes = bytes; }
+      const double scale = first_bytes > 0 && bytes > 0 ? double(bytes) / double(first_bytes) : 1.0;
+      spectra.push_back(std::max(size_t(double(first_spectra) * scale), bytes / 2));
+    }
+    return spectra;
+  }
+
   Size VerSEResources::filesInMemory(const size_t spectra, const size_t index, const size_t loaded)
   {
     std::string source;
@@ -159,28 +178,63 @@ namespace OpenMS
     return files;
   }
 
+  bool VerSEResources::peptidesKept(const size_t peptides, const size_t file, const Size files, const size_t room, const Size parts, const bool calibrated, const bool on_gpu)
+  {
+    // The groups of files if @p fit files fit into the first one. (The results of the files before cost a later group about a file.)
+    // Not rounded: rounded, one more group with the peptides or without would decide, and more memory could lose them again
+    const auto groups = [files](const Size fit) { return files <= fit ? 1.0 : std::max(2.0, double(files - 1) / double(fit - 1)); };
+    // (the peptides take the place of whole files)
+    const Size fit = room / std::max<size_t>(1, file), place = Size(std::ceil(double(peptides) / double(std::max<size_t>(1, file))));
+    if (fit < place + 2) { return false; } // (a later group would have no file)
+    // In builds of the index of a part: those of each group of files, and what else the group costs
+    const double builds = calibrated ? 2.0 - 1.0 / double(parts) : 1.0, again = on_gpu ? 0.5 : 0.8, group = 0.25;
+    const double with = groups(fit - place), without = groups(fit);
+    return 1.0 + again * (with * builds - 1.0) + with * group < without * (builds + group);
+  }
+
   size_t VerSEResources::availableMemory()
   {
     std::string source;
     return memoryLeft(source);
   }
 
-  size_t VerSEResources::indexMemory(const SearchSize& size, const bool without_fragments)
+  void VerSEResources::requireMemory(const size_t bytes, const std::string& what, const std::string& advice)
   {
-#ifdef __APPLE__
-    constexpr size_t gpu_bytes = 48;
-#else
-    constexpr size_t gpu_bytes = 40;
-#endif
+    std::string source;
+    const size_t memory = memoryLeft(source), slack = size_t(256) << 20;
+    if (memory == 0 || bytes <= memory + slack) { return; }
+    // Memory that the process has taken may be free inside it, to be used again: only more than both together is too much for certain
+    size_t taken_kb = 0;
+    const bool certain = source != "free system memory" && SysInfo::getProcessMemoryConsumption(taken_kb) && bytes > memory + taken_kb * 1024 + slack;
+    const auto tenths = [](const size_t of) { return StringUtils::toStr(std::round(10.0 * gib(of)) / 10.0); };
+    const std::string message = what + " takes at least " + tenths(bytes) + " GiB of memory, but only " + tenths(memory) + " GiB are left (" + source + "). " + advice;
+    if (certain) { throw Exception::InvalidParameter(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, message); }
+    OPENMS_LOG_WARN << "[VerSE] " << message << std::endl;
+  }
+
+  size_t VerSEResources::indexMemory(const SearchSize& size, const bool without_fragments, const Platform& platform)
+  {
     // (with the bucket directories of the query: 4 bytes per 8 to 16 fragments, FragmentIndex::buildDirectories_())
-    return without_fragments ? gpu_bytes * size.peptides : 48 * size.peptides + 8 * size.fragments + size.fragments / 2;
+    return without_fragments ? platform.gpu_peptide_bytes * size.peptides : 48 * size.peptides + 8 * size.fragments + size.fragments / 2;
   }
 
   size_t VerSEResources::deviceIndexMemory(const SearchSize& size) { return 4 * size.fragments + 16 * size.peptides; }
 
+  size_t VerSEResources::deviceIndexBuildMemory(const SearchSize& size)
+  {
+    const size_t buffers = 32 * std::min(size.peptides, size_t(1) << 25);
+    return 4 * size.fragments + std::max(16 * size.peptides, 8 * size.peptides + buffers) + size.residues;
+  }
+
+  bool VerSEResources::lowMemoryPays(const SearchSize& size, const bool calibrated)
+  {
+    return size.candidates < (calibrated ? LOW_MEMORY_CANDIDATES_CALIBRATED : LOW_MEMORY_CANDIDATES) * double(size.peptides);
+  }
+
   Size VerSEResources::databaseParts(const std::function<SearchSize(Size)>& largest_part, const size_t memory_whole, const size_t memory_parts,
                                      const bool without_fragments, const std::function<bool(const SearchSize&)>& fits_gpu, const bool gpu_only,
-                                     const bool gpu_index_in_memory, const size_t reserve, const std::function<bool(const SearchSize&)>& fits_gpu_index)
+                                     const bool gpu_index_in_memory, const size_t reserve, const std::function<bool(const SearchSize&)>& fits_gpu_index,
+                                     const Platform& platform)
   {
     constexpr Size max_parts = 256;
     const SearchSize whole = largest_part(1);
@@ -191,26 +245,30 @@ namespace OpenMS
     const auto fits = [&](const Size parts, const bool gpu, const bool device_index)
     {
       const bool in_memory = device_index && gpu_index_in_memory;
-      const size_t unused = parts > 1 ? GPU_INDEX_KEEP_FREE + reserve : 0;
+      const size_t unused = parts > 1 ? platform.gpu_index_keep_free + reserve : 0;
       const auto holds = [&](const SearchSize& part)
       {
         return part.peptides < std::numeric_limits<uint32_t>::max() // (the index numbers them with 32 bits)
-               && indexMemory(part, gpu && without_fragments) + (in_memory ? deviceIndexMemory(part) + unused : 0)
+               && indexMemory(part, gpu && without_fragments, platform) + (in_memory ? deviceIndexMemory(part) + unused : 0)
                     <= (parts == 1 ? memory_whole : memory_parts)
                && (!gpu || fits_gpu(part)) && (!device_index || !fits_gpu_index || fits_gpu_index(part));
+      };
+      // It is an estimate, and the more parts, the more the largest one has above an even share: of the human proteins (unspecific, with three
+      // phosphorylations) 7 % of 8 parts, 23 % of 28 and 34 % of 40. The most parts are taken with a tenth: else the database would stay whole
+      const auto more = [percent = parts == 1 ? 0 : parts == max_parts ? 10 : std::min<Size>(50, std::max<Size>(10, parts))](const SearchSize& s)
+      {
+        return SearchSize{s.peptides + s.peptides * percent / 100, s.fragments + s.fragments * percent / 100, s.residues + s.residues * percent / 100};
       };
       // Asked first of an even share of the whole, which costs no estimate. With the index of the device, where the parts
       // are many: of the share of the parts estimated last, as more parts share more peptides
       const bool of_last = device_index && parts > estimated_parts;
       const SearchSize& all = of_last ? estimated : whole;
       const Size shares = of_last ? estimated_parts : 1;
-      if (!holds({all.peptides * shares / parts, all.fragments * shares / parts, all.residues * shares / parts})) { return false; }
+      if (!holds(more({all.peptides * shares / parts, all.fragments * shares / parts, all.residues * shares / parts}))) { return false; }
       if (parts == 1) { return true; }
-      const SearchSize part = largest_part(parts);
-      const auto more = [](const size_t n) { return n + n / 10; }; // (it is an estimate)
-      estimated = {more(part.peptides), more(part.fragments), more(part.residues)};
+      estimated = largest_part(parts);
       estimated_parts = parts;
-      return holds(estimated);
+      return holds(more(estimated));
     };
     const auto fewest = [&](const bool gpu, const Size first, const Size last, const bool device_index)
     {

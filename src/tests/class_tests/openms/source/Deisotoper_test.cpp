@@ -161,7 +161,8 @@ namespace
   MSSpectrum randomIsotopeSpectrum(std::mt19937& rng, Size peaks, double low, double high, double tolerance, bool ppm, bool odd)
   {
     const auto pick = [&rng](Size n) { return std::uniform_int_distribution<Size>(0, n - 1)(rng); };
-    const auto uniform = [&rng](double from, double to) { return std::uniform_real_distribution<double>(from, to)(rng); };
+    // (@p to may be below @p from: a tolerance in ppm is negative at a negative m/z)
+    const auto uniform = [&rng](double from, double to) { return from + (to - from) * std::uniform_real_distribution<double>()(rng); };
     const auto intensity = [&]() -> float {
       if (odd)
       {
@@ -698,6 +699,36 @@ START_SECTION((static bool isToleranceSupported(double fragment_tolerance, bool 
   TEST_EQUAL(Deisotoper::isToleranceSupported(0.02, false), true)
   TEST_EQUAL(Deisotoper::isToleranceSupported(0.10001, false), false)
   TEST_EQUAL(Deisotoper::isToleranceSupported(0.5, false), false)
+}
+END_SECTION
+
+START_SECTION(([EXTRA] both algorithms refuse a tolerance above 100 ppm or 0.1 Da and envelopes of less than two peaks, and leave the spectrum as it is))
+{
+  const MSSpectrum spectrum{{200.0, 10.0f}, {200.0 + Constants::C13C12_MASSDIFF_U, 8.0f}, {300.0, 5.0f}};
+  const auto refused = [&spectrum](bool averagine, double tolerance, bool ppm, unsigned int min_isopeaks, unsigned int max_isopeaks)
+  {
+    MSSpectrum s = spectrum;
+    try
+    {
+      if (averagine) { Deisotoper::deisotopeWithAveragineModel(s, tolerance, ppm, 5000, 1, 3, false, min_isopeaks, max_isopeaks); }
+      else { Deisotoper::deisotopeAndSingleCharge(s, tolerance, ppm, 1, 3, false, min_isopeaks, max_isopeaks); }
+    }
+    catch (const Exception::IllegalArgument&)
+    {
+      return s == spectrum;
+    }
+    return false;
+  };
+  for (const bool averagine : {false, true})
+  {
+    TEST_EQUAL(refused(averagine, 100.0, true, 2, 2), false) // (at the limits)
+    TEST_EQUAL(refused(averagine, 0.1, false, 2, 2), false)
+    TEST_EQUAL(refused(averagine, 100.1, true, 2, 10), true)
+    TEST_EQUAL(refused(averagine, 0.11, false, 2, 10), true)
+    TEST_EQUAL(refused(averagine, 10.0, true, 1, 10), true)
+    TEST_EQUAL(refused(averagine, 10.0, true, 1, 1), true)
+    TEST_EQUAL(refused(averagine, 10.0, true, 3, 2), true)
+  }
 }
 END_SECTION
 

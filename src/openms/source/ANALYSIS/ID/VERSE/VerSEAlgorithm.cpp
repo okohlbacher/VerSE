@@ -55,6 +55,9 @@
 #ifdef _OPENMP
   #include <omp.h>
 #endif
+#ifdef __GLIBC__
+  #include <malloc.h>
+#endif
 
 using namespace std;
 
@@ -183,7 +186,7 @@ namespace OpenMS
       "'ignore': search the target proteins only — any decoys present in the database are removed.");
     defaults_.setValidStrings("decoys", {"auto","generate","ignore"} );
 
-    defaults_.setValue("decoy_prefix", "DECOY_", "Accession prefix prepended to decoy proteins when VerSE generates them (modes 'auto' without existing decoys, and 'generate'). Pre-existing decoys in the database are detected automatically (any common marker, used as prefix or suffix) and do not require this setting.", {"advanced"});
+    defaults_.setValue("decoy_prefix", "DECOY_", "Accession prefix prepended to decoy proteins when VerSE generates them (modes 'auto' without existing decoys, and 'generate'). Pre-existing decoys in the database are detected automatically (any common marker, used as prefix or suffix) and do not require this setting. If the decoys of the database have an uncommon marker, set it to this marker: a database in which at least half of the entries are the reverse of another one, but have no known marker, is refused.", {"advanced"});
     defaults_.setValue("decoy_method", "reverse",
       "How VerSE generates decoys (decoys 'generate', or 'auto' with a database without decoys). 'reverse' (VerSEAlgorithm's "
       "default; the VerSE tool's default is 'keep_termini'): "
@@ -355,13 +358,14 @@ namespace OpenMS
       "with a fallback to the CPU in the same run.");
     defaults_.setValidStrings("gpu", {"auto", "always", "off"});
 
-    defaults_.setValue("low_memory", "false",
+    defaults_.setValue("low_memory", "auto",
       "Non-specific searches (peptide:enzyme_specificity=none; ignored otherwise): index the peptide masses, as the "
       "prefixes of one mother peptide per protein position, instead of the fragments of every peptidoform, and "
       "generate the fragments of the peptidoforms in the precursor window at query time. Finds the same candidates "
       "with a fraction of the memory (e.g. for immunopeptidomics against a human database), but takes more time per "
-      "spectrum, the more the wider the precursor window.");
-    defaults_.setValidStrings("low_memory", {"true", "false"});
+      "spectrum, the more the wider the precursor window. 'auto' (default): as 'true' if the CPU searches files, the memory does not hold the "
+      "index of the fragments, and there are so few spectra that this is faster than a search of the database in parts (database:chunk_size 0), else as 'false'.");
+    defaults_.setValidStrings("low_memory", {"auto", "true", "false"});
 
     defaults_.setValue("report:top_hits", 1,
                        "Maximum number of top scoring hits per spectrum that are reported. With 'rescore', only the best "
@@ -409,8 +413,8 @@ namespace OpenMS
                        "'rescoring:subset_mode'); for the model of the files of a multi-file search too small for a model of "
                        "their own (trained on the files rescored on their own), each of these files contributes at most "
                        "this many divided by the number of input files (reproducible random spectra), so that none "
-                       "dominates. The run log says when the training PSMs were sampled. Searches below "
-                       "the cap are not affected. Until all files of such a search are searched, VerSE keeps their PSMs "
+                       "dominates, and all of them together at most 100000. The run log says when the training PSMs "
+                       "were sampled. Searches below the cap are not affected. Until all files of such a search are searched, VerSE keeps their PSMs "
                        "before the rescoring for that model: all PSMs of the files too small, and of the others only their "
                        "share (with 0, all PSMs of every file, also with the VerSE tool's -out_pin).", {"advanced"});
     defaults_.setMinInt("percolator:max_train_psms", 0);
@@ -494,13 +498,24 @@ namespace OpenMS
                        "three by cross-validation (faster; the results differ).",
                        {"advanced"});
     defaults_.setValidStrings("rescoring:single_cneg", {"true", "false"});
-    defaults_.setValue("rescoring:use_pi0", "true",
-                       "Percolator's q-values and PEPs with its pi0 estimate (default) or with pi0 = 1, as the percolator "
-                       "executable computes them with target-decoy competition (-Y). 'false' gives slightly fewer PSMs and "
-                       "a lower measured false discovery proportion; the results differ. 'auto' decides as the executable (OpenMS "
-                       "develop's in-process default since #10721): with VerSE's target-decoy competition that is 'false'.",
+    defaults_.setValue("rescoring:use_pi0", "false",
+                       "Percolator's q-values and PEPs without (default) or with its pi0 estimate. 'false': the q-values are "
+                       "(decoys + 1) / targets, as the percolator executable computes them with target-decoy competition (-Y), "
+                       "and as VerSE computes them for PSMs that Percolator did not score on their own. 'true': pi0 replaces the +1, "
+                       "which makes the q-values too low after target-decoy competition, noticeably for files with few PSMs; "
+                       "only the files that Percolator rescores on their own get it, so that the q-values of a small file depend on "
+                       "the files searched with it. 'auto' decides as the executable: "
+                       "with VerSE's target-decoy competition that is 'false'.",
                        {"advanced"});
     defaults_.setValidStrings("rescoring:use_pi0", {"true", "false", "auto"});
+    defaults_.setValue("rescoring:train_use_pi0", "true",
+                       "Percolator uses its pi0 estimate when it merges the scores of the cross-validation folds: the score at 1 % FDR "
+                       "of each fold sets the scale of its scores, and the lower q-values with pi0 reach it in files with few PSMs "
+                       "as well, which then rank better. The positive training examples are selected without pi0 either way. The "
+                       "reported q-values and PEPs do not contain it (see 'rescoring:use_pi0'). 'false': as the percolator executable with "
+                       "target-decoy competition (-Y).",
+                       {"advanced"});
+    defaults_.setValidStrings("rescoring:train_use_pi0", {"true", "false"});
     defaults_.setValue("rescoring:calc_mass_feature", "false",
                        "Percolator's training uses the CalcMass column (the theoretical m/z) as a feature. 'false' (the default): "
                        "as the percolator executable, which reads it as metadata (OpenMS develop since #10717); 'true': the "
@@ -659,9 +674,9 @@ namespace OpenMS
                        "score of the rescored PSMs. Without rescoring ('rescore' false, or a run that Percolator did not rescore), 0 computes "
                        "no q-values: every PSM keeps its search engine score ('ln(hyperscore)') as main score, e.g. as input for Percolator "
                        "or a downstream FDR step. Above 0, the target-decoy q-value (see FDR:PSM_groups) replaces the main score (the search "
-                       "engine score is kept as meta value 'ln(hyperscore)_score') and only the best hit of each spectrum is kept. If no PSM "
-                       "matched a decoy, the q-value of the T PSMs is the conservative 1/T (target-decoy competition with +1), "
-                       "so a lower threshold reports no PSM instead of lifting the filter. Needs decoys ('decoys' auto or "
+                       "engine score is kept as meta value 'ln(hyperscore)_score') and only the best hit of each spectrum is kept. The q-values "
+                       "are (decoys + 1) / targets (except with rescoring:use_pi0 'true', rescore_method 'reset' and a pooled FDR:PSM_scope), so a file with T target PSMs has none below 1/T: a lower threshold reports no PSM "
+                       "(with a warning that names the file's lowest q-value) instead of lifting the filter. Needs decoys ('decoys' auto or "
                        "generate); with 'ignore', a threshold above 0 is skipped with a warning (the QPX run view of the VerSE tool's "
                        "-qpx_extended records per input whether the filter was applied: 'psm_fdr_applied'). Afterwards, the "
                        "proteins that no remaining PSM references are removed. The final PSM FDR with FDR:protein > 0 (e.g. "
@@ -682,8 +697,9 @@ namespace OpenMS
                        "grows with the number of theoretical ions, so when multiply charged fragments are scored for precursors of "
                        "charge 3 and above but not for charge 2, a pooled competition is dominated by the higher precursor charges. "
                        "With singly charged fragments only (deisotoped, high-resolution spectra) there is one group, as with 'pooled'. "
-                       "With fragment:max_charge above 2, precursor charges of 4 and above form further groups, which accept few PSMs "
-                       "per run (tens), so their q-values (D/T, as FalseDiscoveryRate) are coarse. "
+                       "With fragment:max_charge above 2, precursor charges of 4 and above form further groups with few PSMs per run. "
+                       "Their q-values ((decoys + 1) / targets) are coarse: a group reports either no target PSM or at least "
+                       "1 / FDR:PSM of them (100 at 1 %), so a small group, or one with decoys among its best PSMs, reports none. "
                        "A group without decoy or without target PSMs falls back to 'pooled'.",
                        {"advanced"});
     defaults_.setValidStrings("FDR:PSM_groups", {"scored_charges", "pooled"});
@@ -720,7 +736,9 @@ namespace OpenMS
                        "Minimum precursor isotope error searched, in 13C spacings (1.00336 Da) added to the observed "
                        "precursor mass: -1 finds a peptide whose first 13C isotope peak was selected as the precursor. "
                        "The PSM meta value 'isotope_error' reports the opposite sign by default (see "
-                       "report:isotope_error_convention).");
+                       "report:isotope_error_convention). A peptide that fits a spectrum at several isotope errors, with a "
+                       "precursor tolerance above 0.5 Da, is reported at the one closest to 0. Where it is listed at all of them "
+                       "(report:top_hits), -n comes before +n, in the sign of this parameter.");
     defaults_.setValue("precursor:isotope_error_max", 1,
                        "Maximum precursor isotope error searched, with the sign of precursor:isotope_error_min: +1 finds "
                        "a peptide whose precursor was selected one 13C spacing below its monoisotopic peak.");
@@ -853,7 +871,7 @@ namespace OpenMS
       "building. 0 = automatic: the entire database at once if the available memory (and that of the GPU, "
       "if it searches) holds its index, else the fewest chunks that fit (whole on the CPU rather than in more than 8 for the GPU); for "
       "several files also those whose fragment index the GPU holds, if it does not hold that of the entire database. The size is estimated from a sample "
-      "of the database. In searches of files only (not of spectra in memory); not with chimeric:enabled, low_memory or rescore_reuse:mode 'joint' and 'static', "
+      "of the database. In searches of files only (not of spectra in memory); not with chimeric:enabled, low_memory 'true' or rescore_reuse:mode 'joint' and 'static', "
       "which need the entire database at once. A number of at least the database size (with decoys) always "
       "loads it at once. Each chunk builds its own fragment index. Fragment-index searches merge candidates across chunks "
       "before detailed scoring, applying scoring:max_candidates_per_spectrum once per spectrum. "
@@ -1131,6 +1149,7 @@ namespace OpenMS
     percolator_training_.single_cneg = param_.getValue("rescoring:single_cneg").toString() == "true";
     percolator_training_.solver = param_.getValue("rescore_solver").toString();
     percolator_training_.use_pi0 = param_.getValue("rescoring:use_pi0").toString();
+    percolator_training_.train_use_pi0 = param_.getValue("rescoring:train_use_pi0").toString() == "true";
     percolator_training_.calc_mass_feature = param_.getValue("rescoring:calc_mass_feature").toString() == "true";
     percolator_training_.fixed_enzyme_termini = param_.getValue("rescoring:fixed_enzyme_termini").toString() == "true";
     percolator_training_.peptide_level = param_.getValue("rescoring:peptide_level").toString() == "true";
@@ -1198,6 +1217,10 @@ namespace OpenMS
     calibration_min_fragment_tol_ = param_.getValue("calibration:min_fragment_tolerance");
     calibration_recalibrate_ = param_.getValue("calibration:recalibrate").toString();
     calibration_recalibrate_rt_chunks_ = static_cast<Size>(static_cast<Int>(param_.getValue("calibration:recalibrate_rt_chunks")));
+    if (calibration_enabled_ && isOpenSearchMode_())
+    {
+      OPENMS_LOG_WARN << "Warning: calibration not applicable in open-search mode." << std::endl;
+    }
   }
 
   Size& VerSEAlgorithm::filesPerGroup_()
@@ -1252,6 +1275,7 @@ namespace OpenMS
     ctx.decoy_string = strategy.decoy_string;
     ctx.decoy_is_prefix = strategy.is_prefix;
     ctx.have_decoys = strategy.have_decoys;
+    ctx.decoys_lack_initial_met = decoys_lack_initial_met_;
     ctx.release_fragment_index_after_scoring = true; // single-use ctx (M1)
     if (ctx.db.size() <= database_chunk_size_)
     {
@@ -1268,6 +1292,7 @@ namespace OpenMS
     }
     SharedSearchStats stats;
     DatabaseParts_ parts(*this, ctx, stats, {std::string()}, 1); // (this thread searches, with its threads)
+    parts.keepPeptides(VerSEResources::reserve(VerSEResources::availableMemory()), 0); // (a calibration takes each part twice)
     parts.search(0, [&spectra](Size) { return std::move(spectra); }, {}, 1);
     in_parts_ = parts.take(0);
     spectra = std::move(in_parts_->spectra);
@@ -1290,6 +1315,7 @@ namespace OpenMS
     // their SearchResult::stats after search() returns OK. The same for the pre-FDR PSMs: a copy
     // left by an earlier search must not end up in this file's result.
     last_run_stats_ = RunStatistics{};
+    last_run_stats_.input_file = searched_file_;
     last_percolator_ = PercolatorRescoring{};
     pre_fdr_peptide_ids_ = PeptideIdentificationList();
     inference_only_peptide_ids_ = PeptideIdentificationList();
@@ -1344,9 +1370,10 @@ namespace OpenMS
       evidence_spectra = std::move(in_parts->evidence_spectra);
       query_spectra = std::move(in_parts->query_spectra);
     }
-    else { preprocessSearchedSpectra_(spectra, "", ion_evidence, evidence_ptr, query_ptr, &peak_charges); }
+    else { preprocessSearchedSpectra_(spectra, "", &ion_evidence, evidence_ptr, query_ptr, &peak_charges); }
     endProgress();
     if (context_ready_) { context_ready_(); }
+    setNtermOptions_(ctx.decoys_lack_initial_met); // (the context may come from another object, or from before setParameters())
 
     // ions:by_activation: electron-activated spectra are also scored with c and z+1 ions, so the
     // index must hold them. A context without them is left unchanged, as other searches may share
@@ -1427,10 +1454,10 @@ namespace OpenMS
           precursor_mass_tolerance_upper_ = cal.cal_upper;
           effective_precursor_tol = std::max(cal.cal_lower, cal.cal_upper);
 
-          OPENMS_LOG_INFO << "[VerSE] Calibration: shift=" << cal.precursor_shift
-                          << " spread=" << cal.precursor_spread << " "
+          OPENMS_LOG_INFO << "[VerSE] Calibration: shift=" << StringUtils::number(cal.precursor_shift, 2)
+                          << " spread=" << StringUtils::number(cal.precursor_spread, 2) << " "
                           << precursor_mass_tolerance_unit_
-                          << " -> window [-" << cal.cal_lower << ", +" << cal.cal_upper << "]"
+                          << " -> window [-" << StringUtils::number(cal.cal_lower, 2) << ", +" << StringUtils::number(cal.cal_upper, 2) << "]"
                           << std::endl;
         }
         else
@@ -1469,9 +1496,9 @@ namespace OpenMS
     bool open_search_mode = open_search;
 
     StopWatch sw_search; sw_search.start();
-    if (!in_parts || in_parts->last_part != nullptr) // (else searched already)
+    if (!in_parts || !in_parts->last_part.empty()) // (else searched already)
     {
-      scoreSpectraAgainstIndex_(spectra, fragment_index_, in_parts ? *in_parts->last_part : db, generators,
+      scoreSpectraAgainstIndex_(spectra, fragment_index_, in_parts ? in_parts->last_part : db, generators,
                                 effective_fragment_tol, fragment_mass_tolerance_unit_ppm,
                                 open_search_mode, annotated_hits, pool_stats,
                                 "Scoring peptide models against spectra...", query_ptr, in_parts ? &db : nullptr,
@@ -1481,6 +1508,12 @@ namespace OpenMS
     if (release_index_after_scoring) { fragment_index_.abandonHost(); }
     // The search of the next file may start
     if (index_kept_) { index_kept_(); }
+    FragmentIonLikelihoodModel::PeakLists* const ion_evidence_ptr = self_trained_ion_priors_ && !ion_prior_scored_peaks_ ? &ion_evidence : nullptr;
+    if (in_parts && in_parts->evidence_to_come && (evidence_ptr != nullptr || ion_evidence_ptr != nullptr))
+    {
+      deisotopeQuerySpectra_(query_spectra, ion_evidence_ptr);
+      if (evidence_ptr != nullptr) { evidence_spectra = std::move(query_spectra); }
+    }
     freeInParallel(query_spectra);
 
     // chimeric:enabled: search the co-isolated precursors in what the other PSMs of their spectrum leave of it. Their
@@ -1606,9 +1639,6 @@ namespace OpenMS
     freeInParallel(evidence_spectra);
     endProgress();
 
-    takeBackThreadsOfEndedRead();
-    annotatePeptDeepFeatures_(spectra, protein_ids, peptide_ids);
-
     // chimeric:enabled: the PSMs of co-isolated precursors refer to the spectrum they were found in (scan_index and
     // spectrum reference), next to its own PSMs, and are told apart by chimeric_rank
     if (chimericSearch_())
@@ -1651,6 +1681,13 @@ namespace OpenMS
       return mapping_exit;
     }
 
+    // After the mapping, which labels the decoys: PeptDeep is calibrated on target hits only. (counted as search time)
+    takeBackThreadsOfEndedRead();
+    sw_search.resume();
+    annotatePeptDeepFeatures_(spectra, protein_ids, peptide_ids);
+    sw_search.stop();
+    last_run_stats_.seconds_search = sw_search.getClockTime();
+
     // PSM-level FDR filtering. The context records whether decoys are present
     // (generated internally, or external decoys reused from the input FASTA).
     const bool has_decoys = ctx.have_decoys;
@@ -1673,6 +1710,7 @@ namespace OpenMS
     // PSM-level FDR, after Percolator rescoring with 'rescore' (see applyPsmFDR_)
     last_percolator_ = applyPsmFDR_(protein_ids, peptide_ids, has_decoys, last_run_stats_,
                                     keepPreRescoringPsms_() ? &pre_fdr_peptide_ids_ : nullptr, &inference_only_peptide_ids_);
+    if (pool_files_ == 0) { warnIfNoPsmPasses_(last_run_stats_); } // (a multi-file search warns at its end)
     if (defer_peak_annotations)
     {
       takeBackThreadsOfEndedRead();
@@ -1760,6 +1798,8 @@ namespace OpenMS
     // credentials and query (FileHandler::displayName()). in_spectra_location is what the readers are given.
     const std::string in_spectra = FileHandler::displayName(in_spectra_location);
     reset_run_name_ = in_spectra; // names the RESET stem table of the run (reset:stem_table a directory)
+    searched_file_ = File::basename(in_spectra);
+    const OnScopeExit end_file_search([this]() { searched_file_.clear(); });
     // load MS2 map
     PeakMap spectra;
 
@@ -1781,7 +1821,7 @@ namespace OpenMS
       // they did when the spectra were read first (decoding them was the first parallel region):
       // started next to a busy helper, they more often end up on another NUMA node than this
       // thread, which slows down the index build and the scoring.
-      BackgroundSpectra spectra_ready(in_spectra_location, false, chimericSearch_());
+      BackgroundSpectra spectra_ready(in_spectra_location, false, readOptions_());
 
       // load FASTA
       loadFASTA(in_db, fasta_db);
@@ -1849,7 +1889,7 @@ namespace OpenMS
     }
     else
     {
-      spectra = loadMS2Spectra(in_spectra_location, readerThreads(false), nullptr, 0, chimericSearch_());
+      spectra = loadMS2Spectra(in_spectra_location, readerThreads(false), nullptr, 0, readOptions_());
 
       // load FASTA
       loadFASTA(in_db, fasta_db);
@@ -2004,7 +2044,11 @@ namespace OpenMS
     // changes again, and the host does not hold the index either, the parts are decided for the CPU. The files searched until
     // then are searched again; the consumer, which takes each result once, keeps those it has. These files keep their calibration,
     // which can depend on the parts (calibratesOnSample_()): their results are the same.
-    const OnScopeExit reset_without_gpu([this]() { without_gpu_ = false; });
+    const OnScopeExit reset_plan([this]()
+    {
+      without_gpu_.clear();
+      low_memory_.clear();
+    });
     std::vector<std::shared_ptr<const CalibrationResult_>> results_given(in_spectra_locations.size());
     results_given_ = &results_given;
     const OnScopeExit reset_results_given([this]() { results_given_ = nullptr; });
@@ -2015,10 +2059,10 @@ namespace OpenMS
         return searchWithPlannedParts_(in_spectra_locations, fasta_db_given, in_db, output_base_names, aggregate_base_name,
                                        build_pooled_aggregate, parts_by_free_memory);
       }
-      catch (const FragmentIndex::GPUMemoryTaken& taken) // (not without_gpu_: at most two of them)
+      catch (const FragmentIndex::GPUMemoryTaken& taken) // (not with without_gpu_: at most two of them)
       {
         OPENMS_LOG_INFO << "[VerSE] " << taken.what() << " The search starts again." << std::endl;
-        without_gpu_ = taken.lost || parts_by_free_memory;
+        if (taken.lost || parts_by_free_memory) { without_gpu_ = "the GPU failed, or its memory is taken"; }
       }
     }
   }
@@ -2130,9 +2174,9 @@ namespace OpenMS
         // start (measured on three Orbitrap files at 16 threads without rescoring: from the end of the scoring on, 3%
         // slower, as more of the read is left for get()). The reader then registers the names of the file's meta values
         // after the protein mapping of the file before (see the registry order above).
-        if (i == 0) { next_spectra.start(in_spectra_locations[i], wait_for_first_spectra, 0, chimericSearch_()); }
-        else if (rescore_ && threads_started >= 12 && !overlap_files) { next_spectra.startDeferred(in_spectra_locations[i], chimericSearch_()); }
-        else { next_spectra.start(in_spectra_locations[i], false, readerThreads(true, false), chimericSearch_()); }
+        if (i == 0) { next_spectra.start(in_spectra_locations[i], wait_for_first_spectra, 0, readOptions_()); }
+        else if (rescore_ && threads_started >= 12 && !overlap_files) { next_spectra.startDeferred(in_spectra_locations[i], readOptions_()); }
+        else { next_spectra.start(in_spectra_locations[i], false, readerThreads(true, false), readOptions_()); }
       }
     };
     read_next(0);
@@ -2196,9 +2240,11 @@ namespace OpenMS
     // would exceed the user's memory budget by 2×.
     // A database read from *in_db is not used after it is augmented (at most once, here or in prepare_context()
     // below): its entries are taken over instead of being copied.
+    bool augmented = false; // (not seen from the result: an empty database stays empty)
     const auto augment_db = [&]()
     {
-      return in_db == nullptr ? buildDecoyAugmentedDB_(fasta_db, strategy) : buildDecoyAugmentedDB_(std::move(fasta_db_read), strategy);
+      augmented = true;
+      return in_db == nullptr ? buildDecoyAugmentedDB_(fasta_db, strategy) : buildDecoyAugmentedDB_(std::move(fasta_db_read), strategy, true);
     };
     std::vector<FASTAFile::FASTAEntry> full_db;
     const std::string partition = param_.getValue("database:partition_strategy").toString();
@@ -2211,13 +2257,23 @@ namespace OpenMS
     }
     const OnScopeExit reset_chunk_size([this, configured = database_chunk_size_]() { database_chunk_size_ = configured; });
     size_t index_memory = 0; // that the index will take (0: not estimated)
+    size_t parts_peptides = 0; // the memory of the peptides of all parts of the database (0: not estimated)
     std::string parts_reason = "database:chunk_size"; // of the plan
     bool parts_on_gpu = false; // (as estimated) a GPU searches the parts of the database
     size_t one_part_by_total = 0; // the memory of the GPU that a decision without its free memory counts on: the build of the index checks it
+    // The spectra of the first file, if they were taken before its search: for the plan, or for the index (build_index_while_first_file_is_read())
+    PeakMap first_spectra;
+    bool first_spectra_taken = false;
+    const auto take_first_spectra = [&]() -> const PeakMap&
+    {
+      first_spectra = next_spectra.valid() ? next_spectra.get() : loadMS2Spectra(in_spectra_locations[0], readerThreads(false), nullptr, 0, readOptions_());
+      first_spectra_taken = true;
+      return first_spectra;
+    };
     const bool choose_parts = database_chunk_size_ == 0;
     if (choose_parts)
     {
-      database_chunk_size_ = chooseChunkSize_(fasta_db, strategy.generate, in_spectra_locations, index_memory,
+      database_chunk_size_ = chooseChunkSize_(fasta_db, strategy.generate, in_spectra_locations, take_first_spectra, index_memory,
                                               parts_by_free_memory ? nullptr : &one_part_by_total, parts_reason);
     }
     bool use_chunked = false;
@@ -2251,18 +2307,21 @@ namespace OpenMS
         ctx.decoy_string = strategy.decoy_string;
         ctx.decoy_is_prefix = strategy.is_prefix;
         ctx.have_decoys = strategy.have_decoys;
+        ctx.decoys_lack_initial_met = decoys_lack_initial_met_;
         ctx_built = true;
         mfres.shared.chunked = true;
         count_proteins();
         parts = std::make_unique<DatabaseParts_>(*this, ctx, mfres.shared, in_spectra_files, static_cast<int>(threads_started), parts_reason);
         // What the index of a part will take (not that of the whole database, if the parts were decided above), for the files that go
         // through the parts together. A peptide-mass index (low_memory) is small, and not estimated.
-        if (in_spectra_files.size() > 1 && !param_.getValue("low_memory").toBool())
+        if (in_spectra_files.size() > 1 && !lowMemory_())
         {
           FragmentIndex index;
           index.setParameters(fragmentIndexParameters_(false));
           index.setNumFiles(in_spectra_files.size());
-          index_memory = index.partMemory(index.estimateSize(ctx.db, 0, database_chunk_size_), parts_on_gpu);
+          const VerSEResources::SearchSize part = index.estimateSize(ctx.db, 0, database_chunk_size_);
+          index_memory = index.partMemory(part, parts_on_gpu);
+          parts_peptides = part.peptides * sizeof(FragmentIndex::Peptide) * parts->parts();
           ctx.fragment_index.replanIfGPULost(choose_parts && parts_on_gpu);
         }
       }
@@ -2281,7 +2340,7 @@ namespace OpenMS
       // spectra (read before) can reach, and so does its rebuild with c and z+1 ions, as in search(file).
       const auto make_full_db = [&]()
       {
-        if (!full_db.empty()) { return; }
+        if (augmented) { return; }
         startProgress(0, 1, "Generate decoys...");
         full_db = augment_db();
         endProgress();
@@ -2438,6 +2497,7 @@ namespace OpenMS
           ctx.decoy_string = strategy.decoy_string;
           ctx.decoy_is_prefix = strategy.is_prefix;
           ctx.have_decoys = strategy.have_decoys;
+          ctx.decoys_lack_initial_met = decoys_lack_initial_met_;
           progress.startProgress(0, 1, "Building fragment index...");
           try { buildFragmentIndex_(ctx, index_parameters, searched_spectra); }
           catch (const FragmentIndex::GPUMemoryTaken&)
@@ -2503,8 +2563,6 @@ namespace OpenMS
       // unless the spectra are read already or the file names an electron-based activation early on.
       // prepare_context() below adds them if the spectra need them after all.
       // With restrict_index (see above), the spectra taken for the index are searched.
-      PeakMap first_spectra;
-      bool first_spectra_taken = false;
       // Called for the first file, inside its progress step (the build overlaps with reading it), if its spectra are
       // not read yet.
       const auto build_index_while_first_file_is_read = [&]()
@@ -2526,8 +2584,7 @@ namespace OpenMS
                 {
                   return nullptr;
                 }
-                first_spectra = next_spectra.get();
-                first_spectra_taken = true;
+                take_first_spectra();
               }
               return &first_spectra;
             };
@@ -2613,7 +2670,7 @@ namespace OpenMS
         if (i + 1 == in_spectra_files.size())
         {
           end_host_build(); // (it reads the database)
-          freeInParallel(ctx.db);
+          releaseDatabase(ctx.db);
         }
 
         if (algo.reuse_defer_) { reuse_deferred.push_back(mfres.per_file.size()); }
@@ -2649,7 +2706,7 @@ namespace OpenMS
 #endif
       overlap_files = unbound // (not limited to spare CPUs: pinned to as many CPUs as threads, the overlap is faster, too)
                       && !reuse_across_files && !chimericSearch_() && in_spectra_files.size() > 1
-                      && !param_.getValue("low_memory").toBool();
+                      && !lowMemory_();
       // (no Percolator before the last part: on a GPU also with fewer threads, measured with 4 and 8: 10 % less time; the CPU took 10 % more)
       overlap_in_parts = overlap_files && threads_started >= (parts_on_gpu ? 4 : 12);
       overlap_files = overlap_files && threads_started >= 12;
@@ -2842,20 +2899,9 @@ namespace OpenMS
       OmpRootThread index_build;
       const OnScopeExit join_index_build([&index_build]() { if (index_build.joinable()) { index_build.join(); } });
 #endif
-      // The spectra of the files, from those of the first one and the sizes of the files: an mzPeak file is about 5
-      // times smaller than the mzML file; at least half the size as mzML, should this file have few MS2 spectra
       const auto estimate_spectra = [&](const PeakMap& spectra)
       {
-        const size_t first_spectra_bytes = VerSEResources::spectraMemory(spectra);
-        size_t first = 0;
-        for (Size f = 0; f < in_spectra_locations.size(); ++f)
-        {
-          size_t bytes = VerSEResources::inputBytes(in_spectra_locations[f]); // (a folder, Bruker .d: its files; 0: unknown)
-          if (FileHandler::getTypeByFileName(in_spectra_files[f]) == FileTypes::MZPEAK) { bytes *= 5; }
-          if (f == 0) { first = bytes; }
-          const double scale = first > 0 && bytes > 0 ? double(bytes) / double(first) : 1.0;
-          spectra_bytes[f] = std::max(size_t(double(first_spectra_bytes) * scale), bytes / 2);
-        }
+        spectra_bytes = VerSEResources::estimateSpectra(in_spectra_locations, spectra);
         largest_spectra = *std::max_element(spectra_bytes.begin(), spectra_bytes.end());
       };
       // Several reads at a time, of the files from @p first up to @p end
@@ -2865,19 +2911,30 @@ namespace OpenMS
         for (Size f = first; f < end; ++f) { if (reads_in_background(f)) { files.push_back(f); } }
         // (each read with a share of the threads; two at a time with a quarter together, as a single one)
         const int share = std::clamp(static_cast<int>(threads_started / (limits.reads > 2 ? limits.reads : 8)), 1, 8);
-        if (!files.empty()) { reads_ahead.emplace(std::move(files), in_spectra_locations, static_cast<int>(limits.reads), window, share, chimericSearch_()); }
+        if (!files.empty()) { reads_ahead.emplace(std::move(files), in_spectra_locations, static_cast<int>(limits.reads), window, share, readOptions_()); }
       };
       // With a database in parts: the search of the files from @p first on against all parts but the last one, of as many as the
       // memory holds (their spectra and candidates stay there between the parts). Returns the end of these files.
       size_t memory_to_leave = 0, bytes_of_first_files = 0; // (memory_to_leave: without parts, the reserve at the start)
+      size_t memory_of_parts = 0;             // that was available for the parts, with the first file loaded (0: unknown)
+      size_t peptides_aside = parts_peptides; // that the first files leave free for the peptides of the parts
+      bool peptides_planned = false;          // peptides_aside is decided
+      bool evidence_later = false;            // the files wait for the last part without their evidence spectra
       const auto search_parts = [&](const Size first)
       {
+#ifdef __GLIBC__
+        // The files before have ended. Their memory goes back to the system: the next ones are read by other threads, which take new
+        // memory instead of it (90 HLA files: 20 GiB more at the peak), and it would not count as available. Not where they had no evidence
+        // spectra: there the peak is the same without this, which takes 2 % of the time
+        if (first > 0 && !evidence_later) { malloc_trim(0); }
+#endif
         const auto read = [&](const Size i)
         {
           OPENMS_LOG_INFO << "[VerSE] Loading " << in_spectra_files[i] << std::endl;
-          return i == 0 && next_spectra.valid() ? next_spectra.get()
+          return i == 0 && std::exchange(first_spectra_taken, false) ? std::move(first_spectra)
+                 : i == 0 && next_spectra.valid() ? next_spectra.get()
                  : reads_ahead && reads_ahead->next(i) ? reads_ahead->take()
-                 : loadMS2Spectra(in_spectra_locations[i], readerThreads(false), nullptr, 0, chimericSearch_());
+                 : loadMS2Spectra(in_spectra_locations[i], readerThreads(false), nullptr, 0, readOptions_());
         };
         PeakMap first_file = read(first);
         if (first == 0)
@@ -2891,22 +2948,57 @@ namespace OpenMS
         }
         // Each with a third of the threads (where the CPU searches: DatabaseParts_::eachFile_())
         const Size at_a_time = overlap_in_parts ? std::min(limits.most, parts_on_gpu ? std::max<Size>(3, limits.most / 2) : 3) : 1;
-        if (first == 0) { memory_to_leave = VerSEResources::reserve(VerSEResources::availableMemory()) + (limits.reads + at_a_time) * largest_spectra; }
+        if (first == 0)
+        {
+          memory_of_parts = VerSEResources::availableMemory();
+          memory_to_leave = VerSEResources::reserve(memory_of_parts) + (limits.reads + at_a_time) * largest_spectra;
+          parts->keepPeptides(VerSEResources::reserve(memory_of_parts), 0);
+          // The files wait without their evidence spectra only if the memory does not hold all files with them, at twice their spectra each,
+          // or if the memory of the index is not known (a single file with database:chunk_size)
+          const size_t all_files = 2 * std::accumulate(spectra_bytes.begin(), spectra_bytes.end(), size_t(0));
+          evidence_later = (index_memory == 0 || memory_of_parts < memory_to_leave + index_memory + parts_peptides + all_files) && parts->makeEvidenceLater();
+          OPENMS_LOG_DEBUG << "[VerSE] The files wait for the other parts of the database with" << (evidence_later ? "out" : "") << " their evidence spectra." << std::endl;
+        }
         // What is available now decides: how much a file keeps is known only once it is prepared. Later on, the memory of the files
         // before is free for this process but not always counted as available: those files take as much as the first ones did, less
-        // what the results of the files before keep (about 2 kB per PSM; a file takes about twice its spectra)
+        // what the results of the files before keep: about 2 kB per PSM. In spectra: a file takes 1.1 to 1.3 times its own, twice with raw and
+        // evidence spectra (measured: 1.95; 1.22 with a tolerance of 0.5 Da, whose spectra are not searched raw)
+        const size_t per_psm = query_raw_spectrum_ && !evidence_later && param_.getValue("annotate:local_fragment_evidence").toBool() ? 1024 : 2048;
         size_t kept = 0;
         for (const SearchResult& result : mfres.per_file)
         {
-          kept += 2048 * (result.peptide_ids.size() + result.pre_fdr_peptide_ids.size() + result.inference_only_peptide_ids.size());
+          kept += per_psm * (result.peptide_ids.size() + result.pre_fdr_peptide_ids.size() + result.inference_only_peptide_ids.size());
         }
+        // Once the first files (those before @p i) leave only @p left bytes, less than the peptides of the parts take, the memory
+        // that they took tells whether the peptides or further files get it
+        const auto plan_peptides = [&](const Size i, const size_t left)
+        {
+          const auto spectra_of = [&](const Size from, const Size to) { return std::accumulate(spectra_bytes.begin() + from, spectra_bytes.begin() + to, size_t(0)); };
+          const size_t read = reads_ahead ? reads_ahead->bytes() : 0; // (the first file is not among them, but was there at the start)
+          const size_t not_files = left + memory_to_leave + index_memory + read - std::min(read, spectra_of(1, i));
+          const size_t taken = memory_of_parts + spectra_of(0, 1) - std::min(memory_of_parts, not_files); // (with the lists to come)
+          const Size files = Size(std::ceil(double(i) * double(spectra_of(0, spectra_bytes.size())) / double(std::max<size_t>(1, spectra_of(0, i)))));
+          // (a file is taken as long as anything is left: there is room for one more)
+          const bool kept = VerSEResources::peptidesKept(parts_peptides, taken / i, files, taken + taken / i + left, parts->parts(), parts->calibratesOnParts(), parts_on_gpu);
+          if (!kept) { peptides_aside = 0; }
+          peptides_planned = true;
+          parts->keepPeptides(VerSEResources::reserve(memory_of_parts), kept ? 0 : memory_to_leave - VerSEResources::reserve(memory_of_parts));
+          OPENMS_LOG_DEBUG << "[VerSE] " << i << " files take " << gibibytes(taken) << ", " << gibibytes(left) << " are left: "
+                           << (kept ? "" : "no ") << "room for the peptides of the parts of the database, " << gibibytes(parts_peptides) << "." << std::endl;
+        };
         const Size end = parts->search(first, [&](const Size i) { return i == first ? std::move(first_file) : read(i); }, [&](const Size i)
         {
           const size_t to_come = parts->indexed() ? 0 : index_memory; // (asked first: once it is there, the memory is without it)
           const size_t memory = VerSEResources::availableMemory(); // (0: unknown)
           const size_t bytes = std::accumulate(spectra_bytes.begin() + first, spectra_bytes.begin() + i + 1, size_t(0));
-          return filesPerGroup_() > 0 ? i - first < filesPerGroup_() : memory == 0 || bytes + kept / 2 <= bytes_of_first_files
-                 || memory > memory_to_leave + to_come + parts->listsToCome();
+          if (filesPerGroup_() > 0) { return i - first < filesPerGroup_(); }
+          if (memory == 0 || bytes + kept <= bytes_of_first_files) { return true; }
+          const size_t needed = memory_to_leave + to_come + parts->listsToCome();
+          if (memory <= needed) { return false; }
+          if (first > 0) { return true; }
+          // (while the index is being built, what the files take is not known: asked again then)
+          if (!peptides_planned && memory - needed <= peptides_aside && (parts->indexed() || at_a_time == 1)) { plan_peptides(i, memory - needed); }
+          return memory - needed > peptides_aside;
         }, at_a_time);
         if (first == 0) { bytes_of_first_files = std::accumulate(spectra_bytes.begin(), spectra_bytes.begin() + end, size_t(0)); }
         return end;
@@ -2939,6 +3031,7 @@ namespace OpenMS
         startProgress(0, 1, "Searching " + File::basename(in_spectra) + " (" + StringUtils::toStr(i + 1) + " of "
                                 + StringUtils::toStr(in_spectra_files.size()) + ")...");
         const OnScopeExit end_file_progress([this]() { endProgress(); });
+        std::optional<ProgressScope> index_progress; // (of the index built next to this file; ends with the step of the file)
 
         OPENMS_LOG_INFO << "[VerSE] [" << (i + 1) << "/" << in_spectra_files.size()
                         << "] Searching " << in_spectra << std::endl;
@@ -2971,7 +3064,7 @@ namespace OpenMS
                           : first_spectra_taken ? std::move(first_spectra)
                           : next_spectra.valid() ? next_spectra.get()
                           : reads_ahead && reads_ahead->next(i) ? reads_ahead->take()
-                          : loadMS2Spectra(in_spectra_locations[i], readerThreads(false), nullptr, 0, chimericSearch_());
+                          : loadMS2Spectra(in_spectra_locations[i], readerThreads(false), nullptr, 0, readOptions_());
         first_spectra_taken = false;
         std::function<const PeakMap*(Size)> searched_spectra;
         if (restrict_index) { searched_spectra = [&spectra](Size) { return &spectra; }; }
@@ -3009,6 +3102,8 @@ namespace OpenMS
         if (i == 0 && reads_ahead && !ctx_built)
         {
           make_full_db(); // (here: it sets values of this instance, which the searches below copy, see buildDecoyAugmentedDB_())
+          // The copy for the thread has no logger set with setLogger(), which only this thread may call: it gets the step here
+          if (getLogType() == NONE) { index_progress.emplace(*this, 0, 1, "Building fragment index..."); }
           index_build = OmpRootThread([progress = ProgressLogger(*this), electron_ions, search_threads, threads_started, &prepare_context, &context_built,
                                        &files_after_build, &files_with_index, &reads_ahead]()
           {
@@ -3257,6 +3352,15 @@ namespace OpenMS
 
     // 'rescore': the files that Percolator could not rescore on their own are rescored with all others, with one model
     if (pool_rescoring_) { rescoreFilesTogether_(mfres, in_spectra_files, mod_analysis_of_file); }
+
+    // On the final q-values of every file. With a pooled PSM FDR, FDR:PSM holds across the files, not for each.
+    if (!mfres.pooled_psm_fdr)
+    {
+      for (const SearchResult& pf : mfres.per_file)
+      {
+        if (pf.exit_code == ExitCodes::EXECUTION_OK) { warnIfNoPsmPasses_(pf.stats); }
+      }
+    }
 
     // Build the aggregate result by pooling per-file PSMs.
     // If every per-file run failed, propagate the first non-OK exit code into the

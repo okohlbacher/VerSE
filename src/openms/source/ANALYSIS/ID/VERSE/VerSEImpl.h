@@ -12,6 +12,7 @@
 #pragma once
 
 #include "OmpRootThread.h"
+#include "SpectrumGenerators.h"
 #include <OpenMS/ANALYSIS/ID/VERSE/VerSEAlgorithm.h>
 
 #include <OpenMS/ANALYSIS/ID/FragmentIndex.h>
@@ -21,6 +22,7 @@
 #include <OpenMS/SYSTEM/SysInfo.h>
 #include <OpenMS/DATASTRUCTURES/Param.h>
 #include <OpenMS/FORMAT/FASTAFile.h>
+#include <OpenMS/FORMAT/OPTIONS/PeakFileOptions.h>
 #include <OpenMS/METADATA/PeptideIdentificationList.h>
 #include <OpenMS/KERNEL/MSExperiment.h>
 #include <OpenMS/KERNEL/MSSpectrum.h>
@@ -81,13 +83,14 @@ namespace OpenMS
     PeakMap spectra, query_spectra, evidence_spectra;
     FragmentIonLikelihoodModel::PeakLists ion_evidence;
     std::string ion_evidence_file; ///< that holds ion_evidence meanwhile (empty: ion_evidence does)
+    bool evidence_to_come = false; ///< evidence_spectra and ion_evidence (of all peaks) are made of query_spectra after the last part
     PeakCharges_ peak_charges;
     std::vector<std::vector<FragmentIndex::RankedPeptide>> calibration_candidates; ///< of the parts searched so far
     CalibrationResult_ calibration; ///< (the spectra are corrected already)
     bool electron_ions = false; ///< some spectra are scored with c and z+1 ions (ions:by_activation)
     std::vector<std::vector<AnnotatedHit_>> hits;
     std::vector<CandidatePoolStats_> pool_stats;
-    const std::vector<FASTAFile::FASTAEntry>* last_part = nullptr; ///< still to search: the proteins of the index of the context (nullptr: none)
+    std::span<const FASTAFile::FASTAEntry> last_part; ///< still to search: the proteins of the index of the context (empty: none)
     Size offset = 0; ///< of last_part in the database
     Size without_lists = 0; ///< the searched spectra, until the first part is searched
   };
@@ -105,12 +108,35 @@ namespace OpenMS
     /// @p ctx: with the database and its decoy marker; @p stats: gets the numbers of the indices; @p files: their names; @p threads: of
     /// the search (this thread may have fewer now: BackgroundSpectra)
     DatabaseParts_(const VerSEAlgorithm& algo, SearchContext& ctx, SharedSearchStats& stats, std::vector<std::string> files, int threads, std::string reason = "database:chunk_size");
+    ~DatabaseParts_() { if (maker_.joinable()) { maker_.join(); } }
 
     /// Prepares the files from @p first on and searches them, but for the last part (the files before: done with the index). Returns the
     /// end of these files: the first one that @p another(i), asked before each further file i is read, did not take (or that of all files).
     /// @p read(i): the spectra of file i, asked for in the order of the files. @p at_a_time > 1: up to that many files at a time, on helper
     /// threads, the first ones next to the build of the first index; 1: one file after the other on this thread
     Size search(Size first, const std::function<PeakMap(Size)>& read, const std::function<bool(Size)>& another, Size at_a_time);
+
+    /// From now on, the peptides of the parts are kept for the next build of their indices where they leave @p reserve bytes of memory,
+    /// and @p for_files more if further files come, and given up once less is left. To be called before the second index is built
+    void keepPeptides(const size_t reserve, const size_t for_files)
+    {
+      kept_.resize(parts_);
+      reserve_ = reserve;
+      reserve_for_files_ = for_files;
+    }
+
+    /// From now on, the files wait for the other parts without their evidence spectra, which are made of the query spectra after the last
+    /// part: this saves a third of the memory of a file, but takes longer. Returns whether they do: not if the calibration corrects the m/z of
+    /// the query spectra
+    bool makeEvidenceLater()
+    {
+      return evidence_later_ = partition_ == "protein" && algo_.query_raw_spectrum_ && !(algo_.calibration_enabled_ && algo_.calibration_recalibrate_ != "none");
+    }
+
+    /// Whether every file is searched against the parts twice, first for its calibration
+    bool calibratesOnParts() const;
+
+    Size parts() const { return parts_; }
 
     /// Whether the memory holds an index now (it is built next to the first files)
     bool indexed() const { return indexed_; }
@@ -127,8 +153,21 @@ namespace OpenMS
     bool takes_(Size i, PeakMap& spectra);
     /// Builds the index of ctx_ with @p build, timed; the first one, but for a @p sample for the calibration, gives the plan line
     void index_(const std::function<void(FragmentIndex&)>& build, bool sample = false);
-    /// The same of part @p part, unless the files before have left it there
-    void indexPart_(Size part);
+    /// The proteins of part @p part, in the database of ctx_
+    std::span<const FASTAFile::FASTAEntry> proteins_(const Size part) const
+    {
+      const Size size = algo_.database_chunk_size_, offset = part * size;
+      return std::span<const FASTAFile::FASTAEntry>(ctx_.db).subspan(offset, std::min(size, ctx_.db.size() - offset));
+    }
+    /// Indexes part @p part with index_(), unless the files before have left it there. Where a device searches the parts, the peptides
+    /// of part @p next (none: parts_) are made next to its set-up for this one and its search
+    void indexPart_(Size part, Size next);
+    /// Makes the peptides of part @p part on a thread of its own, unless they are there or the memory does not hold them: those of
+    /// the part before take @p bytes
+    void makePeptides_(Size part, size_t bytes);
+    /// Before the next index is built: takes the peptides out of the index of ctx_, that of a part, if they are to be kept.
+    /// @p next_kept: the next index takes its peptides from the kept ones
+    void keepPart_(bool next_kept);
     /// Adds the index of ctx_ to stats_
     void count_();
     /// Calls @p index, which builds the index, and @p work(search, i) for each file i, which searches the file against it with that instance
@@ -136,9 +175,9 @@ namespace OpenMS
     /// Calls @p work for the @p files, several at a time; in the first pass, once they are read and prepared
     void eachFile_(const std::vector<Size>& files, const std::function<void(const VerSEAlgorithm&, Size)>& work);
     /// Calibration pass of file @p i with the index of ctx_, that of the proteins @p db: a sample, or @p part of the database
-    void calibrate_(const VerSEAlgorithm& algo, Size i, const std::vector<FASTAFile::FASTAEntry>& db, const CalibrationPart_* part = nullptr);
+    void calibrate_(const VerSEAlgorithm& algo, Size i, std::span<const FASTAFile::FASTAEntry> db, const CalibrationPart_* part = nullptr);
     /// Searches file @p i against the index of ctx_, that of part (or bin) @p part: proteins @p db, from @p offset on in the database
-    void score_(const VerSEAlgorithm& algo, Size i, Size part, const std::vector<FASTAFile::FASTAEntry>& db, Size offset,
+    void score_(const VerSEAlgorithm& algo, Size i, Size part, std::span<const FASTAFile::FASTAEntry> db, Size offset,
                 const ScanRoute_* route = nullptr);
     /// database:partition_strategy other than protein: all mass bins, one after the other
     void searchBins_();
@@ -152,6 +191,7 @@ namespace OpenMS
     const int threads_;
     bool beside_ = false; ///< several files at a time
     Size at_a_time_ = 1;
+    bool evidence_later_ = false; ///< makeEvidenceLater()
     std::function<PeakMap(Size)> read_;
     std::function<bool(Size)> another_;
     std::string reason_; ///< of the parts, for the plan line; empty once it is logged
@@ -160,8 +200,15 @@ namespace OpenMS
     std::atomic<bool> indexed_{false}; ///< indexed()
     std::atomic<Size> without_lists_{0}; ///< listsToCome(): the spectra of these files
     std::shared_future<void> index_ready_; ///< the end of the build of the index
-    std::vector<FASTAFile::FASTAEntry> part_db_; ///< the proteins of the index of ctx_
     std::optional<std::pair<Size, bool>> part_indexed_; ///< the part whose index ctx_ holds, and whether with c and z+1 ions (none: another index)
+    std::vector<FragmentIndex::KeptPeptides> kept_; ///< the peptides of each part for its next index (empty: none are kept)
+    size_t reserve_ = 0, reserve_for_files_ = 0; ///< keepPeptides()
+    Internal::VerSEAlgorithmHelpers::OmpRootThread maker_; ///< of made_ (makePeptides_())
+    std::future<FragmentIndex::KeptPeptides> made_; ///< the peptides of part made_part_, for its next index (not valid: none)
+    Size made_part_ = 0;
+    bool reading_ = false; ///< files are read and prepared next to the build of the index (pass_())
+    bool again_ = true;      ///< the part whose index ctx_ holds is indexed again
+    bool more_files_ = true; ///< further files come after this group (before its first pass has ended: perhaps)
     std::unique_ptr<TempDir> temporary_; ///< (mass bins)
   };
 
@@ -190,12 +237,13 @@ namespace OpenMS
     /// The FragmentIndex parameters that VerSEAlgorithm does not share with it: it sets them itself when it passes its
     /// parameters on (fragmentIndexParameters_()). 'decoys' is VerSE's own enum (auto/generate/ignore), the FragmentIndex
     /// gets 'false'; 'ions:electron_ions' follows from the spectra of the index; 'fragment:min_matched_ions' is VerSE's
-    /// minimum over all scored ions, the FragmentIndex gets 1 (a candidate needs one matched index ion). Every other
+    /// minimum over all scored ions, the FragmentIndex gets 1 (a candidate needs one matched index ion); 'low_memory' 'auto' is
+    /// decided by VerSEAlgorithm::chooseChunkSize_(), the FragmentIndex gets 'true' or 'false'. Every other
     /// FragmentIndex parameter is one of VerSE's, defined in the same way (checked in the constructor,
     /// FragmentIndex::checkSharedParameters()).
     inline const std::vector<std::string>& fragmentIndexParametersNotShared()
     {
-      static const std::vector<std::string> names{"decoys", "ions:electron_ions", "fragment:min_matched_ions"};
+      static const std::vector<std::string> names{"decoys", "ions:electron_ions", "fragment:min_matched_ions", "low_memory"};
       return names;
     }
 
@@ -255,6 +303,25 @@ inline int parallelLevel()
         [[maybe_unused]] const auto released = std::move(container[i]);
       }
       Container().swap(container);
+    }
+
+    // Destroys the database of a search. For millions of proteins this takes long even in parallel: their strings lie all over
+    // the arenas of glibc, whose locks the threads wait for (77.5 million entries, 64 threads: 15 s). One thread then does it
+    // next to what follows, and nobody waits for it: a process that ends meanwhile gives all its memory back at once.
+    inline void releaseDatabase(std::vector<FASTAFile::FASTAEntry>& db)
+    {
+#if defined(__linux__)
+      if (db.size() >= 1'000'000)
+      {
+        try
+        {
+          std::thread([released = std::move(db)]() {}).detach();
+          return;
+        }
+        catch (...) {} // no thread, or no memory for it: released already, by this one
+      }
+#endif
+      freeInParallel(db);
     }
 
     // Destroys the elements of a large container on the OpenMP threads that allocated them (owner(i): the thread
@@ -550,7 +617,7 @@ inline int parallelLevel()
     void loadFASTA(const std::string& filename, std::vector<FASTAFile::FASTAEntry>& entries);
 
     PeakMap loadMS2Spectra(const std::string& filename, int threads, ChunkHelp* help = nullptr, int chunk_threads = 0,
-                           bool survey_scans = false, const std::function<bool(const MSSpectrum&)>& keep = {});
+                           const PeakFileOptions& options = {}, const std::function<bool(const MSSpectrum&)>& keep = {});
     extern thread_local int consumer_lent_threads;
     extern thread_local int reader_lent_threads;
 
@@ -634,10 +701,10 @@ inline int parallelLevel()
     public:
       BackgroundSpectra() = default;
 
-      /// @p survey_scans: the MS1 spectra too (chimeric:enabled, see loadMS2Spectra())
-      explicit BackgroundSpectra(const std::string& filename, const bool awaited = false, const bool survey_scans = false)
+      /// @p options: what is read (see loadMS2Spectra())
+      explicit BackgroundSpectra(const std::string& filename, const bool awaited = false, const PeakFileOptions& options = {})
       {
-        start(filename, awaited, 0, survey_scans);
+        start(filename, awaited, 0, options);
       }
 
       BackgroundSpectra(const BackgroundSpectra&) = delete;
@@ -654,7 +721,7 @@ inline int parallelLevel()
       /// after the read before (if any) has ended and this thread has its threads back. @p awaited: the index build waits
       /// for the spectra (see chunkThreads()). Used by the thread that created it only.
       void start(const std::string& filename, const bool awaited = false, const int reader_threads = 0,
-                 const bool survey_scans = false)
+                 const PeakFileOptions& options = {})
       {
         if (deferred_read == this) { deferred_read = nullptr; }
         deferred_ = nullptr;
@@ -666,14 +733,14 @@ inline int parallelLevel()
         spectra_ = std::future<PeakMap>();
         help_ = std::make_shared<ChunkHelp>();
         help_->setLent(borrow);
-        auto task = std::make_shared<std::packaged_task<PeakMap()>>([&filename, threads, chunk_threads, survey_scans, help = help_]()
+        auto task = std::make_shared<std::packaged_task<PeakMap()>>([&filename, threads, chunk_threads, options, help = help_]()
         {
           const OnScopeExit done([&help]() { help->close(); }); // get() waits no longer for chunks to parse
           // the regions of the read take their threads from their clauses; a global number stays the process's
           setThreadsOfHelper(threads);
           Internal::countMetaNamesOfThread(true); // (as in ReadAhead)
           const OnScopeExit uncounted([]() { Internal::countMetaNamesOfThread(false); });
-          return loadMS2Spectra(filename, threads, help.get(), chunk_threads, survey_scans);
+          return loadMS2Spectra(filename, threads, help.get(), chunk_threads, options);
         });
         spectra_ = task->get_future();
         thread_ = OmpRootThread([task]() { (*task)(); }, threads);
@@ -690,24 +757,24 @@ inline int parallelLevel()
 
       /// Like start(@p filename, false, readerThreads(true, false)), but only when this thread calls startDeferredRead()
       /// (or get()): during the rescoring of the search before, whose Percolator training uses at most 9 threads.
-      void startDeferred(const std::string& filename, const bool survey_scans = false)
+      void startDeferred(const std::string& filename, const PeakFileOptions& options = {})
       {
 #ifdef _OPENMP
-        if (parallelLevel() != 0 || !readBorrowsThreads()) { start(filename, false, readerThreads(true, false), survey_scans); return; } // see start()
+        if (parallelLevel() != 0 || !readBorrowsThreads()) { start(filename, false, readerThreads(true, false), options); return; } // see start()
 #endif
         restoreThreads_();
         join_(); // the helper of a read before
         spectra_ = std::future<PeakMap>();
         help_ = nullptr;
         deferred_ = &filename;
-        deferred_survey_scans_ = survey_scans;
+        deferred_options_ = options;
         deferred_read = this;
       }
 
       /// Starts a deferred read (startDeferred())
       void startNow()
       {
-        if (deferred_ != nullptr) { start(*deferred_, false, readerThreads(true, false), deferred_survey_scans_); }
+        if (deferred_ != nullptr) { start(*deferred_, false, readerThreads(true, false), deferred_options_); }
       }
 
       bool valid() const { return spectra_.valid() || deferred_ != nullptr; }
@@ -750,7 +817,7 @@ inline int parallelLevel()
       OmpRootThread thread_; // the helper
       int own_threads_ = 0; // of this thread, while the helper reads; 0: not reduced
       const std::string* deferred_ = nullptr; // the file of a deferred read
-      bool deferred_survey_scans_ = false;    // ... read with its MS1 spectra
+      PeakFileOptions deferred_options_;      // ... and what is read
     };
 
     // Reads the files of a multi-file search after the first one, in their order, on threads that live as long as this
@@ -761,7 +828,7 @@ inline int parallelLevel()
     public:
       /// @p files of @p locations, @p reads at a time with @p threads OpenMP threads each
       ReadAhead(std::vector<Size> files, const std::vector<std::string>& locations, const int reads, const Size window,
-                const int threads, const bool survey_scans) :
+                const int threads, const PeakFileOptions& options) :
         files_(std::move(files)), spectra_(files_.size()), help_(files_.size()), window_(window)
       {
         const int chunk_threads = chunkThreads(false);
@@ -769,7 +836,7 @@ inline int parallelLevel()
         for (int r = 0; r < reads; ++r)
         try
         {
-          readers_.emplace_back([this, &locations, threads, chunk_threads, survey_scans]()
+          readers_.emplace_back([this, &locations, threads, chunk_threads, options]()
           {
             setThreadsOfHelper(threads);
             Internal::countMetaNamesOfThread(true); // (names of a file that is read do not disturb the order of those that VerSE writes)
@@ -786,7 +853,7 @@ inline int parallelLevel()
               const OnScopeExit done([this, k]() { help_[k].close(); }); // take() waits no longer for chunks to parse
               try
               {
-                PeakMap spectra = loadMS2Spectra(locations[files_[k]], threads, &help_[k], chunk_threads, survey_scans);
+                PeakMap spectra = loadMS2Spectra(locations[files_[k]], threads, &help_[k], chunk_threads, options);
                 const size_t bytes = VerSEResources::spectraMemory(spectra);
                 {
                   const std::lock_guard<std::mutex> lock(mutex_);
@@ -1129,25 +1196,4 @@ inline int parallelLevel()
       };
     };
   } // namespace Internal::VerSEAlgorithmHelpers
-
-  // static
-  struct VerSEAlgorithm::SpectrumGenerators_
-  {
-    TheoreticalSpectrumGenerator standard; ///< configured ion series
-    TheoreticalSpectrumGenerator electron; ///< configured ion series plus c and z+1 ions
-    bool by_activation = false;
-
-    /// True if @p spectrum is matched against, and scored with, c and z+1 ions as well: its
-    /// precursor was activated by electrons
-    bool electronIons(const MSSpectrum& spectrum) const
-    {
-      return by_activation && isElectronActivated_(spectrum);
-    }
-
-    /// The generator for @p spectrum, chosen by the activation of its precursor
-    const TheoreticalSpectrumGenerator& forSpectrum(const MSSpectrum& spectrum) const
-    {
-      return electronIons(spectrum) ? electron : standard;
-    }
-  };
 } // namespace OpenMS

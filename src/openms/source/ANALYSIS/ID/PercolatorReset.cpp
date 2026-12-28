@@ -778,21 +778,38 @@ PercolatorReset::Output PercolatorReset::run(const Input& in, const Options& opt
     }
     // (a local: MSVC's OpenMP does not accept a variable captured by the lambda in the clause, C2065)
     [[maybe_unused]] const int team_threads = mlp_threads;
+    std::vector<std::exception_ptr> errors(blocks.size()); // (an allocation failure must not leave the region)
 #pragma omp parallel num_threads(team_threads)
     {
       MlpWork work;
-      MatF xc(mlp_chunk, static_cast<Eigen::Index>(used.size()));
-      std::vector<double> sc(static_cast<Size>(mlp_chunk));
+      MatF xc;
+      std::vector<double> sc;
 #pragma omp for schedule(static)
       for (SignedSize b = 0; b < static_cast<SignedSize>(blocks.size()); ++b)
       {
-        const auto [g, s0] = blocks[static_cast<Size>(b)];
-        const Size nr = std::min(static_cast<Size>(mlp_chunk), groups[g].size() - s0);
-        for (Size r = 0; r < nr; ++r) fill(groups[g][s0 + r], xc.data() + static_cast<Eigen::Index>(r) * xc.cols());
-        Model::scoreEnsemble(md.folds.empty() ? md.nets : md.folds[g], xc.data(), static_cast<Eigen::Index>(nr), sc.data(), work);
-        const bool norm = !md.folds.empty() && !md.fold_scale.empty();
-        for (Size r = 0; r < nr; ++r) dst[groups[g][s0 + r]] = norm ? (sc[r] - md.fold_center[g]) / md.fold_scale[g] : sc[r];
+        try
+        {
+          if (sc.empty()) // the first block of the thread
+          {
+            xc.resize(mlp_chunk, static_cast<Eigen::Index>(used.size()));
+            sc.resize(static_cast<Size>(mlp_chunk));
+          }
+          const auto [g, s0] = blocks[static_cast<Size>(b)];
+          const Size nr = std::min(static_cast<Size>(mlp_chunk), groups[g].size() - s0);
+          for (Size r = 0; r < nr; ++r) fill(groups[g][s0 + r], xc.data() + static_cast<Eigen::Index>(r) * xc.cols());
+          Model::scoreEnsemble(md.folds.empty() ? md.nets : md.folds[g], xc.data(), static_cast<Eigen::Index>(nr), sc.data(), work);
+          const bool norm = !md.folds.empty() && !md.fold_scale.empty();
+          for (Size r = 0; r < nr; ++r) dst[groups[g][s0 + r]] = norm ? (sc[r] - md.fold_center[g]) / md.fold_scale[g] : sc[r];
+        }
+        catch (...)
+        {
+          errors[static_cast<Size>(b)] = std::current_exception();
+        }
       }
+    }
+    for (const std::exception_ptr& e : errors)
+    {
+      if (e) std::rethrow_exception(e);
     }
   };
   auto fillStem = [&](Size k, float* dst) { std::copy_n(Xf.data() + static_cast<Eigen::Index>(k) * Xf.cols(), Xf.cols(), dst); };
@@ -1208,7 +1225,7 @@ PercolatorReset::Output PercolatorReset::run(const Input& in, const Options& opt
       if (mlp) scoreGrouped(model, winner_groups, spectrum_winners.size(), fillWinner, winner_score);
 #pragma omp parallel num_threads(threads)
       {
-        std::vector<double> x(X.cols);
+        std::vector<double> x; // (allocated in the loop, where an exception is caught)
 #pragma omp for schedule(dynamic, 256)
         for (SignedSize kk = 0; kk < static_cast<SignedSize>(m); ++kk)
         {
@@ -1227,6 +1244,7 @@ PercolatorReset::Output PercolatorReset::run(const Input& in, const Options& opt
               }
               else
               {
+                x.resize(X.cols);
                 standardize(in.row(row), x.data());
                 sc = model.score(x.data());
               }
@@ -1379,12 +1397,13 @@ PercolatorReset::Output PercolatorReset::run(const Input& in, const Options& opt
     std::vector<std::exception_ptr> errors(n_rows);
 #pragma omp parallel num_threads(threads)
     {
-      std::vector<double> x(used.size());
+      std::vector<double> x; // (allocated in the loop, where an exception is caught)
 #pragma omp for schedule(static)
       for (SignedSize i = 0; i < static_cast<SignedSize>(n_rows); ++i)
       {
         try
         {
+          x.resize(used.size());
           standardize(in.row(static_cast<Size>(i)), x.data());
           out.scores[static_cast<Size>(i)] = model.score(x.data());
           if (!std::isfinite(out.scores[static_cast<Size>(i)]))

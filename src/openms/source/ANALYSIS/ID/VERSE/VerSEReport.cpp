@@ -127,8 +127,10 @@ namespace OpenMS
 
   Size VerSEAlgorithm::countDecoyEntries_(const std::vector<FASTAFile::FASTAEntry>& db, const std::string& marker, bool is_prefix)
   {
-    return static_cast<Size>(std::count_if(db.begin(), db.end(), [&](const FASTAFile::FASTAEntry& e)
-                                           { return accessionHasDecoyMarker_(e.identifier, marker, is_prefix); }));
+    Size decoys = 0;
+#pragma omp parallel for schedule(static) reduction(+: decoys) if (db.size() >= 4096)
+    for (SignedSize i = 0; i < static_cast<SignedSize>(db.size()); ++i) { decoys += accessionHasDecoyMarker_(db[i].identifier, marker, is_prefix); }
+    return decoys;
   }
 
   // =====================================================================
@@ -590,11 +592,13 @@ namespace OpenMS
     const bool search_outside = param_.getValue("precursor:recorded_charge_outside_range").toString() == "search";
     const int min_charge = static_cast<int>(precursor_min_charge_), max_charge = static_cast<int>(precursor_max_charge_);
     Size ms2 = 0, profile = 0, out_of_range = 0;
+    FirstError error; // (an allocation failure)
 #pragma omp parallel reduction(+: ms2, profile, out_of_range) if (spectra.size() >= 16384)
     {
       std::vector<uint16_t> charges;
 #pragma omp for schedule(static)
       for (SignedSize i = 0; i < static_cast<SignedSize>(spectra.size()); ++i)
+      try
       {
         const MSSpectrum& s = spectra[i];
         if (s.getMSLevel() != 2) continue;
@@ -604,7 +608,12 @@ namespace OpenMS
         FragmentIndex::precursorCharges(s.getPrecursors()[0], min_charge, max_charge, charges, search_outside);
         if (charges.empty()) ++out_of_range;
       }
+      catch (...)
+      {
+        error.set(i);
+      }
     }
+    error.rethrow();
     SpectraCounts_ counts;
     counts.ms2 = ms2;
     counts.profile = profile;
@@ -612,8 +621,29 @@ namespace OpenMS
     return counts;
   }
 
+  std::function<bool(const MSSpectrum&)> VerSEAlgorithm::searchedSpectra_() const
+  {
+    if (chimericSearch_()) { return {}; }
+    return [min_charge = static_cast<int>(precursor_min_charge_), max_charge = static_cast<int>(precursor_max_charge_),
+            search_outside = param_.getValue("precursor:recorded_charge_outside_range").toString() == "search"](const MSSpectrum& spectrum)
+    {
+      thread_local std::vector<uint16_t> charges;
+      if (spectrum.getMSLevel() != 2 || spectrum.getPrecursors().empty()) { return true; }
+      FragmentIndex::precursorCharges(spectrum.getPrecursors()[0], min_charge, max_charge, charges, search_outside);
+      return !charges.empty();
+    };
+  }
+
+  PeakFileOptions VerSEAlgorithm::readOptions_() const
+  {
+    PeakFileOptions options;
+    if (chimericSearch_()) { options.addMSLevel(1); } // the survey scans (see search(spectra, ctx, ...))
+    options.setReadPeaksIf(searchedSpectra_());
+    return options;
+  }
+
   void VerSEAlgorithm::preprocessSearchedSpectra_(PeakMap& spectra, const std::string& input,
-                                                   FragmentIonLikelihoodModel::PeakLists& ion_evidence,
+                                                   FragmentIonLikelihoodModel::PeakLists* ion_evidence,
                                                    PeakMap* evidence_spectra, PeakMap* query_spectra,
                                                    PeakCharges_* charges) const
   {
@@ -645,23 +675,15 @@ namespace OpenMS
                       << " MS2 spectra" << of << " have a precursor charge outside of precursor:min_charge.."
                       << "max_charge (" << precursor_min_charge_ << ".." << precursor_max_charge_
                       << ") and are not searched." << std::endl;
-      // Their peaks are dropped before the preprocessing, which is then free. With a calibration, which picks its spectra by
-      // their peaks, only no copies are made of them. Not in a chimeric search, which gives spectra further precursors.
-      if (!chimericSearch_())
+      // Their peaks are dropped before the preprocessing, which is then free (mzML and mzPeak files were read without them,
+      // see readOptions_()). The calibration, which picks its spectra by their peaks, then picks others.
+      is_searched = searchedSpectra_();
+      if (is_searched)
       {
-        is_searched = [this, search_outside = param_.getValue("precursor:recorded_charge_outside_range").toString() == "search"](const MSSpectrum& spectrum)
-        {
-          thread_local std::vector<uint16_t> searched;
-          if (spectrum.getMSLevel() != 2 || spectrum.getPrecursors().empty()) return true;
-          FragmentIndex::precursorCharges(spectrum.getPrecursors()[0], static_cast<int>(precursor_min_charge_),
-                                          static_cast<int>(precursor_max_charge_), searched, search_outside);
-          return !searched.empty();
-        };
-      }
-      if (is_searched && !calibration_enabled_)
-      {
+        FirstError error; // (an allocation failure)
 #pragma omp parallel for schedule(static)
         for (SignedSize i = 0; i < static_cast<SignedSize>(spectra.size()); ++i)
+        try
         {
           // (with their storage, which clear() keeps: in a class II run these spectra hold as many peaks as the searched ones)
           if (!is_searched(spectra[i]))
@@ -670,11 +692,16 @@ namespace OpenMS
             spectra[i].shrink_to_fit();
           }
         }
+        catch (...)
+        {
+          error.set(i);
+        }
+        error.rethrow();
       }
     }
     preprocessSpectra_(spectra, fragment_mass_tolerance_, fragment_mass_tolerance_unit_ == "ppm", deisotope_requested_,
                        peaks_keep_n_, peaks_window_top_, peaks_window_type_, deisotoping_,
-                       self_trained_ion_priors_ ? &ion_evidence : nullptr, ion_prior_scored_peaks_, evidence_spectra,
+                       self_trained_ion_priors_ ? ion_evidence : nullptr, ion_prior_scored_peaks_, evidence_spectra,
                        query_spectra, charges, is_searched);
   }
 
@@ -911,7 +938,7 @@ namespace OpenMS
   VerSEAlgorithm::runCalibrationPass_(
       PeakMap& spectra,
       FragmentIndex& fragment_index,
-      const std::vector<FASTAFile::FASTAEntry>& db,
+      std::span<const FASTAFile::FASTAEntry> db,
       const PeakMap* query_spectra,
       const std::string& decoy_string,
       bool decoy_is_prefix,
@@ -987,7 +1014,7 @@ namespace OpenMS
       merger.emplace(fragment_index, part->full_db, part->offset);
       part->candidates.resize(subset_size);
     }
-    const std::vector<FASTAFile::FASTAEntry>& candidate_db = merger ? part->full_db : db;
+    std::span<const FASTAFile::FASTAEntry> candidate_db = merger ? part->full_db : db;
 
     if (part == nullptr || part->last)
     {
@@ -1500,8 +1527,8 @@ namespace OpenMS
       }
       if (!fragment_mass_tolerance_unit_ppm && measured < 0.05)
       {
-        OPENMS_LOG_WARN << "[VerSE] Calibration: the fragment errors (|offset| + " << k << " sigma = " << std::fixed << std::setprecision(3)
-                        << measured << " Da) are those of high-resolution MS2 spectra, but the fragment tolerance is given in Da ("
+        OPENMS_LOG_WARN << "[VerSE] Calibration: the fragment errors (|offset| + " << k << " sigma = "
+                        << StringUtils::number(measured, 3) << " Da) are those of high-resolution MS2 spectra, but the fragment tolerance is given in Da ("
                         << fragment_mass_tolerance_ << "); a ppm tolerance would suit the data." << std::endl;
       }
     }
@@ -1548,7 +1575,7 @@ namespace OpenMS
               << " is below the measured " << -prec_lo << ";";
       }
       OPENMS_LOG_WARN << "[VerSE] Calibration: the precursor window is tighter than the errors the search sees (observed - "
-                      << "theoretical from " << std::fixed << std::setprecision(3) << prec_lo << " to " << prec_hi << " "
+                      << "theoretical from " << StringUtils::number(prec_lo, 3) << " to " << StringUtils::number(prec_hi, 3) << " "
                       << precursor_mass_tolerance_unit_ << ", offset +/- 4 sigma):" << sides.str() << " this loses correct matches; "
                       << "VerSE gains from wide precursor windows, e.g. 20 ppm" << (recalibrate ? "" : " (or calibration:recalibrate offset)")
                       << "." << std::endl;
@@ -1569,37 +1596,40 @@ namespace OpenMS
     }
     result.success = true;
 
+    std::ostringstream report; // (a number format that is set on the log stream itself stays for all later lines)
+    report << std::fixed << std::setprecision(2);
     if (result.recalibrated())
     {
-      OPENMS_LOG_INFO << "[VerSE]   Recalibration (" << calibration_recalibrate_ << "): precursor offset " << std::fixed
-                      << std::setprecision(2) << result.precursor_raw_shift << ", sigma " << result.precursor_raw_sigma
-                      << " -> residual offset " << result.precursor_shift << ", sigma " << result.precursor_sigma << " "
-                      << precursor_mass_tolerance_unit_ << " (|offset| + 4 sigma " << measuredError_(result.precursor_raw_shift, result.precursor_raw_sigma)
-                      << " -> " << measuredError_(result.precursor_shift, result.precursor_sigma) << "); model: " << result.precursor_recalibration.toString() << std::endl;
+      report << "[VerSE]   Recalibration (" << calibration_recalibrate_ << "): precursor offset "
+             << result.precursor_raw_shift << ", sigma " << result.precursor_raw_sigma
+             << " -> residual offset " << result.precursor_shift << ", sigma " << result.precursor_sigma << " "
+             << precursor_mass_tolerance_unit_ << " (|offset| + 4 sigma " << measuredError_(result.precursor_raw_shift, result.precursor_raw_sigma)
+             << " -> " << measuredError_(result.precursor_shift, result.precursor_sigma) << "); model: " << result.precursor_recalibration.toString() << std::endl;
       if (result.fragment_recalibration.active())
       {
-        OPENMS_LOG_INFO << "[VerSE]   Recalibration (" << calibration_recalibrate_ << "): fragment offset " << std::fixed
-                        << std::setprecision(2) << result.fragment_raw_shift << ", sigma " << result.fragment_raw_sigma
-                        << " -> residual offset " << result.fragment_shift << ", sigma " << result.fragment_sigma << " "
-                        << fragment_mass_tolerance_unit_ << " (|offset| + 4 sigma " << measuredError_(result.fragment_raw_shift, result.fragment_raw_sigma)
-                        << " -> " << measuredError_(result.fragment_shift, result.fragment_sigma) << "); model: " << result.fragment_recalibration.toString() << std::endl;
+        report << "[VerSE]   Recalibration (" << calibration_recalibrate_ << "): fragment offset "
+               << result.fragment_raw_shift << ", sigma " << result.fragment_raw_sigma
+               << " -> residual offset " << result.fragment_shift << ", sigma " << result.fragment_sigma << " "
+               << fragment_mass_tolerance_unit_ << " (|offset| + 4 sigma " << measuredError_(result.fragment_raw_shift, result.fragment_raw_sigma)
+               << " -> " << measuredError_(result.fragment_shift, result.fragment_sigma) << "); model: " << result.fragment_recalibration.toString() << std::endl;
       }
     }
-    OPENMS_LOG_INFO << "[VerSE] Calibration: " << precursor_errors.size() << " PSMs used (top "
-                    << static_cast<int>(100.0 * precursor_errors.size() / std::max<Size>(1, cal_hits_total)) << "% by score); pass windows [-"
-                    << pass_lower << ", +" << pass_upper << "] " << precursor_mass_tolerance_unit_ << ", fragment "
-                    << pass_fragment << " " << fragment_mass_tolerance_unit_ << std::endl;
-    OPENMS_LOG_INFO << "[VerSE]   Precursor: offset " << std::fixed << std::setprecision(2) << result.precursor_shift
-                    << ", sigma " << result.precursor_sigma << " " << precursor_mass_tolerance_unit_
-                    << " (|offset| + 4 sigma " << measuredError_(result.precursor_shift, result.precursor_sigma) << ") -> window [-" << result.cal_lower << ", +" << result.cal_upper << "]"
-                    << " (covers " << static_cast<int>(100.0 * result.precursor_coverage) << " % of the PSMs)"
-                    << (kp <= 0 ? " (the configured window, calibration:precursor_sigma_factor 0)" : "")
-                    << (result.extreme_bias ? " (zero spread: the configured window is kept)" : "") << std::endl;
-    OPENMS_LOG_INFO << "[VerSE]   Fragment:  offset " << result.fragment_shift << ", sigma " << result.fragment_sigma
-                    << " " << fragment_mass_tolerance_unit_ << " (|offset| + 4 sigma " << measuredError_(result.fragment_shift, result.fragment_sigma)
-                    << "; " << result.fragment_peaks << " peaks) -> tolerance "
-                    << fragment_mass_tolerance_ << " -> " << result.fragment_tolerance << " " << fragment_mass_tolerance_unit_
-                    << " (covers " << static_cast<int>(100.0 * result.fragment_coverage) << " % of the peaks)" << std::endl;
+    report << "[VerSE] Calibration: " << precursor_errors.size() << " PSMs used (top "
+           << static_cast<int>(100.0 * precursor_errors.size() / std::max<Size>(1, cal_hits_total)) << "% by score); pass windows [-"
+           << pass_lower << ", +" << pass_upper << "] " << precursor_mass_tolerance_unit_ << ", fragment "
+           << pass_fragment << " " << fragment_mass_tolerance_unit_ << std::endl;
+    report << "[VerSE]   Precursor: offset " << result.precursor_shift
+           << ", sigma " << result.precursor_sigma << " " << precursor_mass_tolerance_unit_
+           << " (|offset| + 4 sigma " << measuredError_(result.precursor_shift, result.precursor_sigma) << ") -> window [-" << result.cal_lower << ", +" << result.cal_upper << "]"
+           << " (covers " << static_cast<int>(100.0 * result.precursor_coverage) << " % of the PSMs)"
+           << (kp <= 0 ? " (the configured window, calibration:precursor_sigma_factor 0)" : "")
+           << (result.extreme_bias ? " (zero spread: the configured window is kept)" : "") << std::endl;
+    report << "[VerSE]   Fragment:  offset " << result.fragment_shift << ", sigma " << result.fragment_sigma
+           << " " << fragment_mass_tolerance_unit_ << " (|offset| + 4 sigma " << measuredError_(result.fragment_shift, result.fragment_sigma)
+           << "; " << result.fragment_peaks << " peaks) -> tolerance "
+           << fragment_mass_tolerance_ << " -> " << result.fragment_tolerance << " " << fragment_mass_tolerance_unit_
+           << " (covers " << static_cast<int>(100.0 * result.fragment_coverage) << " % of the peaks)" << std::endl;
+    OPENMS_LOG_INFO << report.str() << std::flush;
 
     return result;
   }
@@ -1832,12 +1862,10 @@ namespace OpenMS
                           && (evidence_spectra == nullptr || charges->deisotoped.size() == spectra.size())
                           && (ion_lists == nullptr || ion_prior_scored_peaks_ || evidence_spectra != nullptr);
     const bool rebuild = curve && !in_place;
-    Size precursors = 0, coisolated = 0, peaks = 0;
-#pragma omp parallel for schedule(static) reduction(+: precursors, coisolated, peaks)
-    for (SignedSize i = 0; i < static_cast<SignedSize>(spectra.size()); ++i)
+    const auto correct_spectrum = [&](const SignedSize i, Size& precursors, Size& coisolated, Size& peaks)
     {
       MSSpectrum& s = spectra[i];
-      if (s.getMSLevel() != 2) continue;
+      if (s.getMSLevel() != 2) return;
       const double rt = s.getRT();
       if (precursor_model.active() && !s.getPrecursors().empty())
       {
@@ -1878,10 +1906,20 @@ namespace OpenMS
         {
           correct_peaks(s, model);
           if (evidence_spectra != nullptr) { correct_peaks((*evidence_spectra)[i], model); }
+          if (ion_lists != nullptr) { for (float& mz : ion_lists->mz_[i]) { mz = static_cast<float>(model.correct(mz)); } }
         }
         peaks += s.size();
       }
+    };
+    Size precursors = 0, coisolated = 0, peaks = 0;
+    FirstError error; // (an allocation failure)
+#pragma omp parallel for schedule(static) reduction(+: precursors, coisolated, peaks)
+    for (SignedSize i = 0; i < static_cast<SignedSize>(spectra.size()); ++i)
+    {
+      try { correct_spectrum(i, precursors, coisolated, peaks); }
+      catch (...) { error.set(i); }
     }
+    error.rethrow();
     if (rebuild) // (the copies are made again with the spectra)
     {
       preprocessSpectra_(spectra, fragment_mass_tolerance_, fragment_mass_tolerance_unit_ == "ppm", deisotope_requested_,
@@ -2294,7 +2332,10 @@ namespace OpenMS
         }
         else
         {
-          os << " (0 PSMs retained)";
+          os << " (0 PSMs retained";
+          // (not if the PSM filter kept PSMs and the protein FDR removed them)
+          if (s.lowest_psm_q_value > sh.psm_fdr_threshold) { os << ", lowest q-value " << std::setprecision(2) << (s.lowest_psm_q_value * 100.0) << "%"; }
+          os << ")";
         }
       }
       else

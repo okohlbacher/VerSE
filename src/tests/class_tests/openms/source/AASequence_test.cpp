@@ -23,6 +23,7 @@
 #include <OpenMS/CONCEPT/Constants.h>
 #include <OpenMS/CONCEPT/LogStream.h>
 #include <iostream>
+#include <set>
 #include <unordered_set>
 #include <functional>
 #include <OpenMS/SYSTEM/StopWatch.h>
@@ -929,6 +930,24 @@ START_SECTION(bool operator<(const AASequence &rhs) const)
   TEST_EQUAL(AASequence::fromString("AK(TMT6plex)K(Label:13C(6)15N(2)+TMT6plex)") < AASequence::fromString("AK(Label:13C(6)15N(2)+TMT6plex)K(TMT6plex)"), false)
   TEST_EQUAL(AASequence::fromString("S(Phospho)AS(TMT6plex)") < AASequence::fromString("S(TMT6plex)AS(Phospho)"), true)
   TEST_EQUAL(AASequence::fromString("S(TMT6plex)AS(Phospho)") < AASequence::fromString("S(Phospho)AS(TMT6plex)"), false)
+
+  // residues with different modifications: in the order of the ids, not of the addresses, which change from run to run
+  const std::vector<std::string> by_id{"K(Acetyl)", "K(Biotin)", "K(Carbamyl)", "K(Dimethyl)", "K(Formyl)", "K(GG)",
+                                       "K(Label:13C(6))", "K(Methyl)", "K(Propionyl)", "K(Succinyl)", "K(TMT6plex)", "K(Trimethyl)"};
+  std::set<AASequence> sorted;
+  for (const std::string& modified : by_id) sorted.insert(AASequence::fromString(modified));
+  std::vector<std::string> order;
+  for (const AASequence& modified : sorted) order.push_back(modified.toString());
+  TEST_TRUE(order == by_id)
+
+  // different terminal modifications with the same id, or without one (unknown mass shifts): the sequences still differ
+  for (const auto& [a, b] : std::vector<std::pair<std::string, std::string>>{
+         {".(Ammonia-loss)SLLLK", ".(Ammonia-loss)TAAAK"}, {".[+42.5]AAAK", ".[+57.7]CCCK"}, {"AAAK.[+42.5]", "AAAK.[+57.7]"}})
+  {
+    STATUS(a << " and " << b)
+    const AASequence seq_a = AASequence::fromString(a), seq_b = AASequence::fromString(b);
+    TEST_TRUE((seq_a < seq_b) != (seq_b < seq_a))
+  }
 
   // alphabetic order
   TEST_EQUAL(AASequence::fromString("AAA") < AASequence::fromString("AAM"), true)

@@ -630,6 +630,50 @@ START_SECTION([EXTRA] a run without peak annotations is reported rather than sil
 }
 END_SECTION
 
+START_SECTION([EXTRA] PSMs outside of what the models were trained on)
+{
+  if (!File::exists(ms2_model_path) || !File::exists(rt_model_path))
+  {
+    STATUS("PeptDeep ONNX models not found next to the test; skipping.")
+  }
+  else
+  {
+    const std::vector<std::pair<std::string, double>> peaks =
+      {{"b2", 500.0}, {"y3", 900.0}, {"y4", 750.0}, {"b3", 300.0}, {"y5", 620.0}, {"y6", 410.0}};
+    // The cosine of the peptide @p seq at charge @p charge, among other PSMs
+    const auto cosine = [&](const std::string& seq, int charge)
+    {
+      PeptideIdentificationList peps;
+      const std::vector<std::string> others = {"PEPTIDEK", "ELVISLIVESK", "LNGGKPVDEK", "VATVSLPRK", "AGGDLSTVEK", "YLDGTSLSPK", "IADPEHLVK", "GFTVSGNLTK"};
+      for (Size i = 0; i < others.size(); ++i) { peps.push_back(makeId_("run_A", 100.0 + 40.0 * i, makeHit_(others[i], 2, 20.0 - i, peaks))); }
+      peps.push_back(makeId_("run_A", 500.0, makeHit_(seq, charge, 1.0, peaks)));
+      std::vector<ProteinIdentification> prot(1);
+      prot[0].setIdentifier("run_A");
+      PeptDeepRescoring r;
+      Param p = r.getParameters();
+      p.setValue("ms2_model", ms2_model_path);
+      p.setValue("rt_model", rt_model_path);
+      p.setValue("nce", 30.0);
+      p.setValue("rt_model_type", "linear");
+      r.setParameters(p);
+      r.annotate(PeakMap(), prot, peps);
+      TEST_EQUAL(r.getNumPredictedPSMs(), peps.size())
+      const PeptideHit& hit = peps.back().getHits()[0];
+      for (const std::string& f : PeptDeepRescoring::featureNames()) { TEST_EQUAL(std::isfinite(double(hit.getMetaValue(f))), true) }
+      return double(hit.getMetaValue(Constants::UserParam::MS2_COSINE));
+    };
+    const double charge_2 = cosine("SAMPLEPEPTIDEK", 2);
+    TEST_EQUAL(cosine("SAMPLEPEPTIDEK", 0), charge_2)               // an unknown charge is taken as 2
+    TEST_EQUAL(cosine("SAM[+123.456]PLEPEPTIDEK", 2), charge_2)     // a mass without a formula changes nothing
+    TEST_NOT_EQUAL(cosine("SAM(Oxidation)PLEPEPTIDEK", 2), charge_2) // (a known modification does)
+    TEST_NOT_EQUAL(cosine("SAMPLEPEPTIDEK", 7), charge_2)           // a high charge is predicted as such
+    std::string longer;
+    for (int i = 0; i < 8; ++i) { longer += "SAMPLEPEPTIDEG"; }
+    cosine(longer + "K", 3); // 113 residues
+  }
+}
+END_SECTION
+
 START_SECTION([EXTRA] every run lacking annotations is still a hard error)
 {
   PeptDeepRescoring r;

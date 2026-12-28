@@ -273,12 +273,15 @@ Spectrum Spectra::fetch_(uint64_t index) const
   // peak count alone handed back 1612 centroids for a profile spectrum: the
   // wrong array, silently, and with a plausible length.
   std::shared_ptr<Data::Signals> signals = data_;
+  bool preferred = false; // the centroids of a profile spectrum (prefer_peaks())
   if (peaks_) {
     with_metadata_(index, [&](const auto& md) {
       const bool centroid = md.representation == "MS:1000127";
       const bool profile = md.representation == "MS:1000128";
 
-      if (centroid) {
+      preferred = !centroid && prefer_peaks_ && md.number_of_peaks.value_or(0) > 0;
+
+      if (centroid || preferred) {
         signals = peaks_;
       } else if (!profile) {
         // No usable representation: fall back to "wherever the data is".
@@ -297,6 +300,11 @@ Spectrum Spectra::fetch_(uint64_t index) const
     auto it = md_minimal_->find(index);
     if (it != md_minimal_->end())
       own = std::make_shared<const SpectrumMetadata>(it->second.expand());
+  }
+  if (preferred) { // its own record says what it holds; the decode checks the count by it
+    auto md = std::make_shared<SpectrumMetadata>(own ? *own : md_map_->find(index)->second);
+    md->representation = "MS:1000127";
+    own = std::move(md);
   }
   return Spectrum(index, signals, signals->peak_dimensions(), md_map_, ims_, std::move(own));
 }

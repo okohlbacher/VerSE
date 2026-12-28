@@ -25,6 +25,7 @@
 
 #include <fstream>
 #include <sstream>
+#include <thread>
 
 using namespace OpenMS;
 using namespace std;
@@ -266,6 +267,56 @@ START_SECTION(([EXTRA] export_target_is_regular_file_returns_false))
   TEST_FALSE(PSMArrowIO::exportToParquet(prot_ids, pep_ids, path));
 
   File::remove(path);
+}
+END_SECTION
+
+START_SECTION(([EXTRA] bundles written by several threads at the same time))
+{
+  // as VerSE does: each thread its own bundle, and one of them cannot be written. The files are those of one bundle after the other.
+  constexpr Size n = 4;
+  std::vector<ProteinIdentification> prots[n];
+  PeptideIdentificationList peps[n];
+  std::string dir[2][n]; // [one after the other, at the same time]
+  char written[2][n] = {};
+  for (Size i = 0; i < n; ++i)
+  {
+    buildMinimalIds(prots[i], peps[i]);
+    const PeptideIdentification id = peps[i][0];
+    for (Size k = 0; k < 3000; ++k)
+    {
+      PeptideIdentification more = id;
+      more.setSpectrumReference("scan=" + std::to_string(100 * k + i));
+      more.getHits()[0].setSequence(AASequence::fromString(k % 2 == 0 ? "PEPM(Oxidation)TIDE" : ".(Acetyl)PEPTIDEK"));
+      more.getHits()[0].setMetaValue("concurrent_" + std::to_string(i), double(k));
+      peps[i].push_back(more);
+    }
+    for (Size mode : {0, 1}) { NEW_TMP_FILE_EXT(dir[mode][i], "_" + std::to_string(mode) + std::to_string(i) + ".idparquet") }
+  }
+  for (Size mode : {0, 1}) { std::ofstream(dir[mode][n - 1]) << "not a directory"; }
+
+  const auto write = [&](Size mode, Size i) { written[mode][i] = PSMArrowIO::exportToParquet(prots[i], peps[i], dir[mode][i]); };
+  std::vector<std::thread> threads;
+  for (Size i = 0; i < n; ++i) { threads.emplace_back(write, 1, i); }
+  for (std::thread& thread : threads) { thread.join(); }
+  for (Size i = 0; i < n; ++i) { write(0, i); }
+
+  for (Size i = 0; i < n; ++i)
+  {
+    TEST_EQUAL(written[0][i], i + 1 < n)
+    TEST_EQUAL(written[1][i], i + 1 < n)
+    if (i + 1 == n)
+    {
+      for (Size mode : {0, 1}) { File::remove(dir[mode][i]); }
+      break;
+    }
+    for (const char* file : {"/psms.parquet", "/proteins.parquet", "/protein_groups.parquet", "/search_params.parquet"})
+    {
+      // (the tables: each file has its own uuid and date)
+      const auto expected = readTable4b(dir[0][i] + file), table = readTable4b(dir[1][i] + file);
+      TEST_TRUE(expected != nullptr && table != nullptr && table->Equals(*expected))
+    }
+    for (Size mode : {0, 1}) { File::removeDirRecursively(dir[mode][i]); }
+  }
 }
 END_SECTION
 

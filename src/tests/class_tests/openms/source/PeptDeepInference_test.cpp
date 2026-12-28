@@ -538,6 +538,52 @@ START_SECTION([EXTRA] ONNXPredictorBase: threads() and forEachBatch() of several
 }
 END_SECTION
 
+START_SECTION([EXTRA] predictions do not depend on the model runs that the peptides are spread over)
+{
+    // 1 to 65 peptides of one length with at most 32 per model run (the last run then holds 1, 32 or 1 of them), and one by one
+    vector<string> peptides;
+    for (size_t i = 0; i < 65; ++i) { peptides.push_back(string("SAMPLE") + "ACDEFGHI"[i % 8] + "ACDEFGHIK"[i / 8] + "K"); }
+    PeptDeepRTInference rt(rt_model, 2, 32);
+    PeptDeepCCSInference ccs(ccs_model, 2, 32);
+    PeptDeepMS2Inference ms2(ms2_model, 2, 32);
+    vector<float> rt_alone, ccs_alone;
+    vector<vector<float>> ms2_alone;
+    for (const string& peptide : peptides)
+    {
+        rt_alone.push_back(rt.predictRT({peptide})[0]);
+        ccs_alone.push_back(ccs.predictCCS({peptide}, {2.0f})[0]);
+        ms2_alone.push_back(ms2.predictMS2({peptide}, {2.0f}, {30.0f}, {0})[0]);
+    }
+    TEST_EQUAL(set<float>(rt_alone.begin(), rt_alone.end()).size() > 60, true) // (each peptide has its own value)
+    for (const size_t n : {1, 32, 33, 64, 65})
+    {
+        const vector<string> some(peptides.begin(), peptides.begin() + n);
+        const vector<float> rt_all = rt.predictRT(some), ccs_all = ccs.predictCCS(some, vector<float>(n, 2.0f));
+        const vector<vector<float>> ms2_all = ms2.predictMS2(some, vector<float>(n, 2.0f), vector<float>(n, 30.0f), vector<int64_t>(n, 0));
+        TEST_EQUAL(rt_all.size(), n)
+        TEST_EQUAL(ccs_all.size(), n)
+        TEST_EQUAL(ms2_all.size(), n)
+        TEST_TRUE(equal(rt_all.begin(), rt_all.end(), rt_alone.begin()))
+        TEST_TRUE(equal(ccs_all.begin(), ccs_all.end(), ccs_alone.begin()))
+        float largest = 0.0f; // (the intensities differ in the last bits)
+        for (size_t i = 0; i < n; ++i)
+        {
+            for (size_t k = 0; k < ms2_alone[i].size(); ++k) { largest = max(largest, fabs(ms2_all[i].at(k) - ms2_alone[i][k])); }
+        }
+        TEST_EQUAL(largest < 1e-4f, true)
+    }
+    const auto refused = [](const auto& construct) { TEST_EXCEPTION(Exception::IllegalArgument, construct()) };
+    refused([&]() { PeptDeepRTInference(rt_model, 1, 0); });
+    refused([&]() { PeptDeepCCSInference(ccs_model, 1, 0); });
+    refused([&]() { PeptDeepMS2Inference(ms2_model, 1, 0); });
+    refused([&]() { rt.predictRT({}); });
+    refused([&]() { ccs.predictCCS({}, {}); });
+    refused([&]() { ccs.predictCCS({"PEPTIDEK"}, {}); });
+    refused([&]() { ms2.predictMS2({}, {}, {}, {}); });
+    refused([&]() { ms2.predictMS2({"PEPTIDEK"}, {2.0f}, {}, {0}); });
+}
+END_SECTION
+
 START_SECTION(PeptDeepMS2Inference)
     STATUS("Verifying MS2 fragment intensity array lengths and math...");
     PeptDeepMS2Inference ms2_engine(ms2_model);

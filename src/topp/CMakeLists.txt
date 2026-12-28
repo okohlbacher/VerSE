@@ -67,6 +67,15 @@ if(MSVC)
   endforeach(i)
 endif()
 
+# The threads of MSVC's OpenMP runtime spin while they wait, unless OMP_WAIT_POLICY is PASSIVE at the moment vcomp140.dll is loaded.
+# VerSE's main() sets it, so the DLL has to be loaded at its first use, by all modules of the process that import it. Not with
+# pyOpenMS: a delay-loaded DLL is not looked for in the folder of its package.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND OPENMP_FOUND AND NOT PYOPENMS AND NOT OPENMS_USE_INSTALLED_LIBRARY)
+  foreach(i OpenMS OpenMS_CLI VerSE)
+    target_link_options(${i} PRIVATE /DELAYLOAD:vcomp140$<$<CONFIG:Debug>:d>.dll /DEFAULTLIB:delayimp)
+  endforeach(i)
+endif()
+
 # special requirements of some tools
 # FuzzyDiff wraps the FuzzyStringComparator, which lives in the (static) class-test framework library
 target_link_libraries(FuzzyDiff OpenMSTestFramework)

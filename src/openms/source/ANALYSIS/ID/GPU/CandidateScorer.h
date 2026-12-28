@@ -6,6 +6,7 @@
 // Plain C++17 without OpenMS headers: included by nvcc (FragmentCounter.cu), FragmentIndex.cpp, VerSEScoring.cpp and HyperScore_test.
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 #ifdef __CUDACC__
@@ -75,6 +76,12 @@ namespace OpenMS::Internal::GPU
     return uint32_t(isotope_error < 0 ? -isotope_error : isotope_error) << 9 | uint32_t(isotope_error > 0) << 8 | uint32_t(charge);
   }
 
+  /// Whether the device can order and score the candidates of a query of a spectrum with @p num_queries: 16 bits for the rank
+  inline bool deviceRanks(int isotope_error, int charge, size_t num_queries)
+  {
+    return charge <= MAX_RANKED_CHARGE && isotope_error >= -MAX_RANKED_ISOTOPE_ERROR && isotope_error <= MAX_RANKED_ISOTOPE_ERROR && num_queries <= ScoreModel::MAX_QUERIES;
+  }
+
   /// The candidates of a spectrum as FragmentIndex::trimHits() orders and cuts them
   struct RankedCandidate
   {
@@ -94,7 +101,7 @@ namespace OpenMS::Internal::GPU
   struct SpectrumScores
   {
     double sum, sumsq;
-    uint64_t best;    ///< a bit per candidate that can be among the ScoreModel::keep best reported ones
+    uint64_t best;    ///< a bit per candidate that can be among the ScoreModel::keep best reported ones, or the best one of another peptide than the first
     uint32_t count;
     uint32_t certain; ///< 0: the CPU scores all candidates
   };
@@ -118,23 +125,23 @@ namespace OpenMS::Internal::GPU
       for (uint32_t end = num_peaks_; peak < end;)
       {
         const uint32_t middle = peak + (end - peak) / 2;
-        if (mz_[middle] < ion) peak = middle + 1; else end = middle;
+        if (mz_[middle] < ion) peak = middle + 1; else end = middle; // [B110]
       }
       from_ = peak;
       // MatchedIterator compares the distances as floats, takes the first of equally near peaks, but starts at the last match
-      const float allowed = model_.ppm ? model_.tolerance * float(ion) : model_.tolerance;
+      const float allowed = model_.ppm ? model_.tolerance * float(ion) : model_.tolerance; // [B111]
       float distance = peak < num_peaks_ ? float(mz_[peak] - ion) : HUGE_VALF;
-      if (peak > 0 && float(ion - mz_[peak - 1]) <= distance)
+      if (peak > 0 && float(ion - mz_[peak - 1]) <= distance) // [B112]
       {
         const float below = float(ion - mz_[--peak]);
-        if (below == distance && below <= allowed) certain = false;
+        if (below == distance && below <= allowed) certain = false; // [B113a]
         distance = below;
         for (; peak > 0 && float(ion - mz_[peak - 1]) == distance; --peak)
         {
-          if (mz_[peak - 1] != mz_[peak] && distance <= allowed) certain = false;
+          if (mz_[peak - 1] != mz_[peak] && distance <= allowed) certain = false; // [B113b]
         }
       }
-      if (!(distance <= allowed)) return;
+      if (!(distance <= allowed)) return; // [B113c]
       const double error = (mz_[peak] - ion) / ion * 1e6 / model_.mass_error_sd;
       const double weight = exp(-0.5 * error * error);
       dot_product_ += weight * intensity_[peak] * series.intensity;
@@ -144,7 +151,7 @@ namespace OpenMS::Internal::GPU
 
     OPENMS_GPU_HOST_DEVICE double score() const
     {
-      if (matched == 0) return 0.0;
+      if (matched == 0) return 0.0; // [B113d]
       return log1p(dot_product_) + fmax(0.0, lgamma(prefix_ + 1.0)) + fmax(0.0, lgamma(suffix_ + 1.0));
     }
 
@@ -177,16 +184,18 @@ namespace OpenMS::Internal::GPU
       pool.sumsq += scores[k] * scores[k];
       error = fmax(error, IonScorer::error(scores[k], matched[k]));
     }
-    if (!(pool.sumsq <= DBL_MAX)) // (peaks of infinite or no intensity)
+    if (!(pool.sumsq <= DBL_MAX)) // (peaks of infinite or no intensity) [B113e]
     {
       pool.certain = 0;
       return pool;
     }
-    // The score of the last one kept, then all that may reach it: ties are for the CPU, which orders them by their sequences
+    // The score of the last one kept, then all that may reach it: ties are for the CPU, which orders them by their sequences. At least
+    // down to one below the best score: the candidates with that score may be one peptide with I or L in its places (the same ions), and
+    // the runner-up of the delta score is another peptide (VerSEAlgorithm::CandidatePoolStats_::add())
     const double margin = fmax(1e-9, 2.0 * error); // (either score may be off by the error)
-    double last = 0.0;
+    double first = 0.0, last = 0.0;
     uint64_t taken = 0;
-    for (uint32_t rank = 0; rank < model.keep; ++rank)
+    for (uint32_t rank = 0; rank < model.keep || last >= first - margin; ++rank)
     {
       uint32_t next = count;
       for (uint32_t k = 0; k < count; ++k)
@@ -194,19 +203,20 @@ namespace OpenMS::Internal::GPU
         if ((taken >> k & 1) == 0 && matched[k] >= model.min_matched_ions && (next == count || scores[k] > scores[next])) next = k;
       }
       last = next == count ? 0.0 : scores[next];
-      if (next == count) break; // (all are kept)
+      if (next == count) break; // (all are kept) [B113g]
+      if (rank == 0) first = last;
       taken |= uint64_t(1) << next;
     }
     for (uint32_t k = 0; k < count; ++k)
     {
-      if (matched[k] >= model.min_matched_ions && scores[k] >= last - margin) pool.best |= uint64_t(1) << k;
+      if (matched[k] >= model.min_matched_ions && scores[k] >= last - margin) pool.best |= uint64_t(1) << k; // [B113f]
     }
     // CandidatePoolStats_::zScore() of those: the same float for all scores within the error (and the roundings of the sums)?
-    if (pool.best == 0 || count < 2 || !certain) return pool;
+    if (pool.best == 0 || count < 2 || !certain) return pool; // [B113h]
     const double mean = pool.sum / count, square = pool.sumsq / count, variance = square - mean * mean;
     const double rounding = (count + 8) * DBL_EPSILON;
     const double variance_error = 4.0 * (mean * error + square * rounding);
-    if (!(variance > 1e3 * variance_error))
+    if (!(variance > 1e3 * variance_error)) // [B113i]
     {
       pool.certain = 0; // (e.g. all scores equal)
       return pool;
@@ -217,7 +227,7 @@ namespace OpenMS::Internal::GPU
       if ((pool.best >> k & 1) == 0) continue;
       const double z = (scores[k] - mean) / sd;
       const double z_error = fabs(z) * (variance_error / variance + 8.0 * DBL_EPSILON) + 2.0 * (error + mean * rounding) / sd;
-      if (float(z - z_error) != float(z + z_error)) pool.certain = 0;
+      if (float(z - z_error) != float(z + z_error)) pool.certain = 0; // [B113j]
     }
     return pool;
   }

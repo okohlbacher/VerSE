@@ -15,11 +15,17 @@
 #include <OpenMS/CHEMISTRY/ModificationsDB.h>
 #include <OpenMS/CHEMISTRY/ResidueModification.h>
 #include <OpenMS/METADATA/PeptideIdentification.h>
+#include <OpenMS/SYSTEM/File.h>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <set>
+
+#ifndef _WIN32
+#include <csignal>
+#include <sys/resource.h>
+#endif
 
 /*
   OpenSearchModificationAnalysis tests
@@ -358,6 +364,34 @@ START_SECTION(analyzeModificationsWithStatistics)
   TEST_EQUAL(result.delta_mass_stats.modified_psms, 20)
   TEST_EQUAL(result.delta_mass_stats.unmodified_psms, 0)
   TEST_EQUAL(result.delta_mass_stats.entries.empty(), false)
+  TEST_TRUE(result.tables_written) // (no table)
+
+  // The tables; one that cannot be written, or not completely, is reported
+  std::string base;
+  NEW_TMP_FILE(base)
+  const std::vector<std::string> tables = {base + "_OutputTable.tsv", base + "_DeltaMassStats.tsv", base + "_PTMStats.tsv"};
+  const auto written = [&](const std::string& to) { return analyzer.analyzeModificationsWithStatistics(peptide_ids, 0.1, false, false, to).tables_written; };
+  TEST_TRUE(written(base))
+  for (const std::string& table : tables) { TEST_TRUE(File::exists(table)) }
+  TEST_FALSE(written(base + "_missing_directory/run"))
+#ifndef _WIN32
+  // (a limit of the file size makes the writes fail like a full disk does)
+  rlimit old_limit;
+  ABORT_IF(getrlimit(RLIMIT_FSIZE, &old_limit) != 0)
+  rlimit limit = old_limit;
+  limit.rlim_cur = 16;
+  const auto old_handler = std::signal(SIGXFSZ, SIG_IGN);
+  setrlimit(RLIMIT_FSIZE, &limit);
+  const bool all_written = written(base);
+  const bool delta_masses_written = analyzer.writeDeltaMassStatistics(result.delta_mass_stats, tables[1]);
+  const bool ptms_written = analyzer.writePTMStatistics(result.ptm_stats, tables[2]);
+  setrlimit(RLIMIT_FSIZE, &old_limit);
+  std::signal(SIGXFSZ, old_handler);
+  TEST_FALSE(all_written)
+  TEST_FALSE(delta_masses_written)
+  TEST_FALSE(ptms_written)
+#endif
+  for (const std::string& table : tables) { File::remove(table); }
 }
 END_SECTION
 

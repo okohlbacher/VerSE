@@ -13,19 +13,28 @@ The OpenDIA-specific options are grouped into the `library`, `fasta_library`, `c
 
 ### Several runs at the same time
 
-OpenDIA can analyse several runs of one call at the same time. Each run gets an equal share of `-threads`. The results
+OpenDIA can analyse several runs of one call at the same time. Each run gets an equal share of `-threads`. When no run
+waits any more, the runs that are left share all threads from their next search or scoring step on. The results
 do not depend on the number of runs at the same time: each run has its own data and options, and the cross-run reports
 get the runs in input order.
 
 - `-parallel_runs 0` (default): automatic. The cores of the job (its CPU affinity and cgroup quota, at most `-threads`)
-  give one run for each 8 threads. The automatic default uses 8 threads per run. One run scales to about 16 threads (measured on 16 timsTOF Ultra runs: 74 % of 16
+  give one run for each 8 threads. One run scales to about 16 threads (measured on 16 timsTOF Ultra runs: 74 % of 16
   threads busy, 53 % of 48 and of 96 threads). The largest run (by input size) then runs first and alone. OpenDIA
   measures its peak memory and the memory that it keeps, and starts only as many runs as the available memory holds.
   Before each run starts, the available memory must hold one more peak, else the run waits.
+  The cross-run pass reuses this measurement, plus twice the largest feature matrix for each run, if it leaves room for
+  more than one run. It then starts as many runs as the cores and the memory allow, and does not first measure one run
+  alone.
 - `-parallel_runs <n>`: at most `n` runs at the same time, without the measurement.
 - The spectrum cache uses one cache for each concurrent run. Make sure that the cache directory has room for the selected number of runs.
   A complete cache stays for a later stage that reads the same run again (FASTA survey to run stage, run stage to
   cross-run pass), but only while the disk has room for one more cache per concurrent run.
+- With cross-run RT (two or more runs), the feature matrix of each run waits for the cross-run pass on disk, in
+  `opendia_feature_spill/` under `-extraction:spectrum_cache_dir` (`-out_dir` if that is not set, or with
+  `-extraction:no_spectrum_cache`). This needs about one matrix size
+  per run in free disk space. A matrix stays in memory if less than twice its size is free when it is written. The
+  `Feature matrix:` log line of the run says which. The files are removed when they are read back.
 - `-memory_limit <GB>`: the memory for the whole process. Default 0: the smallest of the cgroup memory limit of the job
   (also on a cgroup above the task), SLURM's memory request and the free system memory. A container can hide the job
   limits (for example Singularity `--cleanenv`): then only the free memory of the machine is left. Set
@@ -109,6 +118,8 @@ A precursor that is not a claimant has no rank, so every claimant ranks above it
 forms. A precursor cannot claim from a window of its own family. The rule uses no label other than the survey
 q-value. It does not use the target or decoy status. Thus targets and decoys compete with the same chance, and the
 paired target-decoy competition stays valid.
+The cross-run pass has its own claimants: the pair winners of the run's earlier result at q ≤ 0.01, ranked by their
+score there.
 
 Decoys come from the library, or with `-library:decoys predict` (`-library:decoy_model_dir`, `-library:decoy_cache`) pseudo-reversed decoys are
 predicted like the targets, matching each precursor charge's fragment-charge cap from the library's annotated detecting target `b`/`y` transitions
@@ -204,7 +215,7 @@ analysis table. Search fragments retain only m/z, intensity and the numeric tran
 sets are interned, and folds, pair hashes, decoy partners and sibling groups are computed once. A separate scoring
 library is streamed into the twelve lowest transition IDs per precursor, not retained as another library. Calibration
 and trace collectors read indexed coordinates. Search applies calibration and RT corrections on the fly, without
-copying the library for either pass. RT refinement keeps feature rows only for its training IDs and predicts the
+copying the library for any pass. RT refinement keeps feature rows only for its training IDs and predicts the
 remaining rows individually. The first PQP read still materializes the source library to create the automatic cache.
 
 Across runs, a precursor's global q-value comes from its best run score, by paired target-decoy competition.
@@ -254,14 +265,24 @@ filter reports and quantities, not the underlying candidate evidence.
 
 - Peptide quantities additionally require peptide cuts. A peptide is a **canonical modified sequence**, summed across
   accepted charge states. Different modifications remain separate analytes, consistent with PQP peptide identities.
-- Protein quantities require the peak-group and protein cuts, independently of the peptide reporting cut. Only
-  modified peptides mapping to exactly one supplied protein accession contribute protein scores and areas. The
-  `protein_groups` files contain singleton supplied accessions, not inferred indistinguishable groups.
+- Protein quantities require the peak-group and protein cuts, independently of the peptide reporting cut. Every
+  modified peptide with a supplied accession contributes to exactly one protein group, its razor group. The protein
+  score is the sum of the positive peptide log-odds log10((1 - PEP) / PEP) of the group: a peptide counts when its run
+  PEP is below 0.5. A group without such a peptide has the largest peptide log-odds (a peptide without a PEP counts
+  as PEP = 1). Equal scores are ordered by the best precursor score of the group in the run, kept below the next
+  larger protein score of the run.
+  The `protein_groups` files contain inferred indistinguishable groups. A shared peptide goes to its candidate group
+  with the largest sum of positive global peptide log-odds (the observed evidence of the group). Ties use the number
+  of library peptides of the group, then the group name. Targets and decoys use the same rule. The assignment uses
+  the global PEP over all runs, so a run analysed alone can give a different assignment. QPX `unique` is true only
+  when all accessions of the peptide are in its assigned group.
 - Peptide and protein inference is OpenDIA's own `EntityInference` (`source/results/EntityInference.cpp`), the
   method of PyProphet and Rosenberger et al. (2017), DOI `10.1038/nmeth.4398`, with PyProphet's default settings.
   It uses only OpenMS's general `MultipleTesting` statistics, no OpenSWATH code. Best entity scores are selected
-  before report filtering. Target and decoy classes remain separate, actual decoy sequences/accessions are retained,
-  and no matched target/decoy counterpart is required.
+  before report filtering. Target and decoy classes remain separate. A matched decoy takes its candidate groups from
+  its target precursor, so the decoy accession prefix is not used. Then it uses the same razor rule with the decoy
+  evidence. Decoy groups are named `DECOY_` plus the target-space group name. Peptide mappings keep the source decoy
+  accessions.
 - Run-specific statistics use separate distributions per run. Experiment-wide statistics pool entity/run best scores.
   Global statistics use the best score per entity over all runs. The defaults are empirical p-values, bootstrap
   pi0 estimation and probit local-FDR estimation. Unestimable contexts are null with explicit warnings, without a
@@ -337,13 +358,13 @@ the same module directories, with no `OpenDIA` prefix on header or implementatio
 
 | Module | Files |
 | --- | --- |
-| `workflow/` | `Workflow`, `FastaWorkflow`, `CrossRunRT`, `RunPool`, `RunLog`, `RunDataError`, `SurveyModel` |
+| `workflow/` | `Workflow`, `FastaWorkflow`, `CrossRunRT`, `FeatureSpill`, `RunPool`, `RunLog`, `RunDataError`, `SurveyModel` |
 | `library/` | `Library`, `LibraryParquet` |
 | `library/openswath/` | `OpenSwathFormats` (the OpenSWATH file-format boundary: TSV and PQP reader/writer) |
-| `library/preparation/` | `Assay`, `DecoySequences`, `AssayPrediction`, `Preparation`, `FastaLibrary` |
+| `library/preparation/` | `Assay`, `DecoySequences`, `AssayPrediction`, `PredictionStore`, `Preparation`, `FastaLibrary` |
 | `io/` | `SpectrumCache`, `PeakMapExport` |
 | `results/` | `Annotations`, `EntityInference`, `Quantification`, `QpxExport`, `ReportExport` |
-| `calibration/` | `Calibration`, `RTMap`, `RTRefine` |
+| `calibration/` | `Calibration`, `PanelSearch`, `RTMap`, `RTRefine` |
 | `extraction/` | `Search`, `Traces`, `FragmentGrid`, `IonGrid`, `PeakPicker`, `MzIndex`, `ParallelSort` |
 | `features/` | `PeakFeatures`, `Interference` |
 | `scoring/` | `Scorer`, `GBM` |

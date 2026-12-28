@@ -107,6 +107,7 @@ namespace OpenMS
       DeltaMassStatistics delta_mass_stats; ///< Delta mass histogram statistics
       PTMStatistics ptm_stats;              ///< Mapped PTM statistics
       std::vector<ModificationSummary> summaries; ///< Legacy modification summaries
+      bool tables_written = true;           ///< false if a table could not be written (completely), e.g. as the disk is full
     };
 
     /// Comparator for approximate comparison of double values
@@ -137,9 +138,9 @@ namespace OpenMS
      * "decoy", are left out: their delta masses are those of wrong matches; hits without the annotation count as
      * targets). Delta masses within 0.05 Da of zero are left out (unmodified).
      * 
-     * @param[in,out] peptide_ids List of peptide identifications containing delta mass information
+     * @param[in] peptide_ids List of peptide identifications containing delta mass information
      * @param[in] use_smoothing Whether to apply smoothing to the delta mass histogram
-     * @param[out] debug Enable debug output
+     * @param[in] debug Enable debug output
      * @return Pair containing delta mass histogram and charge state counts
      */
     std::pair<DeltaMassHistogram, DeltaMassToChargeCount> 
@@ -182,7 +183,7 @@ namespace OpenMS
     /**
      * @brief Complete analysis workflow: analyze patterns and map to modifications
      *
-     * @param[in] peptide_ids List of peptide identifications (modified in-place)
+     * @param[in,out] peptide_ids List of peptide identifications (modified in-place)
      * @param[in] precursor_mass_tolerance Mass tolerance for mapping
      * @param[in] precursor_mass_tolerance_unit_ppm Whether tolerance is in ppm (true) or Da (false)
      * @param[in] use_smoothing Whether to apply smoothing to delta mass histogram
@@ -208,7 +209,8 @@ namespace OpenMS
      * @param[in] precursor_mass_tolerance Mass tolerance for mapping delta masses to known modifications
      * @param[in] precursor_mass_tolerance_unit_ppm Whether tolerance is in ppm (true) or Da (false)
      * @param[in] use_smoothing Whether to apply Gaussian smoothing to delta mass histogram
-     * @param[in] output_file Optional file path for writing CSV/TSV output tables
+     * @param[in] output_file Optional file path for writing CSV/TSV output tables (a table that cannot be written is
+     *            logged as an error and noted in OpenSearchAnalysisResult::tables_written)
      * @return OpenSearchAnalysisResult containing delta mass and PTM statistics tables
      */
     OpenSearchAnalysisResult
@@ -281,8 +283,9 @@ namespace OpenMS
      *
      * @param[in] stats Delta mass statistics to write
      * @param[in] output_file Output file path
+     * @return Whether the whole table was written (else an error is logged, and a partial file may remain)
      */
-    void writeDeltaMassStatistics(const DeltaMassStatistics& stats,
+    bool writeDeltaMassStatistics(const DeltaMassStatistics& stats,
                                   const std::string& output_file) const;
 
     /**
@@ -290,8 +293,9 @@ namespace OpenMS
      *
      * @param[in] stats PTM statistics to write
      * @param[in] output_file Output file path
+     * @return Whether the whole table was written (else an error is logged, and a partial file may remain)
      */
-    void writePTMStatistics(const PTMStatistics& stats,
+    bool writePTMStatistics(const PTMStatistics& stats,
                             const std::string& output_file) const;
 
     /// Delta masses within this threshold of zero are considered unmodified.
@@ -335,8 +339,8 @@ namespace OpenMS
                                                    double count_threshold = 0.0,
                                                    double snr = 2.0);
 
-    /// Write modification summary table to file
-    void writeModificationSummary_(const std::vector<ModificationSummary>& modifications,
+    /// Write modification summary table to file; returns whether the whole table was written (as writePTMStatistics())
+    bool writeModificationSummary_(const std::vector<ModificationSummary>& modifications,
                                   const std::string& output_file) const;
 
     /// Build lookup table mapping mass differences to known modifications

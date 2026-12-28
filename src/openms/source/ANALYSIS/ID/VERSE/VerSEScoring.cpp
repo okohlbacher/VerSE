@@ -14,7 +14,6 @@
 #include <OpenMS/ANALYSIS/ID/CoIsolationDetector.h>
 #include <OpenMS/ANALYSIS/ID/FragmentIndex.h>
 #include <OpenMS/ANALYSIS/ID/HyperScore.h>
-#include <OpenMS/ANALYSIS/OPENSWATH/MRMDecoy.h>
 #include <OpenMS/CHEMISTRY/DecoyGenerator.h>
 #include <OpenMS/CHEMISTRY/ProteaseDB.h>
 #include <OpenMS/CHEMISTRY/ProteaseDigestion.h>
@@ -22,6 +21,7 @@
 #include <OpenMS/CHEMISTRY/ResidueDB.h>
 #include <OpenMS/CHEMISTRY/TheoreticalSpectrumGenerator.h>
 #include <OpenMS/CONCEPT/Constants.h>
+#include <OpenMS/CONCEPT/HashUtils.h>
 #include <OpenMS/DATASTRUCTURES/Param.h>
 #include <OpenMS/DATASTRUCTURES/FASTAContainer.h>
 #include <OpenMS/FORMAT/FASTAFile.h>
@@ -41,9 +41,11 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -100,7 +102,8 @@ namespace OpenMS
     // peaks: on sparse low-input spectra such candidates, which match few scored peaks, are mostly wrong (on a 250 pg
     // Astral run, accepting them as well gave 1,067 PSMs at 1% FDR instead of 1,337).
     p.setValue("fragment:min_matched_ions", 1);
-    if (without_gpu_) { p.setValue("gpu", "off"); }
+    if (!without_gpu_.empty()) { p.setValue("gpu", "off"); }
+    p.setValue("low_memory", lowMemory_() ? "true" : "false"); // (VerSE has 'auto', too)
     return p;
   }
 
@@ -115,13 +118,16 @@ namespace OpenMS
       findDecoyString() for these statistics; it does not depend on the order in which it looks at the matches,
       since at most one prefix and one suffix can reach 80% of all prefixes or suffixes.
 
-      At most 8 threads: the step (about 60 ms serially for 50,000 entries) gains little beyond 4 threads, and a
-      larger team costs CPU time (measured at 64 threads: 2-4 CPU-s per run for no shorter wall time).
+      At most 8 threads, and one more per 100,000 entries: the step (about 60 ms serially for 50,000 entries) gains little
+      beyond 4 threads, and a larger team costs CPU time (measured at 64 threads: 2-4 CPU-s per run for no shorter wall time).
 
       Most accessions cannot match a pattern, and searching for the suffix pattern tries every position: an accession
       is searched only if mayMatchDecoyPattern() says it can match.
+
+      @param[in] db The proteins
+      @param[out] marked The accessions that match the prefix pattern and those that match the suffix pattern, together
     */
-    DecoyHelper::Result findDecoyStringInParallel(const std::vector<FASTAFile::FASTAEntry>& db)
+    DecoyHelper::Result findDecoyStringInParallel(const std::vector<FASTAFile::FASTAEntry>& db, Size& marked)
     {
       // Whether DecoyHelper's prefix (or suffix) pattern can match the lower-case accession: "^(decoy_*|dec_*|...)"
       // matches exactly the accessions that start with an affix, "(_decoy*|_dec*|...)$" exactly those that end with
@@ -150,16 +156,11 @@ namespace OpenMS
         return false;
       };
 #ifdef _OPENMP
-      constexpr int max_threads = 8;
+      const int max_threads = db.size() < 8192 ? 1 : static_cast<int>(8 + std::min<Size>(db.size() / 100'000, 1024));
       const int threads = omp_in_parallel() ? 1 : std::min(omp_get_max_threads(), max_threads);
 #else
       const int threads = 1;
 #endif
-      if (threads < 2 || db.size() < 8192)
-      {
-        FASTAContainer<TFI_Vector> container(db);
-        return DecoyHelper::findDecoyString(container, /*quiet=*/true);
-      }
       struct Counts
       {
         std::map<std::string, std::pair<Size, Size>> count; ///< match -> occurrences as prefix, as suffix
@@ -169,35 +170,47 @@ namespace OpenMS
       const SignedSize n = static_cast<SignedSize>(db.size());
       const SignedSize num_chunks = 4 * static_cast<SignedSize>(threads);
       std::vector<Counts> chunks(num_chunks);
+      FirstError error; // (an allocation failure)
 #pragma omp parallel num_threads(threads)
       {
-        const RegularExpression prefix_pattern(DecoyHelper::regexstr_prefix);
-        const RegularExpression suffix_pattern(DecoyHelper::regexstr_suffix);
+        std::optional<RegularExpression> prefix_pattern, suffix_pattern;
+        try
+        {
+          prefix_pattern.emplace(DecoyHelper::regexstr_prefix);
+          suffix_pattern.emplace(DecoyHelper::regexstr_suffix);
+        }
+        catch (...) { error.set(-1); }
         std::string lower, match;
 #pragma omp for schedule(dynamic, 1)
         for (SignedSize c = 0; c < num_chunks; ++c)
         {
-          Counts& chunk = chunks[c];
-          for (SignedSize i = n * c / num_chunks; i < n * (c + 1) / num_chunks; ++i)
+          if (!suffix_pattern) { continue; }
+          try
           {
-            const std::string& identifier = db[i].identifier;
-            lower = identifier;
-            StringUtils::toLower(lower);
-            if (mayMatchDecoyPattern(lower, false) && prefix_pattern.search(lower, &match))
+            Counts& chunk = chunks[c];
+            for (SignedSize i = n * c / num_chunks; i < n * (c + 1) / num_chunks; ++i)
             {
-              ++chunk.prefixes;
-              ++chunk.count[match].first;
-              chunk.spelling[match] = StringUtils::prefix(identifier, match.length());
-            }
-            if (mayMatchDecoyPattern(lower, true) && suffix_pattern.search(lower, &match))
-            {
-              ++chunk.suffixes;
-              ++chunk.count[match].second;
-              chunk.spelling[match] = StringUtils::suffix(identifier, match.length());
+              const std::string& identifier = db[i].identifier;
+              lower = identifier;
+              StringUtils::toLower(lower);
+              if (mayMatchDecoyPattern(lower, false) && prefix_pattern->search(lower, &match))
+              {
+                ++chunk.prefixes;
+                ++chunk.count[match].first;
+                chunk.spelling[match] = StringUtils::prefix(identifier, match.length());
+              }
+              if (mayMatchDecoyPattern(lower, true) && suffix_pattern->search(lower, &match))
+              {
+                ++chunk.suffixes;
+                ++chunk.count[match].second;
+                chunk.spelling[match] = StringUtils::suffix(identifier, match.length());
+              }
             }
           }
+          catch (...) { error.set(c); }
         }
       }
+      error.rethrow();
       Counts all;
       for (const Counts& chunk : chunks) // in order: later chunks hold later proteins
       {
@@ -210,6 +223,7 @@ namespace OpenMS
         }
         for (const auto& [match, spelling] : chunk.spelling) all.spelling[match] = spelling;
       }
+      marked = all.prefixes + all.suffixes;
       // DecoyHelper::findDecoyString()'s decision
       const double proteins = static_cast<double>(db.size());
       if (static_cast<double>(all.prefixes + all.suffixes) < 0.4 * proteins || all.prefixes == all.suffixes)
@@ -243,6 +257,7 @@ namespace OpenMS
         hashes[static_cast<size_t>(i)] = std::hash<std::string_view>()(db[static_cast<size_t>(i)].identifier);
       }
       bool distinct = true;
+      FirstError error; // (an allocation failure)
 #pragma omp parallel if (db.size() >= 4096) reduction(&&: distinct)
       {
 #ifdef _OPENMP
@@ -250,13 +265,18 @@ namespace OpenMS
 #else
         const size_t threads = 1, thread = 0;
 #endif
-        std::unordered_set<std::string_view> seen;
-        seen.reserve(db.size() / threads + 16);
-        for (size_t i = 0; i < db.size() && distinct; ++i)
+        try
         {
-          if (hashes[i] % threads == thread && !seen.emplace(db[i].identifier).second) { distinct = false; }
+          std::unordered_set<std::string_view> seen;
+          seen.reserve(db.size() / threads + 16);
+          for (size_t i = 0; i < db.size() && distinct; ++i)
+          {
+            if (hashes[i] % threads == thread && !seen.emplace(db[i].identifier).second) { distinct = false; }
+          }
         }
+        catch (...) { error.set(static_cast<SignedSize>(thread)); }
       }
+      error.rethrow();
       return distinct;
     }
 
@@ -334,6 +354,138 @@ namespace OpenMS
     return n_repeated;
   }
 
+  namespace
+  {
+    /**
+      @brief Refuses a database that already holds reversed decoys which their accessions do not show.
+
+      Such decoys would be searched as targets, so their matches would be reported as identifications, and the decoys
+      generated from them repeat target peptides: with decoy_method 'reverse' about 40 % of the reported PSMs matched
+      both a target and a generated decoy in two test searches, at the cost of correct identifications.
+
+      An entry counts if its sequence is the exact reverse of another entry's (without stop codons at the ends, in
+      either case; repeated entries count once). A
+      sequence that reads the same both ways does not count, nor does one short enough to meet its reverse by chance:
+      the sequences of its length must outnumber the pairs of entries. In a database of targets and their reversed
+      decoys every entry counts; half of them suffice, which leaves room for entries added afterwards. Fewer are only
+      a warning.
+
+      Decoys made in another way (shuffled, reversed per peptide) are not recognised.
+
+      @param[in] db The protein database
+      @param[in] prefix_parameter Name of the parameter that names the decoys, for the message
+      @param[in] repeats_targets The decoys generated from the reversed entries would repeat target peptides
+                                 (those made with decoy_method 'reverse'), for the message
+
+      @throws Exception::InvalidParameter if at least half of the entries are the reverse of another one
+    */
+    void refuseReversedEntries(const std::vector<FASTAFile::FASTAEntry>& db, const std::string& prefix_parameter, bool repeats_targets)
+    {
+      // Most databases have no such entry, so the few that may be one are found first, in parallel and without a copy of the
+      // sequences: the first 16 residues of such an entry read backwards are the first 16 of an entry of the same length.
+      // Every beginning sets three bits in one word of a table with 32 bits per entry. Entries that only share these bits
+      // are sorted out below, where the sequences are compared.
+      const auto residuesOf = [&db](SignedSize i) // without stop codons at the ends
+      {
+        std::string_view v = db[static_cast<size_t>(i)].sequence;
+        while (!v.empty() && v.front() == '*') { v.remove_prefix(1); }
+        while (!v.empty() && v.back() == '*') { v.remove_suffix(1); }
+        return v;
+      };
+      std::vector<std::atomic<uint64_t>> beginnings(db.size() / 2 + 1);
+      const auto wordAndBits = [&beginnings](auto residue, size_t size)
+      {
+        std::array<char, 16> begin{};
+        const size_t n = std::min(size, begin.size());
+        for (size_t k = 0; k < n; ++k, ++residue) { begin[k] = static_cast<char>(*residue & ~0x20); } // (either case)
+        size_t hash = fnv1a_hash_bytes(begin.data(), n);
+        hash_combine(hash, size);
+        const uint64_t bits = uint64_t(1) << (hash >> 58) | uint64_t(1) << (hash >> 52 & 63) | uint64_t(1) << (hash >> 46 & 63);
+        return std::pair<size_t, uint64_t>(hash % beginnings.size(), bits);
+      };
+      const SignedSize n_entries = static_cast<SignedSize>(db.size());
+#pragma omp parallel for schedule(static) if (n_entries >= 4096)
+      for (SignedSize i = 0; i < n_entries; ++i)
+      {
+        const std::string_view v = residuesOf(i);
+        const auto [word, bits] = wordAndBits(v.begin(), v.size());
+        beginnings[word].fetch_or(bits, std::memory_order_relaxed);
+      }
+      std::vector<char> may_be_reversed(db.size());
+#pragma omp parallel for schedule(static) if (n_entries >= 4096)
+      for (SignedSize i = 0; i < n_entries; ++i)
+      {
+        const std::string_view v = residuesOf(i);
+        const auto [word, bits] = wordAndBits(v.rbegin(), v.size());
+        may_be_reversed[static_cast<size_t>(i)] = (beginnings[word].load(std::memory_order_relaxed) & bits) == bits;
+      }
+
+      // the residues of these entries, as they are searched: without stop codons at the ends, in uppercase
+      std::deque<std::string> uppercase; // (a deque: the views of its strings stay valid)
+      std::vector<std::pair<Size, std::string_view>> residues; // with the positions of the entries
+      std::unordered_set<std::string_view> sequences; // (the reverse of an entry that counts counts, too: it is among them)
+      for (Size i = 0; i < db.size(); ++i)
+      {
+        if (!may_be_reversed[i]) { continue; }
+        std::string_view v = residuesOf(static_cast<SignedSize>(i));
+        if (std::any_of(v.begin(), v.end(), [](char c) { return c >= 'a' && c <= 'z'; }))
+        {
+          uppercase.emplace_back(v);
+          v = StringUtils::toUpper(uppercase.back());
+        }
+        residues.emplace_back(i, v);
+        sequences.insert(v);
+      }
+      std::string reversed;
+      std::erase_if(residues, [&](const auto& entry)
+      {
+        reversed.assign(entry.second.rbegin(), entry.second.rend());
+        return reversed == entry.second || !sequences.contains(reversed);
+      });
+      if (residues.empty()) { return; }
+
+      Size n_accessions = db.size(); // a repeated entry is searched, and counted, once
+      if (!distinctAccessions(db))
+      {
+        std::unordered_set<std::string_view> accessions;
+        for (const FASTAFile::FASTAEntry& e : db) { accessions.insert(e.identifier); }
+        n_accessions = accessions.size();
+      }
+      Size min_length = 1;
+      const double n_pairs = static_cast<double>(n_accessions) * static_cast<double>(n_accessions);
+      for (double n_sequences = 20.0; n_sequences <= n_pairs; n_sequences *= 20.0) { ++min_length; }
+      std::unordered_set<std::string_view> reversed_entries; // their accessions
+      std::string example; // the last one: decoys mostly follow their targets
+      for (const auto& [i, v] : residues)
+      {
+        if (v.size() < min_length) { continue; }
+        reversed_entries.insert(db[i].identifier);
+        example = db[i].identifier;
+      }
+      const Size n_reversed = reversed_entries.size();
+      if (n_reversed == 0) { return; }
+
+      const std::string found = StringUtils::toStr(n_reversed) + " of " + StringUtils::toStr(n_accessions)
+        + " entries of the protein database are the exact reverse of another entry (e.g. '" + example + "')";
+      const std::string remedy = "Set '" + prefix_parameter + "' to the prefix or suffix that marks the decoys, or use a "
+        "database without decoys.";
+      if (2 * n_reversed >= n_accessions)
+      {
+        throw Exception::InvalidParameter(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION,
+          found + ": it already contains decoys, but not under a name that VerSE knows. They would be searched and reported "
+          "as targets" + (repeats_targets ? ", and the decoys generated from them would repeat target peptides. " : ". ") + remedy);
+      }
+      OPENMS_LOG_WARN << "[VerSE] " << found << ". If these are decoys, they are searched and reported as "
+                      << "targets. " << remedy << std::endl;
+    }
+  }
+
+  bool VerSEAlgorithm::generatesWithKeepTermini_() const
+  {
+    return decoy_keep_termini_ && peptide_enzyme_specificity_ == EnzymaticDigestion::SPEC_FULL
+           && enzyme_ != EnzymaticDigestion::UnspecificCleavage && enzyme_ != EnzymaticDigestion::NoCleavage;
+  }
+
   VerSEAlgorithm::DecoyStrategy_
   VerSEAlgorithm::resolveDecoyStrategy_(const std::vector<FASTAFile::FASTAEntry>& db) const
   {
@@ -344,7 +496,8 @@ namespace OpenMS
     // quiet=true: a target-only database is a normal case here (auto/generate
     // then synthesise decoys), so suppress DecoyHelper's "unable to determine
     // decoy string" ERROR/WARN noise — we handle the negative result ourselves.
-    const DecoyHelper::Result det = findDecoyStringInParallel(db);
+    Size marked = 0; // the accessions with any marker that DecoyHelper knows
+    const DecoyHelper::Result det = findDecoyStringInParallel(db, marked);
 
     bool existing = det.success;
     std::string ext_string = det.success ? det.name : decoy_prefix_;
@@ -354,10 +507,11 @@ namespace OpenMS
     if (!existing && !decoy_prefix_.empty())
     {
       Size n_prefix = 0, n_suffix = 0;
-      for (const FASTAFile::FASTAEntry& e : db)
+#pragma omp parallel for schedule(static) reduction(+: n_prefix, n_suffix) if (db.size() >= 4096)
+      for (SignedSize i = 0; i < static_cast<SignedSize>(db.size()); ++i)
       {
-        n_prefix += StringUtils::hasPrefix(e.identifier, decoy_prefix_);
-        n_suffix += StringUtils::hasSuffix(e.identifier, decoy_prefix_);
+        n_prefix += StringUtils::hasPrefix(db[i].identifier, decoy_prefix_);
+        n_suffix += StringUtils::hasSuffix(db[i].identifier, decoy_prefix_);
       }
       if (n_prefix + n_suffix > 0)
       {
@@ -371,6 +525,9 @@ namespace OpenMS
     {
       n_decoys = countDecoyEntries_(db, ext_string, ext_is_prefix);
     }
+
+    // Decoys would be generated from all entries: they must not hold decoys under a name that is not known above.
+    if (!existing && decoy_mode_ != DecoyMode_::IGNORE) { refuseReversedEntries(db, paramName_("decoy_prefix"), !generatesWithKeepTermini_()); }
 
     DecoyStrategy_ s;
     switch (decoy_mode_)
@@ -417,11 +574,9 @@ namespace OpenMS
           // with a non-standard or too-sparse marker (below DecoyHelper's threshold, and not the
           // configured decoy_prefix), they are treated as targets and reversed into decoys-of-decoys.
           // Warn so the user can set -Search:decoy_prefix to the real marker or pre-clean the FASTA.
-          FASTAContainer<TFI_Vector> stats_container(db);
-          const DecoyHelper::DecoyStatistics stats = DecoyHelper::countDecoys(stats_container);
-          if (stats.all_prefix_occur + stats.all_suffix_occur > 0)
+          if (marked > 0)
           {
-            OPENMS_LOG_WARN << "[VerSE] decoys=generate: " << (stats.all_prefix_occur + stats.all_suffix_occur)
+            OPENMS_LOG_WARN << "[VerSE] decoys=generate: " << marked
                             << " accession(s) carry a decoy-like marker but too few to auto-detect, so "
                             << "they are not stripped and will be treated as targets (risking "
                             << "decoys-of-decoys). Set -Search:decoy_prefix to the actual marker or "
@@ -494,17 +649,25 @@ namespace OpenMS
 
     // decoy_method 'keep_termini': OpenMS DecoyDatabase's construction (method reverse, Decoy:keepPeptideNTerm and
     // keepPeptideCTerm true; Decoy:non_shuffle_pattern @p fixed_residues of keepTerminiFixedResidues(), its default is
-    // empty) with @p digestor (the search enzyme, no missed cleavages, full specificity): every segment is
-    // MRMDecoy::reversePeptideLight(segment, keepN, keepC, fixed_residues). Residues not in any segment (none for a
+    // empty) with @p digestor (the search enzyme, no missed cleavages, full specificity): every segment as
+    // by MRMDecoy::reversePeptideLight(segment, keepN, keepC, fixed_residues). Residues not in any segment (none for a
     // digest that tiles the protein) stay in place.
     std::string keepTerminiDecoy(const std::string& protein, const ProteaseDigestion& digestor, const SegmentRule* rule,
                                  const std::string& fixed_residues, std::vector<std::pair<Size, Size>>& spans)
     {
       digestSegments(digestor, rule, protein, spans);
+      std::array<bool, 256> fixed {};
+      for (const char c : fixed_residues) { fixed[static_cast<unsigned char>(c)] = true; }
       std::string decoy = protein;
       for (const auto& [start, length] : spans)
       {
-        decoy.replace(start, length, MRMDecoy::reversePeptideLight(protein.substr(start, length), {}, true, true, fixed_residues).first);
+        // in place: the residues that are not fixed, between the first one and the last one, trade places from the ends on
+        for (Size a = start + 1, b = start + length - 1; a < b;)
+        {
+          if (fixed[static_cast<unsigned char>(decoy[a])]) { ++a; }
+          else if (fixed[static_cast<unsigned char>(decoy[b - 1])]) { --b; }
+          else { std::swap(decoy[a++], decoy[--b]); }
+        }
       }
       return decoy;
     }
@@ -516,6 +679,31 @@ namespace OpenMS
       h ^= static_cast<unsigned char>('\n'); h *= 1099511628211ULL;
     }
 
+  }
+
+  void VerSEAlgorithm::setNtermOptions_(bool decoys_lack_initial_met) const
+  {
+    terminal_features_ = param_.getValue("rescoring:terminal_features").toString() == "true";
+    stratum_q_values_ = param_.getValue("rescoring:stratum_q_values").toString() == "true";
+    const bool disable = decoys_lack_initial_met && (terminal_features_ || stratum_q_values_);
+    if (disable)
+    {
+      // With these decoys the features would tell targets from decoys (the mechanism of OpenMS issue #10726), so the
+      // requested options are switched off for this search rather than only warned about. The check is the share of
+      // decoys that start with M against the targets' (the asymmetry of whole-protein reversal); it does not prove
+      // that other decoys populate every N-terminal class like the targets.
+      if (!nterm_options_disabled_) // (not again for every search of a context)
+      {
+        OPENMS_LOG_WARN << "[VerSE] rescoring:terminal_features / rescoring:stratum_q_values with these decoys: the "
+                        << "Met-clipped (and protein N-terminal) peptides have (almost) no decoys, so the features would tell "
+                        << "targets from decoys and the stratum q-values would be too low. The requested option(s) are switched "
+                        << "off for this search (recorded in the output's search parameters); use '-Search:decoys generate "
+                        << "-Search:decoy_method keep_termini' for decoys that support them." << std::endl;
+      }
+      terminal_features_ = false;
+      stratum_q_values_ = false;
+    }
+    nterm_options_disabled_ = disable;
   }
 
   // Build the searched database according to @p strategy: optionally strip
@@ -532,14 +720,14 @@ namespace OpenMS
   std::vector<FASTAFile::FASTAEntry>
   VerSEAlgorithm::buildDecoyAugmentedDB_(
       std::vector<FASTAFile::FASTAEntry>&& fasta_db,
-      const DecoyStrategy_& strategy) const
+      const DecoyStrategy_& strategy, const bool distinct) const
   {
     // The entries are filtered in place instead of being copied one by one: the same entries
     // in the same order.
     std::vector<FASTAFile::FASTAEntry> db = std::move(fasta_db);
     // For in-memory databases; one read from a file had its repeats removed by loadFASTA() already (and its conflicts
-    // reported with the file name), so this finds none.
-    removeDuplicateProteins(db, "the protein database");
+    // reported with the file name), so this would find none.
+    if (!distinct) { removeDuplicateProteins(db, "the protein database"); }
 
     // decoys=auto reusing pre-existing decoys logs nothing otherwise; surface the auto-detected
     // marker so a rare DecoyHelper misdetection (a target DB whose accessions start with a decoy
@@ -570,54 +758,52 @@ namespace OpenMS
         (strategy.strip_is_prefix ? StringUtils::hasPrefix(e.identifier, strategy.strip_string)
                                   : StringUtils::hasSuffix(e.identifier, strategy.strip_string));
     };
-    // (the lowercase check reads every residue: in parallel, 10-20 ms on one thread for a human target-decoy database)
-    Size lowercase_entries = 0;
-#pragma omp parallel for schedule(dynamic, 256) reduction(+: lowercase_entries) if (db.size() >= 1024)
+    // (this reads every residue: in parallel, 10-20 ms on one thread for a human target-decoy database)
+    Size lowercase_entries = 0, dropped = 0;
+    std::vector<char> keep(db.size(), 0);
+#pragma omp parallel for schedule(dynamic, 256) reduction(+: lowercase_entries, dropped, targets, targets_with_met, decoys, decoys_with_met) if (db.size() >= 1024)
     for (SignedSize i = 0; i < static_cast<SignedSize>(db.size()); ++i)
     {
+      const std::string& identifier = db[i].identifier;
       std::string& sequence = db[i].sequence;
-      if (!existing_decoy(db[i]) && std::any_of(sequence.begin(), sequence.end(), [](char c) { return c >= 'a' && c <= 'z'; }))
+      if (!existing_decoy(db[i]))
       {
-        StringUtils::toUpper(sequence);
-        ++lowercase_entries;
-      }
-    }
-    auto kept = db.begin();
-    for (FASTAFile::FASTAEntry& e : db)
-    {
-      const bool is_existing_decoy = existing_decoy(e);
-      if (!is_existing_decoy)
-      {
-        std::string& sequence = e.sequence;
-        while (!sequence.empty() && sequence.back() == '*') { sequence.pop_back(); }
-        if (!sequence.empty())
+        if (std::any_of(sequence.begin(), sequence.end(), [](char c) { return c >= 'a' && c <= 'z'; }))
         {
-          if (check_met_symmetry)
-          {
-            const bool is_decoy = strategy.is_prefix ? StringUtils::hasPrefix(e.identifier, strategy.decoy_string)
-                                                     : StringUtils::hasSuffix(e.identifier, strategy.decoy_string);
-            (is_decoy ? decoys : targets) += 1;
-            (is_decoy ? decoys_with_met : targets_with_met) += (sequence.size() > 1 && sequence[0] == 'M') ? 1 : 0;
-          }
-          if (&*kept != &e)
-          {
-            // (FASTAEntry has no move assignment: assigning a moved entry would copy its three strings)
-            kept->identifier = std::move(e.identifier);
-            kept->description = std::move(e.description);
-            kept->sequence = std::move(sequence);
-          }
-          ++kept;
+          StringUtils::toUpper(sequence);
+          ++lowercase_entries;
         }
+        while (!sequence.empty() && sequence.back() == '*') { sequence.pop_back(); }
+        keep[i] = !sequence.empty();
+      }
+      if (!keep[i]) { ++dropped; }
+      else if (check_met_symmetry)
+      {
+        const bool is_decoy = strategy.is_prefix ? StringUtils::hasPrefix(identifier, strategy.decoy_string)
+                                                 : StringUtils::hasSuffix(identifier, strategy.decoy_string);
+        (is_decoy ? decoys : targets) += 1;
+        (is_decoy ? decoys_with_met : targets_with_met) += (sequence.size() > 1 && sequence[0] == 'M') ? 1 : 0;
       }
     }
-    db.erase(kept, db.end());
+    if (dropped > 0) // (seldom)
+    {
+      Size kept = 0;
+      for (Size i = 0; i < db.size(); ++i)
+      {
+        if (!keep[i]) { continue; }
+        if (kept != i) { db[kept] = std::move(db[i]); }
+        ++kept;
+      }
+      db.resize(kept);
+    }
     if (lowercase_entries > 0)
     {
       OPENMS_LOG_INFO << "[VerSE] " << lowercase_entries << " database entries hold lowercase residues; they are searched "
                       << "as uppercase ones." << std::endl;
     }
     // Warn when the share of decoys that start with M is below half the share of targets that do.
-    if (check_met_symmetry && targets_with_met > 0 && 2 * decoys_with_met * targets < targets_with_met * decoys)
+    decoys_lack_initial_met_ = check_met_symmetry && targets_with_met > 0 && 2 * decoys_with_met * targets < targets_with_met * decoys;
+    if (decoys_lack_initial_met_)
     {
       OPENMS_LOG_WARN << "[VerSE] peptide:clip_nterm_methionine: " << targets_with_met << " of " << targets
                       << " target proteins but only " << decoys_with_met << " of " << decoys << " decoy proteins "
@@ -633,27 +819,10 @@ namespace OpenMS
                       << "(decoys 'auto'). Use '-Search:decoys generate' to replace them." << std::endl;
     }
     // The effective N-terminal rescoring options of the search whose database this builds: those requested, unless
-    // the decoys cannot support them (below). Re-derived at every database build, so a later search of the same object
+    // the decoys cannot support them. Re-derived at every database build, so a later search of the same object
     // starts from the requested values again. (One search at a time per object, as for the other search state.)
-    terminal_features_ = param_.getValue("rescoring:terminal_features").toString() == "true";
-    stratum_q_values_ = param_.getValue("rescoring:stratum_q_values").toString() == "true";
-    nterm_options_disabled_ = false;
-    if (check_met_symmetry && (terminal_features_ || stratum_q_values_)
-        && targets_with_met > 0 && 2 * decoys_with_met * targets < targets_with_met * decoys)
-    {
-      // With these decoys the features would tell targets from decoys (the mechanism of OpenMS issue #10726), so the
-      // requested options are switched off for this search rather than only warned about. The check is the share of
-      // decoys that start with M against the targets' (the asymmetry of whole-protein reversal); it does not prove
-      // that other decoys populate every N-terminal class like the targets.
-      OPENMS_LOG_WARN << "[VerSE] rescoring:terminal_features / rescoring:stratum_q_values with these decoys: the "
-                      << "Met-clipped (and protein N-terminal) peptides have (almost) no decoys, so the features would tell "
-                      << "targets from decoys and the stratum q-values would be too low. The requested option(s) are switched "
-                      << "off for this search (recorded in the output's search parameters); use '-Search:decoys generate "
-                      << "-Search:decoy_method keep_termini' for decoys that support them." << std::endl;
-      terminal_features_ = false;
-      stratum_q_values_ = false;
-      nterm_options_disabled_ = true;
-    }
+    nterm_options_disabled_ = false; // (warns for every database)
+    setNtermOptions_(decoys_lack_initial_met_);
 
     // 2. Generate decoys by reversing the (remaining) target proteins.
     if (strategy.generate)
@@ -668,11 +837,24 @@ namespace OpenMS
       }
       DecoyGenerator decoy_generator;
       const size_t old_size = db.size();
-      db.reserve(old_size * 2);
-      // decoy_method 'keep_termini' (fully specific digestion only: the candidates are unions of whole segments; otherwise
-      // 'reverse')
-      const bool keep_termini = decoy_keep_termini_ && peptide_enzyme_specificity_ == EnzymaticDigestion::SPEC_FULL
-                                && enzyme_ != EnzymaticDigestion::UnspecificCleavage && enzyme_ != EnzymaticDigestion::NoCleavage;
+      // The targets, then the decoys, in the order of a shuffle with a fixed seed (reproducible across runs and files; its draws
+      // depend on the length only): the place of each in the result, where it is written right away. For a large database, the
+      // shuffle takes seconds: next to the allocation of the result
+      std::vector<FASTAFile::FASTAEntry> shuffled;
+      std::vector<Size> place;
+      {
+        std::vector<Size> order;
+        resizeWithParallelFaults(order, 2 * old_size);
+        resizeWithParallelFaults(place, 2 * old_size);
+        std::iota(order.begin(), order.end(), Size(0));
+        const auto shuffle = [&order]() { Math::RandomShuffler(42).portable_random_shuffle(order.begin(), order.end()); };
+        std::future<void> done = std::async(old_size >= 100'000 ? std::launch::async | std::launch::deferred : std::launch::deferred, shuffle);
+        resizeWithParallelFaults(shuffled, 2 * old_size);
+        done.get();
+#pragma omp parallel for schedule(static) if (old_size >= 4096)
+        for (SignedSize k = 0; k < static_cast<SignedSize>(2 * old_size); ++k) { place[order[k]] = static_cast<Size>(k); }
+      }
+      const bool keep_termini = generatesWithKeepTermini_();
       if (decoy_keep_termini_ && !keep_termini)
       {
         OPENMS_LOG_WARN << "[VerSE] decoy_method keep_termini needs a fully specific digestion with a cleaving enzyme; "
@@ -706,10 +888,9 @@ namespace OpenMS
         reverse_digestion.setSpecificity(EnzymaticDigestion::SPEC_FULL);
       }
       // The decoy entries in parallel (each from its target alone; serially 1.2-1.6 s per run for a human database, as
-      // AASequence parsing and the digestion per protein dominate), written in place after the targets, in target order.
+      // AASequence parsing and the digestion per protein dominate).
       const bool clip_nterm_methionine = param_.getValue("peptide:clip_nterm_methionine").toBool();
-      std::vector<char> site_mismatch(old_size, 0);
-      std::vector<std::exception_ptr> decoy_errors(old_size); // an exception must not leave the parallel region
+      FirstError decoy_error; // an exception must not leave the parallel region
       // Only sequences of plain residue letters in parallel: AASequence::fromString() of a sequence with modification
       // syntax may register modifications (shared state) and warn; then serially, stopping at the first error, as before.
       bool plain_letters = true;
@@ -721,8 +902,7 @@ namespace OpenMS
       }
       const bool decoys_in_parallel = plain_letters && old_size >= 256;
       bool serial_stop = false; // (written only without the parallel region)
-      db.resize(2 * old_size); // the decoy entries written in place, in parallel
-#pragma omp parallel if (decoys_in_parallel)
+#pragma omp parallel if (decoys_in_parallel) reduction(+: site_mismatches)
       {
         std::vector<std::pair<Size, Size>> target_spans, decoy_spans;
         // monotonic: without the parallel region (serial fallback) the proteins are processed in order
@@ -738,16 +918,18 @@ namespace OpenMS
           try
           {
             const std::string& sequence = db[i].sequence;
-            std::string& decoy_sequence = db[old_size + i].sequence;
-            db[old_size + i].identifier = strategy.decoy_string + db[i].identifier; // decoy_string is the prefix to add
-            db[old_size + i].description = db[i].description;
+            FASTAFile::FASTAEntry& decoy_entry = shuffled[place[old_size + i]];
+            std::string& decoy_sequence = decoy_entry.sequence;
+            decoy_entry.identifier = strategy.decoy_string + db[i].identifier; // decoy_string is the prefix to add
+            decoy_entry.description = db[i].description;
             if (keep_termini)
             {
               decoy_sequence = keepTerminiDecoy(sequence, segments, segment_rule_ptr, fixed_residues, target_spans);
               // the guarantee holds only if the decoy has the target's cleavage sites (every rule that tells residues
               // apart only by the letters it names, as those of the ProteaseDB; checked)
               digestSegments(segments, segment_rule_ptr, decoy_sequence, decoy_spans);
-              site_mismatch[i] = decoy_spans != target_spans;
+              site_mismatches += decoy_spans != target_spans;
+              shuffled[place[i]] = std::move(db[i]);
               continue;
             }
             // Keep an initial Met on generated decoys as well: otherwise clipping
@@ -767,23 +949,18 @@ namespace OpenMS
             }
             if (preserve_met) { decoy.insert(decoy.begin(), 'M'); }
             decoy_sequence = std::move(decoy);
+            shuffled[place[i]] = std::move(db[i]);
           }
           catch (...)
           {
-            decoy_errors[i] = std::current_exception();
+            decoy_error.set(si);
             if (!decoys_in_parallel) { serial_stop = true; } // (serially: the first error stops, as before)
           }
         }
       }
-      for (const std::exception_ptr& error : decoy_errors)
-      {
-        if (error) { std::rethrow_exception(error); }
-      }
-      for (size_t i = 0; i != old_size; ++i)
-      {
-        site_mismatches += site_mismatch[i];
-        if (decoy_parity_report_) fnv1a(checksum, db[old_size + i].sequence); // (the checksum only for decoy_parity_report)
-      }
+      decoy_error.rethrow();
+      db.swap(shuffled);
+      for (size_t i = 0; decoy_parity_report_ && i != old_size; ++i) { fnv1a(checksum, db[place[old_size + i]].sequence); }
       if (keep_termini)
       {
         if (site_mismatches > 0)
@@ -799,22 +976,6 @@ namespace OpenMS
                         << "), cleavage-site mismatches " << (keep_termini ? StringUtils::toStr(site_mismatches) : std::string("not checked"))
                         << ", FNV-1a 64 of the decoy sequences in target order " << std::hex << checksum << std::dec << std::endl;
       }
-      Math::RandomShuffler shuffler(42);  // fixed seed for reproducible decoy ordering across runs/files
-      // the permutation of the shuffle (its draws depend on the length only), applied by moving the strings
-      std::vector<Size> order(db.size());
-      std::iota(order.begin(), order.end(), Size(0));
-      shuffler.portable_random_shuffle(order.begin(), order.end());
-      std::vector<FASTAFile::FASTAEntry> shuffled(db.size());
-#pragma omp parallel for schedule(static) if (db.size() >= 4096)
-      for (SignedSize k = 0; k < static_cast<SignedSize>(db.size()); ++k)
-      {
-        FASTAFile::FASTAEntry& from = db[order[static_cast<size_t>(k)]];
-        FASTAFile::FASTAEntry& to = shuffled[static_cast<size_t>(k)];
-        to.identifier = std::move(from.identifier);
-        to.description = std::move(from.description);
-        to.sequence = std::move(from.sequence);
-      }
-      db.swap(shuffled);
 
       // Under the default decoys=auto, decoys are generated whenever the database lacks them —
       // including no-VerSE-FDR runs, because the decoys are typically consumed by a downstream or
@@ -831,10 +992,11 @@ namespace OpenMS
   }
 
   Size VerSEAlgorithm::chooseChunkSize_(const std::vector<FASTAFile::FASTAEntry>& db, const bool generate_decoys, const std::vector<std::string>& files,
-                                        size_t& index_memory, size_t* const one_part_by_total, std::string& reason) const
+                                        const std::function<const PeakMap&()>& first_spectra, size_t& index_memory, size_t* const one_part_by_total,
+                                        std::string& reason) const
   {
     if (one_part_by_total != nullptr) { *one_part_by_total = 0; }
-    if (chimeric_enabled_ || param_.getValue("low_memory").toBool() || (rescore_ && (reuse_mode_ == "joint" || reuse_mode_ == "static"))) { return 0; }
+    if (chimeric_enabled_ || lowMemory_() || (rescore_ && (reuse_mode_ == "joint" || reuse_mode_ == "static"))) { return 0; }
 
     StopWatch watch;
     watch.start();
@@ -842,8 +1004,8 @@ namespace OpenMS
     index.setParameters(fragmentIndexParameters_(false));
     index.setNumFiles(files.size());
     // The size of the largest of n parts. For a single file, more than its index holds (restrictIndexToSpectra_()).
-    // Generated decoys are shuffled with their targets (buildDecoyAugmentedDB_()): the parts are of nearly the same size. The
-    // largest of 2 to 16 parts of the human database, unspecific, is 3 to 9 % above the share; databaseParts() adds 10 %.
+    // Generated decoys are shuffled with their targets (buildDecoyAugmentedDB_()): an even share, to which databaseParts() adds
+    // what the largest part may have above it.
     const Size proteins = generate_decoys ? 2 * db.size() : db.size();
     VerSEResources::SearchSize size = index.estimateSize(db, 0, db.size());
     if (generate_decoys) { size = {2 * size.peptides, 2 * size.fragments, 2 * size.residues}; }
@@ -873,6 +1035,7 @@ namespace OpenMS
     // 187 s, the whole 356 s). Each part costs the build of its index, once more for a calibration (DatabaseParts_): they pay from
     // a third as many files as builds on (RTX 5070, ten files: 8 parts 30 s, the whole 51 s; with a calibration, 15 builds, 46 and
     // 55 s), Metal without a calibration: always, as before. And not where the calibration, and so the result, would depend on the parts.
+    // (Measured with the peptides generated in each build: where they are kept, VerSEResources::peptidesKept(), a second one costs less.)
     const auto pays = [&](const Size n)
     {
       if (n > 1 && calibration_enabled_ && calibratesOnSample_(n)) { return false; }
@@ -881,28 +1044,66 @@ namespace OpenMS
     };
     // Next to the index of a part, the spectra of all files if they leave half of the memory, else those of a group of files: at least two
     const size_t memory_whole = std::max(left(std::min(all, 2 * largest)), available / 4);
-    const auto parts_for = [&](const bool for_index, size_t* const by_total)
+    bool on_gpu = false; // the search of the parts
+    const auto parts_for = [&](const bool for_index, size_t* const by_total, bool* const searches)
     {
-      return index.databaseParts(largest_part, memory_whole, std::max(left(all), std::min(memory_whole, available / 2)), index_memory, by_total, reserve, for_index);
+      return index.databaseParts(largest_part, memory_whole, std::max(left(all), std::min(memory_whole, available / 2)), index_memory, by_total, reserve, for_index, searches);
     };
     bool for_index = pays(1); // whether they are more than the memory asks for
-    Size parts = parts_for(for_index, one_part_by_total);
+    Size parts = parts_for(for_index, one_part_by_total, &on_gpu);
     if (parts > 1 && for_index)
     {
       for_index = pays(parts);
-      if (for_index) { for_index = parts > parts_for(false, nullptr); }
-      else { parts = parts_for(false, one_part_by_total); }
+      if (for_index) { for_index = parts > parts_for(false, nullptr, nullptr); } // (only compared: on_gpu stays that of the parts)
+      else { parts = parts_for(false, one_part_by_total, &on_gpu); }
     }
     OPENMS_LOG_DEBUG << "[VerSE] Estimated in " << watch.getClockTime() << " s: " << size.peptides << " peptides, " << size.fragments
                      << " fragments, " << (all >> 20) << " MiB of spectra; " << (available >> 20) << " MiB available: " << parts << " part(s) of up to "
                      << (parts > 1 ? largest_part(parts).peptides : size.peptides) << " peptides." << std::endl;
     if (parts == 1) { return 0; }
 
+    // A GPU that holds the fragment index of no part searches them also beside many cores that hold the index of the whole database. These can
+    // be faster (A30 with 5 GB of free memory, 64 cores, 90 files: HLA class II 286 and 120 s, HLA class I with phosphorylations 164 and 110 s) or
+    // slower (3.5 GB, 36 tryptic files with phosphorylations, with a calibration: 69 and 85 s), and the numbers of peptides and candidates do not
+    // tell which: per candidate, the last search takes the CPU five times as long as the second, the GPU three times.
+    // The parts fit the memory. Without a GPU, a peptide-mass index (up to 8 bytes per peptide, and a mother peptide of 48 bytes per residue) is faster
+    // for few spectra (VerSEResources::lowMemoryPays()). Not where the calibration, and so the result, depends on the parts, and not with 'gpu' 'always'
+    // (the search ends with an error that says why there is none).
+    if (parts > 1 && !on_gpu && param_.getValue("gpu") != "always" && param_.getValue("low_memory") == "auto"
+        && peptide_enzyme_specificity_ == EnzymaticDigestion::SPEC_NONE && !isOpenSearchMode_()
+        && size.residues < std::numeric_limits<uint32_t>::max() && 8 * size.peptides + 48 * size.residues <= memory_whole
+        && index.lowMemoryFindsSame() && !(calibration_enabled_ && calibratesOnSample_(parts)))
+    {
+      // The candidates of the first file in 1/64 of the proteins stand for all, by the spectra of the files as their sizes tell (0: unknown,
+      // as of a remote one)
+      const PeakMap& first = first_spectra();
+      const VerSEResources::SearchSize some = index.estimateSize(db, 0, db.size() / 64 + 1, &first);
+      const std::vector<size_t> spectra = VerSEResources::estimateSpectra(files, first);
+      double first_files = 1.0; // all files, in files like the first one
+      for (Size f = 1; f < files.size(); ++f)
+      {
+        const bool known = VerSEResources::inputBytes(files[0]) > 0 && VerSEResources::inputBytes(files[f]) > 0;
+        first_files += known ? static_cast<double>(spectra[f]) / static_cast<double>(VerSEResources::spectraMemory(first)) : std::numeric_limits<double>::infinity();
+      }
+      const double per_peptide = first_files * some.candidates / static_cast<double>(some.peptides);
+      size.candidates = per_peptide * static_cast<double>(size.peptides);
+      OPENMS_LOG_DEBUG << "[VerSE] About " << per_peptide << " candidates per peptide." << std::endl;
+      if (VerSEResources::lowMemoryPays(size, calibration_enabled_))
+      {
+        low_memory_ = "Faster than a search in " + StringUtils::toStr(parts) + " parts, which the memory asks for, for so few spectra.";
+        index_memory = 0;
+        return 0;
+      }
+    }
+
     const std::string needs = "the whole one, about " + StringUtils::toStr(size.peptides / 1000000) + " million peptides, needs about "
                               + gibibytes(VerSEResources::indexMemory(size, false)) + " of memory on the CPU, the spectra up to " + gibibytes(all) + "; "
                               + (available > 0 ? gibibytes(available) + " are available" : "the available memory is unknown");
     if (parts == 0)
     {
+      // (all peptides are generated at once then, before any that no spectrum reaches is left out)
+      VerSEResources::requireMemory(size.peptides * sizeof(FragmentIndex::Peptide), "The list of the peptides of the database (about " + StringUtils::toStr(size.peptides / 1000000) + " million)",
+                                    "The database does not fit in parts either: search with more memory, a smaller database or fewer modifications, a non-specific search with 'low_memory' 'true'.");
       OPENMS_LOG_WARN << "[VerSE] Even the index of a part of the database does not fit (" << needs << "): it is not split, and the search may run out of memory." << std::endl;
       return 0;
     }
@@ -990,6 +1191,7 @@ namespace OpenMS
     ctx.decoy_string = strategy.decoy_string;
     ctx.decoy_is_prefix = strategy.is_prefix;
     ctx.have_decoys = strategy.have_decoys;
+    ctx.decoys_lack_initial_met = decoys_lack_initial_met_;
     endProgress();
 
     // build fragment index
@@ -1055,7 +1257,8 @@ namespace OpenMS
     OPENMS_LOG_INFO << "[VerSE] Plan: " << database << " (" << peptides << " peptides, an index of about "
                     << gibibytes(VerSEResources::indexMemory({peptides, index.getNumFragments(), 0}, index.isWithoutFragments()))
                     << " on the host) is searched "
-                    << (without_gpu_ ? std::string("on the CPU (the GPU failed, or its memory is taken).") : index.plan()) << beside << std::endl;
+                    << (without_gpu_.empty() ? index.plan() : "on the CPU (" + without_gpu_ + ").") << (low_memory_.empty() ? "" : " ")
+                    << low_memory_ << beside << std::endl;
   }
 
   void VerSEAlgorithm::reportDecoyParity_(const SearchContext& ctx) const
@@ -1393,7 +1596,7 @@ namespace OpenMS
   void VerSEAlgorithm::scoreSpectraAgainstIndex_(
       const PeakMap& spectra,
       FragmentIndex& fi,
-      const std::vector<FASTAFile::FASTAEntry>& db,
+      std::span<const FASTAFile::FASTAEntry> db,
       const SpectrumGenerators_& generators,
       double effective_fragment_tol,
       bool fragment_mass_tolerance_unit_ppm,
@@ -1405,7 +1608,7 @@ namespace OpenMS
       const std::vector<FASTAFile::FASTAEntry>* full_db,
       Size offset, const ScanRoute_* route, const FragmentIndex::Tolerances* tolerances) const
   {
-    if (route && (!full_db || &db != full_db || offset != 0 || route->order.size() != route->final_visit.size()))
+    if (route && (!full_db || db.data() != full_db->data() || db.size() != full_db->size() || offset != 0 || route->order.size() != route->final_visit.size()))
     {
       throw Exception::IllegalArgument(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, "Invalid mass partition coordinates or scan route");
     }
@@ -1444,9 +1647,9 @@ namespace OpenMS
     const bool deduplicate_chunks = full_db && !merger && param_.getValue("peptide:deduplicate").toBool();
     // The candidates (not in peptide-mass mode, which needs the sequence) are scored from their residues (FragmentIndex::reconstructModifiedResidues()) with the peaks of
     // getIonSeriesSpectrum() computed by leanIonSeriesSpectrum(); the AASequence of a candidate is built only for a hit
-    // that is kept.
+    // that is kept or beats the runner-up.
     const bool lean = !fi.isPeptideMassMode();
-    const std::vector<FASTAFile::FASTAEntry>& candidate_db = merger ? *full_db : db; // (those of a merged shortlist are of any part)
+    std::span<const FASTAFile::FASTAEntry> candidate_db = merger ? *full_db : db; // (those of a merged shortlist are of any part)
     const LeanIonSeries lean_standard = lean ? leanIonSeries(generators.standard) : LeanIonSeries {};
     const LeanIonSeries lean_electron = lean ? leanIonSeries(generators.electron) : LeanIonSeries {};
 
@@ -1635,12 +1838,14 @@ namespace OpenMS
         // fragmentIndexParameters_()). A candidate below it stays in the pool's distribution but is not its best or
         // runner-up: it cannot be reported.
         const bool reportable = detail.matched_prefix_ions + detail.matched_suffix_ions >= min_matched_ions_;
-        pool_stats[scan_index].add(score, reportable);
+        // (lean) add() asks for the peptide of a candidate that beats the runner-up
+        if (lean_spectrum && reportable && score > pool_stats[scan_index].second_best) mod_candidate = fi.reconstructModifiedSequence(sms_pep, candidate_db);
+        pool_stats[scan_index].add(score, mod_candidate, reportable);
 
         if (score == 0 || ! reportable) continue;
 
         AnnotatedHit_ ah;
-        if (!lean_spectrum) ah.sequence = std::move(mod_candidate);
+        if (!mod_candidate.empty()) ah.sequence = std::move(mod_candidate);
         else if (!late) ah.sequence = fi.reconstructModifiedSequence(sms_pep, candidate_db);
         ah.score = score;
         // Account for the additional charge hypotheses in the ion-count fractions.
@@ -1649,8 +1854,8 @@ namespace OpenMS
         ah.prefix_fraction = static_cast<float>(detail.matched_prefix_ions / seq_length);
         ah.suffix_fraction = static_cast<float>(detail.matched_suffix_ions / seq_length);
         ah.mean_error = static_cast<float>(detail.mean_error);
-        ah.matched_prefix_ions = static_cast<uint16_t>(detail.matched_prefix_ions);
-        ah.matched_suffix_ions = static_cast<uint16_t>(detail.matched_suffix_ions);
+        ah.matched_prefix_ions = static_cast<UInt32>(detail.matched_prefix_ions);
+        ah.matched_suffix_ions = static_cast<UInt32>(detail.matched_suffix_ions);
         ah.isotope_error = sms.isotope_error_;
         ah.applied_charge = sms.precursor_charge_;
         ah.index_peptide = static_cast<UInt32>(sms.peptide_idx_);
@@ -1951,7 +2156,29 @@ namespace OpenMS
         if (n_cores > 0) { OPENMS_LOG_INFO << "[VerSE] Beside the GPU, the cores searched the candidates of " << n_cores << " of " << spectra.size() << " spectra." << std::endl; }
       }
     }
-    if (!in_batches && !shared) { score_in_order(order); }
+    if (!in_batches && !shared)
+    {
+      // The threads are to be at different masses. In a run with many chunks (of 64 spectra) per thread, neighbouring chunks
+      // have nearly the same candidates: the threads then read the same cache lines of the index at the same time and wait
+      // for each other (314,085 spectra, 5.5 billion fragments, 64 threads: 73 s, and 39 s in this way). The chunks are
+      // therefore taken step chunks apart, so that the team covers as much of the mass range as with 8 chunks per thread.
+      std::vector<SignedSize> spread;
+#ifdef _OPENMP
+      const SignedSize n = static_cast<SignedSize>(order.size()), step = n / (64 * 8 * omp_get_max_threads());
+      if (step > 1 && !route && !open_search_mode && !fi.isPeptideMassMode())
+      {
+        spread.reserve(order.size());
+        for (SignedSize first = 0; first < step; ++first)
+        {
+          for (SignedSize begin = first * 64; begin < n; begin += step * 64)
+          {
+            spread.insert(spread.end(), order.begin() + begin, order.begin() + std::min(n, begin + 64));
+          }
+        }
+      }
+#endif
+      score_in_order(spread.empty() ? order : spread);
+    }
     else
     {
       // Left to the CPU: by a failure of the GPU, or too many peaks for it. One of them can take as long as many batches, which
@@ -2114,15 +2341,24 @@ namespace OpenMS
     }
     if (scans.empty()) return;
 
-#pragma omp parallel for schedule(dynamic, 64) default(none) shared(scans, spectra, generators, fragment_tol, fragment_tol_ppm)
+    FirstError error; // (an allocation failure)
+#pragma omp parallel for schedule(dynamic, 64) default(none) shared(scans, spectra, generators, fragment_tol, fragment_tol_ppm, error)
     for (SignedSize s = 0; s < static_cast<SignedSize>(scans.size()); ++s)
     {
-      Scan& scan = scans[s];
-      const MSSpectrum& spectrum = spectra[scan.spectrum];
-      PeakSpectrum theo;
-      claimPeaks(spectrum, scan.primary->sequence, generators.forSpectrum(spectrum), scoringMaxCharge_(scan.primary->applied_charge),
-                 fragment_tol, fragment_tol_ppm, theo, scan.claimed);
+      try
+      {
+        Scan& scan = scans[s];
+        const MSSpectrum& spectrum = spectra[scan.spectrum];
+        PeakSpectrum theo;
+        claimPeaks(spectrum, scan.primary->sequence, generators.forSpectrum(spectrum), scoringMaxCharge_(scan.primary->applied_charge),
+                   fragment_tol, fragment_tol_ppm, theo, scan.claimed);
+      }
+      catch (...)
+      {
+        error.set(s);
+      }
     }
+    error.rethrow();
 
     // One round per co-isolated precursor rank; a round's residual spectra are scored in batches
     constexpr Size batch_size = 8192;

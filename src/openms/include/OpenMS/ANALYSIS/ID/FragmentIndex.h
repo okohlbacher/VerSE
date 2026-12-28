@@ -24,8 +24,10 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <vector>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <algorithm>   // std::max (used by inline static isOpenSearchMode)
 
@@ -115,17 +117,6 @@ namespace OpenMS
 
       UInt32 match_floor = 0; ///< Safe lower bound from a full global shortlist, inclusive of ties.
       SpectrumMatchesTopN() = default;
-
-      /**
-       * @brief Appends a SpectrumMatchesTopN to another one.
-       * @param[in] other The appended struct
-       * @return The struct after the attachment
-       */
-      SpectrumMatchesTopN& operator+=(const SpectrumMatchesTopN& other)
-      {
-        this->hits_.insert(this->hits_.end(), other.hits_.begin(), other.hits_.end());
-        return *this;
-      }
 
       void clear()
       {
@@ -242,7 +233,7 @@ namespace OpenMS
      * @param[in] fasta_entries The FASTA entries the index was built from (checked: their number and lengths).
      * @return false before build(), after clear(), in the cases above and for other FASTA entries.
      */
-    bool hasProteinOccurrences(const std::vector<FASTAFile::FASTAEntry>& fasta_entries) const;
+    bool hasProteinOccurrences(std::span<const FASTAFile::FASTAEntry> fasta_entries) const;
 
     /**
      * @brief Whether the index was built from @p fasta_entries in peptide mode: every entry of getPeptides() is a span
@@ -254,7 +245,7 @@ namespace OpenMS
      * @return false before build(), after clear(), in peptide-mass mode and for FASTA entries of another number or
      *         other lengths.
      */
-    bool isBuiltFrom(const std::vector<FASTAFile::FASTAEntry>& fasta_entries) const;
+    bool isBuiltFrom(std::span<const FASTAFile::FASTAEntry> fasta_entries) const;
 
     /**
      * @brief Appends the protein occurrences {protein index, start} of the residues of getPeptides()[@p peptide_idx].
@@ -275,7 +266,7 @@ namespace OpenMS
      *
      * Thread-safety: read-only; may be called concurrently.
      */
-    void getProteinOccurrences(Size peptide_idx, const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+    void getProteinOccurrences(Size peptide_idx, std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                std::vector<std::pair<UInt32, UInt32>>& occurrences) const;
 
     /// Number of theoretical fragments stored in the index (0 before build()), including the c and
@@ -323,7 +314,10 @@ namespace OpenMS
      * @exception Exception::InvalidParameter if parameter gpu is 'always' and no GPU device has the free memory to search
      *            the peptides without their fragments, or the device fails to take them
      */
-    void build(const std::vector<FASTAFile::FASTAEntry> & fasta_entries);
+    void build(std::span<const FASTAFile::FASTAEntry> fasta_entries);
+
+    /// The same for proteins listed in the call (not a view of them)
+    void build(std::initializer_list<FASTAFile::FASTAEntry> fasta_entries) { build(std::span(fasta_entries.begin(), fasta_entries.size())); }
 
     /** @brief Builds the index like build(fasta_entries), but only with the peptides that the spectra to be searched can reach.
      *
@@ -346,7 +340,7 @@ namespace OpenMS
      * @param[in] searched_spectra Called with the number of peptides; returns the spectra the index will be searched with, or nullptr.
      * @param[in] reach The precursor tolerances of the windows the peptides are kept in (nullptr: getTolerances())
      */
-    void build(const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+    void build(std::span<const FASTAFile::FASTAEntry> fasta_entries,
                const std::function<const MSExperiment*(Size)>& searched_spectra, const Tolerances* reach = nullptr);
 
     /// The most fragments that indexFragmentsOnHost() would index beside the device; 0 if the host is not to have an index:
@@ -365,7 +359,7 @@ namespace OpenMS
       @param[in] fasta_entries The entries the index was built from
       @param[in] fits Asked with the number of fragments, once they are counted, whether the memory holds them
     */
-    void indexFragmentsOnHost(const std::vector<FASTAFile::FASTAEntry>& fasta_entries, const std::function<bool(Size)>& fits);
+    void indexFragmentsOnHost(std::span<const FASTAFile::FASTAEntry> fasta_entries, const std::function<bool(Size)>& fits);
 
   protected:
     friend class VerSEAlgorithm;
@@ -382,13 +376,32 @@ namespace OpenMS
     };
 
     /// Validate mass-routing constraints before reading the spectra.
-    void validatePartition(const std::vector<FASTAFile::FASTAEntry>& db, Size batch, float width);
+    void validatePartition(std::span<const FASTAFile::FASTAEntry> db, Size batch, float width);
     /// Generate globally owned peptide variants and spool them by precursor mass.
-    void partition(const std::vector<FASTAFile::FASTAEntry>& db, Size batch, MassBins& bins);
+    void partition(std::span<const FASTAFile::FASTAEntry> db, Size batch, MassBins& bins);
     /// Return all mass bins intersected by the configured precursor hypotheses.
     std::vector<Size> routes(const MSSpectrum& spectrum, const MassBins& bins) const;
     /// Build a fragment index over a single partition with full database coordinates.
-    void buildBin(const std::vector<FASTAFile::FASTAEntry>& db, const MassBins& bins, Size bin);
+    void buildBin(std::span<const FASTAFile::FASTAEntry> db, const MassBins& bins, Size bin);
+
+    /// The peptides of an index that is built again later (of a part of a database: VerSEAlgorithm::DatabaseParts_)
+    struct KeptPeptides
+    {
+      std::vector<Peptide> peptides; ///< in the order of the index, each peptidoform once (empty: none)
+      size_t fragment_bound = 0;     ///< of the peptides before the deduplication: build() decides by it where the index is searched
+    };
+    /// clear(), but hands the peptides over (none in peptide-mass mode, or without an index)
+    KeptPeptides keepPeptides();
+    /// build(@p db) for a part of a database: the occurrences that peptide:deduplicate removes are not recorded (hasProteinOccurrences()
+    /// is false), which saves their memory
+    void buildPart(std::span<const FASTAFile::FASTAEntry> db);
+    /// The peptides of buildPart(@p db) alone (not in peptide-mass mode), for buildAgain() of another index whose device searches
+    /// meanwhile: this one asks for no device
+    KeptPeptides partPeptides(std::span<const FASTAFile::FASTAEntry> db);
+    /// The index that build(@p db) gives, from the peptides @p kept of an earlier one of the same proteins and parameters (only
+    /// ions:electron_ions may differ), which are neither generated nor sorted again. The occurrences that peptide:deduplicate
+    /// removed are not known: hasProteinOccurrences() is false.
+    void buildAgain(std::span<const FASTAFile::FASTAEntry> db, KeptPeptides&& kept);
 
   public:
     /** @brief Delete fragment index. Sets is_build=false*/
@@ -579,6 +592,8 @@ namespace OpenMS
      * @param[in] peptide_idx_range The range of precursors/peptides the peptide could potentially belongs to
      * @param[in] peak_charge The charge of the peak. Is used to calculate the mass from the mz
      * @return a vector of Hits(matching peptide_idx_range and matching fragment_mz_) containing the idx of the hitted peptide and the mass of the hit
+     * @throw Exception::MissingInformation if the index holds no fragments on the host: isPeptideMassMode(), or
+     *        isWithoutFragments() before indexFragmentsOnHost()
      */
     std::vector<Hit> query(const Peak1D& peak,
                            const std::pair<size_t,size_t>& peptide_idx_range,
@@ -610,7 +625,7 @@ namespace OpenMS
      * @param[out] sms           Accumulated candidate matches.
      */
     void querySpectrum(const MSSpectrum& spectrum,
-                       const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+                       std::span<const FASTAFile::FASTAEntry> fasta_entries,
                        SpectrumMatchesTopN& sms);
 
     /**
@@ -630,7 +645,7 @@ namespace OpenMS
      * @param[in]  tolerances         Those of this query (nullptr: getTolerances()); whether the search is open depends on the parameters alone
      */
     void querySpectrum(const MSSpectrum& spectrum,
-                       const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+                       std::span<const FASTAFile::FASTAEntry> fasta_entries,
                        SpectrumMatchesTopN& sms,
                        bool with_electron_ions,
                        const Tolerances* tolerances = nullptr);
@@ -724,7 +739,7 @@ namespace OpenMS
      *            index of an open search, or the peptides of a search without fragments cannot be put on one
      * @exception GPUMemoryTaken after replanIfGPULost(), if every device was given up and the host does not hold the index
      */
-    Size querySpectraOnGPU(const MSExperiment& spectra, const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+    Size querySpectraOnGPU(const MSExperiment& spectra, std::span<const FASTAFile::FASTAEntry> fasta_entries,
                            const std::vector<char>& with_electron_ions, std::vector<SpectrumMatchesTopN>& sms, std::vector<char>& done,
                            const std::function<void(Size, Size)>& batch_done = {}, CandidateScoring* scoring = nullptr,
                            const Tolerances* tolerances = nullptr, Shared* shared = nullptr);
@@ -734,7 +749,7 @@ namespace OpenMS
 
     /// Whether build() left out the fragments (parameter gpu): the candidates' fragments are then generated for every
     /// query, on the device by querySpectraOnGPU(), or by querySpectrum(), which is slow and needs the FASTA entries. The hits
-    /// are the same. query() finds nothing.
+    /// are the same. query() throws.
     bool isWithoutFragments() const noexcept { return without_fragments_; }
 
     /// Whether querySpectraOnGPU() may search on a device with this index. False without a GPU backend, for an index that
@@ -756,6 +771,9 @@ namespace OpenMS
 
     /// Whether OpenMS was built with a GPU backend (WITH_CUDA or WITH_METAL)
     static bool hasGPUBackend() noexcept;
+
+    /// The GPU devices of this machine that the backend sees, whether they can search or not (0 without a backend)
+    static int numGPUs();
 
     /// Destroys the GPU contexts of this process (nothing if it did not use the GPU). Only after the last use of the GPU, at
     /// the end of a program: a context left to the end of the process is released by the driver in the last thread of the
@@ -810,8 +828,10 @@ namespace OpenMS
 
     /// Estimates the size of the search of the proteins [@p first, @p last) of @p db with the parameters set: digests them all, but
     /// generates the peptidoforms of a sample of the sequences only (every n-th by its hash, so that repeats count once). Not in
-    /// peptide-mass mode. Replaces the index.
-    VerSEResources::SearchSize estimateSize(const std::vector<FASTAFile::FASTAEntry>& db, Size first = 0, Size last = std::numeric_limits<Size>::max());
+    /// peptide-mass mode. Replaces the index. With @p spectra, counts the candidates of a closed search of them as well (infinitely
+    /// many if a precursor window is not known, or no spectrum is searched).
+    VerSEResources::SearchSize estimateSize(std::span<const FASTAFile::FASTAEntry> db, Size first = 0, Size last = std::numeric_limits<Size>::max(),
+                                            const MSExperiment* spectra = nullptr);
 
     /// VerSEResources::databaseParts() with the parameters set and the GPU with the most free memory (Metal, whose memory is
     /// that of the host: with the fragment index that the device builds)
@@ -827,8 +847,13 @@ namespace OpenMS
     /// @param[in] reserve Memory that parts with the fragment index of such a device leave unused (VerSEResources::databaseParts())
     /// @param[in] parts_for_index Whether to take more parts than the memory asks for, so that the device has a fragment index of
     ///            each (Metal: so that the GPU builds it; its index counts as main memory in any case)
+    /// @param[out] on_gpu If given: whether a GPU would search several parts (else the CPU, or the database is not split)
     Size databaseParts(const std::function<VerSEResources::SearchSize(Size)>& largest_part, size_t memory_whole, size_t memory_parts, size_t& index_memory,
-                       size_t* by_total = nullptr, size_t reserve = 0, bool parts_for_index = true) const;
+                       size_t* by_total = nullptr, size_t reserve = 0, bool parts_for_index = true, bool* on_gpu = nullptr) const;
+
+    /// Whether an index of peptide masses (low_memory) finds the candidates of a fragment index with these parameters: not with modifications
+    /// that render alike, e.g. Acetyl (N-term) and Acetyl (Protein N-term), of which peptide:deduplicate keeps other ones there
+    bool lowMemoryFindsSame() const;
 
     /// The main memory that the index of a part of a database takes, by the size of the search of it, with the parameters set: without
     /// the fragments where a GPU has the memory for a closed search (@p on_gpu); on Metal with the fragment index that the device builds
@@ -845,7 +870,7 @@ namespace OpenMS
      * @return The fully modified AASequence
      */
     AASequence reconstructModifiedSequence(const Peptide& peptide,
-                                           const std::vector<FASTAFile::FASTAEntry>& fasta_entries) const;
+                                           std::span<const FASTAFile::FASTAEntry> fasta_entries) const;
 
     /** @brief The residues and terminal modifications of reconstructModifiedSequence(), without the AASequence
      *
@@ -860,7 +885,7 @@ namespace OpenMS
      * @return false (outputs unspecified) where reconstructModifiedSequence() would parse the sequence or look up a
      *         modified residue in ResidueDB; reconstructModifiedSequence() is then the way to get them
      */
-    bool reconstructModifiedResidues(const Peptide& peptide, const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+    bool reconstructModifiedResidues(const Peptide& peptide, std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                      std::vector<const Residue*>& residues, const ResidueModification*& n_term_mod,
                                      const ResidueModification*& c_term_mod) const;
 
@@ -885,7 +910,7 @@ namespace OpenMS
      * @return Realized length, or -1 on failure.
      */
     int realizePrefixLength(const Peptide& mother,
-                            const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+                            std::span<const FASTAFile::FASTAEntry> fasta_entries,
                             double target_mh_plus,
                             double tolerance_lower_magnitude,
                             double tolerance_upper_magnitude,
@@ -899,7 +924,7 @@ namespace OpenMS
     ///        to apply as variable modifications (SpectrumMatch::subset_bitmask_). 0 = unmodified.
     /// @return AASequence representing the realized sub-peptide with any variable mods from subset_bitmask applied
     AASequence reconstructRealizedSubSequence(const Peptide& mother,
-                                              const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+                                              std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                               size_t realized_length,
                                               uint32_t subset_bitmask = 0) const;
 
@@ -946,12 +971,14 @@ protected:
      *
      * @param[in] fasta_entries
      */
-    void generatePeptides(const std::vector<FASTAFile::FASTAEntry>& fasta_entries);
+    void generatePeptides(std::span<const FASTAFile::FASTAEntry> fasta_entries);
     using DigestBatch = std::vector<std::vector<std::pair<size_t, size_t>>>;
-    void enumerate_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries, Size first, Size last, const DigestBatch* owners);
+    void enumerate_(std::span<const FASTAFile::FASTAEntry> fasta_entries, Size first, Size last, const DigestBatch* owners);
     void sortGenerated_();
-    void buildImpl_(const std::vector<FASTAFile::FASTAEntry>& db, const std::function<const MSExperiment*(Size)>& spectra,
-                    const MassBins* bins, Size bin, const Tolerances* reach = nullptr);
+    enum class BuildOf_ { DATABASE, PART, PART_PEPTIDES }; ///< build(), buildPart(), partPeptides()
+    void buildImpl_(std::span<const FASTAFile::FASTAEntry> db, const std::function<const MSExperiment*(Size)>& spectra,
+                    const MassBins* bins, Size bin, const Tolerances* reach = nullptr, KeptPeptides* kept = nullptr,
+                    BuildOf_ of = BuildOf_::DATABASE);
 
     /**@brief Peptide-mass mode peptide enumeration: emit the mother peptides.
      *
@@ -964,7 +991,7 @@ protected:
      *
      * @param[in] fasta_entries  Protein database (same semantics as generatePeptides).
      */
-    void generateMothers_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries);
+    void generateMothers_(std::span<const FASTAFile::FASTAEntry> fasta_entries);
 
     /**@brief Sorts @p peptides by (precursor_mz_, protein_idx), exactly as std::sort does with that comparator.
      *
@@ -1010,7 +1037,7 @@ protected:
 
     /// Token sequence of reconstructModifiedSequence(@p peptide).toString(): [N-term, residue 0, ..., residue len-1,
     /// C-term]; a residue byte or modification class each, 0 for no terminal modification.
-    void renderPeptidoform_(const Peptide& peptide, const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+    void renderPeptidoform_(const Peptide& peptide, std::span<const FASTAFile::FASTAEntry> fasta_entries,
                             const PeptidoformRendering_& rendering, std::vector<uint32_t>& tokens) const;
 
     /**@brief Whether reconstructModifiedSequence() renders @p a and @p b to the same AASequence::toString().
@@ -1018,7 +1045,7 @@ protected:
      * Compares residues and the rendering of the modification at each position instead of building the strings.
      * Requires @p rendering.runs_hold_peptidoforms. @p tokens_a and @p tokens_b are scratch buffers.
      */
-    bool samePeptidoform_(const Peptide& a, const Peptide& b, const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+    bool samePeptidoform_(const Peptide& a, const Peptide& b, std::span<const FASTAFile::FASTAEntry> fasta_entries,
                           const PeptidoformRendering_& rendering, std::vector<uint32_t>& tokens_a,
                           std::vector<uint32_t>& tokens_b) const;
 
@@ -1040,7 +1067,7 @@ protected:
     class OPENMS_DLLAPI ChunkMerger
     {
     public:
-      ChunkMerger(const FragmentIndex& index, const std::vector<FASTAFile::FASTAEntry>& database, size_t offset);
+      ChunkMerger(const FragmentIndex& index, std::span<const FASTAFile::FASTAEntry> database, size_t offset);
       /// A strictly lower match count cannot enter an already full global shortlist.
       UInt32 floor(const std::vector<RankedPeptide>& retained) const
       {
@@ -1055,20 +1082,20 @@ protected:
 
     private:
       const FragmentIndex& index_;
-      const std::vector<FASTAFile::FASTAEntry>& database_;
+      std::span<const FASTAFile::FASTAEntry> database_;
       size_t offset_;
       PeptidoformRendering_ rendering_;
     };
 
   protected:
-    /**@brief Keeps the first entry of fi_peptides_ of every reconstructModifiedSequence(...).toString(), in order.
+    /**@brief Keeps the first entry of fi_peptides_ of every reconstructModifiedSequence(...).toString() and mass, in order.
      *
      * peptide:deduplicate for configurations in which equal peptidoforms need not lie in one run of equal
      * precursor_mz_ (see PeptidoformRendering_::runs_hold_peptidoforms); build() handles the others while it
      * generates the fragments. Records the removed entries in removed_occurrences_.
      * @return Number of entries removed
      */
-    Size deduplicateByString_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries);
+    Size deduplicateByString_(std::span<const FASTAFile::FASTAEntry> fasta_entries);
 
     /** @brief Entry in the per-AA variable modification lookup table. */
     struct VarModEntry
@@ -1159,7 +1186,7 @@ protected:
 
     /// The same for the entry @p peptide_idx of the index
     template <typename FragmentSink>
-    void generatePeptidoformFragments_(FragmentSink& fragments, FragmentSink& electron_fragments, const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+    void generatePeptidoformFragments_(FragmentSink& fragments, FragmentSink& electron_fragments, std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                        size_t peptide_idx, std::vector<double>& mod_masses) const;
 
     /// Calls @p f(k, mass) for k = 1 .. @p len with the (M+H)+ of the first k residues of @p sequence, with fixed
@@ -1233,6 +1260,7 @@ protected:
     static constexpr uint32_t ENTRY_MOTHER_MASK_ = (1u << ENTRY_SITES_SHIFT_) - 1;
     static constexpr uint32_t ENTRY_MAX_SITES_ = (1u << (32 - ENTRY_SITES_SHIFT_)) - 1;
     bool entry_sites_{false}; ///< whether the entries carry the bound
+    size_t entry_sites_most_{size_t(ENTRY_MOTHER_MASK_) + 1}; ///< they do for at most so many mothers
 
     /// Precomputed residue mass lookup table: ASCII char -> internal monoisotopic mass (Da).
     /// Indexed by single-letter amino acid code (e.g., 'A'=65). Entries for non-AA chars are 0.
@@ -1335,6 +1363,7 @@ protected:
     /// Fills mass_bins_ from fi_peptides_ (sorted by precursor_mz_), or leaves it empty (see there)
     void fillMassBins_();
     std::vector<RemovedOccurrence> removed_occurrences_; ///< occurrences removed by peptide:deduplicate (getRemovedOccurrences())
+    bool occurrences_lost_{false}; ///< they and the repeated spans are not recorded (buildPart(), buildAgain())
     /// peptide:deduplicate: a span that generatePeptides() gave no entries since an earlier span (the kept one, smallest
     /// protein and start) has the same residues and protein-terminal context, i.e. the same entries
     struct SpanRepeat_
@@ -1445,7 +1474,7 @@ private:
      * @param[in]  tolerances The precursor and fragment tolerances of the query
      */
     void querySpectrumPeptideMasses_(const MSSpectrum& spectrum,
-                                     const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+                                     std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                      SpectrumMatchesTopN& sms,
                                      bool with_electron_ions,
                                      const Tolerances& tolerances);
@@ -1456,14 +1485,14 @@ private:
 
     /// Peptide-mass mode, packed entries: the mass of entry @p e, bit-identical to the float a Fragment would have stored
     /// (the mother's first entry_lengths_[e] residues summed as build() summed them)
-    float packedEntryMz_(size_t e, const std::vector<FASTAFile::FASTAEntry>& fasta_entries) const;
+    float packedEntryMz_(size_t e, std::span<const FASTAFile::FASTAEntry> fasta_entries) const;
 
     /** Peptide-mass mode, packed entries: sorts the entries of every m/z bin by mass, keeping the order of arrival among
      * equal masses - the order sortBinnedFragmentsByMz() gives Fragments. @p bin_start holds the first entry of each bin
      * and, last, the number of entries; bin b holds the masses whose bits above MZ_BIN_SHIFT equal @p first_bin + b.
      * Throws if a recomputed mass lies outside its bin (it cannot: build() placed it by the same mass).
      */
-    void sortPackedEntries_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries, const std::vector<size_t>& bin_start,
+    void sortPackedEntries_(std::span<const FASTAFile::FASTAEntry> fasta_entries, const std::vector<size_t>& bin_start,
                             uint32_t first_bin);
 
     /// One (precursor charge, isotope error) block of a queryPeaks() call
@@ -1607,8 +1636,8 @@ private:
     /// isotope error the window [lo, hi] in which a peptide's precursor_mz_ makes it a candidate, in the float arithmetic of
     /// searchDifferentPrecursorRanges() / querySpectrumPeptideMasses_(), widened by a margin for a different rounding of the
     /// same expressions if @p with_margin. Appended to @p windows and sorted ascending (with overlaps). Returns false if the
-    /// windows are not known - a NaN bound (the query gets an arbitrary peptide range then) or no spectrum is searched - in
-    /// which case nothing may be left out of the index.
+    /// windows are not known - a bound that is not finite, or no spectrum is searched - in which case nothing may be left out
+    /// of the index.
     bool precursorWindows_(const MSExperiment& spectra, bool with_margin, std::vector<std::pair<float, float>>& windows,
                            const Tolerances& tolerances) const;
 
@@ -1618,7 +1647,7 @@ private:
     void keepPeptidesInPrecursorWindows_(const MSExperiment& spectra, const Tolerances& tolerances);
 
     /// querySpectrum() without fragments (isWithoutFragments())
-    void querySpectrumWithoutFragments_(const MSSpectrum& spectrum, const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+    void querySpectrumWithoutFragments_(const MSSpectrum& spectrum, std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                         SpectrumMatchesTopN& sms, bool with_electron_ions, const Tolerances& tolerances) const;
 
     /// Why no device can hold a fragment index for this closed search: its ions, its fragment m/z range or its fragment
@@ -1642,13 +1671,13 @@ private:
 
     /// The device of querySpectraWithoutFragmentsOnGPU_() for the peptides (gpu_index_, without a counter if the device
     /// fails): the error then, else empty. Throws Exception::InvalidParameter instead if parameter gpu is 'always'.
-    std::string setUpWithoutFragments_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries);
+    std::string setUpWithoutFragments_(std::span<const FASTAFile::FASTAEntry> fasta_entries);
 
     /// build() without fragments: setUpWithoutFragments_().
     /// False if the device failed with parameter gpu 'auto' and the host holds the @p num_fragments (the bound, or the
     /// count): build() indexes the fragments on the CPU then. If it does not, GPUMemoryTaken after replanIfGPULost(), else
     /// the queries search without an index on the CPU.
-    bool setUpDeviceInBuild_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries, size_t num_fragments);
+    bool setUpDeviceInBuild_(std::span<const FASTAFile::FASTAEntry> fasta_entries, size_t num_fragments);
 
     bool cpu_index_{false}; ///< build() after setUpDeviceInBuild_() failed: the fragments are indexed (leaveOutFragments_())
     size_t one_part_by_total_{0}; ///< startGPUContext(): until the next build() takes it (for leaveOutFragments_())
@@ -1663,7 +1692,7 @@ private:
     /// querySpectraOnGPU() without fragments: once every device was given up, indexes the fragments on the host, or waits
     /// for the host index that is being built. Any number of queries at a time. If the host does not hold them, it throws
     /// GPUMemoryTaken after replanIfGPULost(), else it logs a warning.
-    void replaceLostGPU_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries);
+    void replaceLostGPU_(std::span<const FASTAFile::FASTAEntry> fasta_entries);
 
     /// querySpectraOnGPU() without fragments
     Size querySpectraWithoutFragmentsOnGPU_(const MSExperiment& spectra, const std::vector<char>& with_electron_ions,
@@ -1673,12 +1702,12 @@ private:
 
     bool without_fragments_{false}; ///< isWithoutFragments()
 
-    Size fragment_bound_{0}; ///< without fragments: an upper bound of their number
+    Size fragment_bound_{0}; ///< an upper bound of the number of fragments (0 in peptide-mass mode)
     std::string plan_;       ///< plan()
 
     /// indexFragmentsOnHost() once hostBegun() is set, by the thread that set it. @p beside: a device searches, so that
     /// abandonHost() ends the build (else every query waits for the index)
-    void buildHostIndex_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries, const std::function<bool(Size)>& fits, bool beside);
+    void buildHostIndex_(std::span<const FASTAFile::FASTAEntry> fasta_entries, const std::function<bool(Size)>& fits, bool beside);
 
     /// At the end of the build for an open search, 'gpu' 'auto': whether a device has the memory for the index, so that the search
     /// knows from the start whether the CPU does it (searchesOnGPU())
@@ -1713,18 +1742,25 @@ private:
     {
       Size batch_fault_every = 0; ///< the first attempt of every n-th batch fails, the second one of every second of those too (1: all)
       bool setup_fault = false;   ///< the setup of the device fails
-      bool small_auto = false;    ///< 'gpu' 'auto' leaves out the fragments of an index of any size (not from VerSEResources::gpuMinFragments())
+      int context_hangs = 0;      ///< n > 0: the driver does not answer the context thread (startGPUContext()) for 2 n seconds, and the build waits for n (not TIMEOUT_S)
+      bool small_auto = false;    ///< 'gpu' 'auto' leaves out the fragments of an index of any size (not from VerSEResources::gpuMinFragments()); the peptides of the next part are made ahead for a database of any size
       bool no_host_index = false; ///< the host cannot hold the fragment index (as VerSEResources::hostIndexFits() false)
+      bool host_without_fragments = false; ///< an index without fragments and without a device: querySpectrum() is the CPU reference of the search on the GPU
       bool host_pays = false;     ///< the host index beside the device pays from the first batch on (as VerSEResources::hostIndexPays() true), which waits for it (not with host_hold)
       int host_abandon = 0;       ///< n > 0: abandonHost() during the n-th step of that build (1: counting, 2: writing, 3: sorting, 4: bucket directories; 5: after them, which leaves the index ready)
       int host_hold = 0;          ///< that build waits up to this many seconds for abandonHost() before its first step (a search that ends first)
-      int device_index = -1;      ///< -1: as VerSEResources decides; 0: no fragment index on the device; 1: one, built on the GPU
+      int device_index = -1;      ///< -1: as VerSEResources decides; 0: no fragment index on the device; 1: one, built on the GPU; 2: one, built on the CPU (Metal, else as 1)
       int devices = 0;            ///< search with this many devices, all of them the one chosen (0: with those there are)
       int cpu_block_every = -1;   ///< Shared, n >= 0: no timing decides. Before the device takes a spectrum, the cores search every n-th of their blocks of 64 (0: none, 1: all)
+      size_t* prepared = nullptr; ///< set to the most bytes of queries and windows that a query without fragments made ahead of its batches at a time
       int batch_delay = 0;        ///< a batch is not finished before this many milliseconds after its launch (a slow device)
+      int device_fault = -1;      ///< n >= 0: every attempt of every batch on the n-th device of the search fails
+      size_t index_keep_free = 0; ///< n > 0: IndexRequest::keep_free
+      std::string metal_limits;   ///< "indexKernel=256 memory=10000": the GPU takes at most so many threads per threadgroup of this kernel, and so many bytes of threadgroup memory (Metal)
       uint32_t lanes = std::numeric_limits<uint32_t>::max(); ///< a device gives the queries at most this many of its lanes (two slots each)
       std::string index_fault;    ///< IndexRequest::fault
       bool index_streamed = false; ///< IndexRequest::streamed
+      Size open_buffer_fault = 0; ///< n > 0: command buffer n of the first attempt of every batch of an open search fails (Metal)
       size_t total_memory = std::numeric_limits<size_t>::max();  ///< the total memory of the largest device that databaseParts() is told (max: the device's)
       size_t free_peptides = std::numeric_limits<size_t>::max(); ///< the device has free memory for a search of at most this many peptides, without residues (as if other processes held the rest)
     };

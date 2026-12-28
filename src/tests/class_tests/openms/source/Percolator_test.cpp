@@ -43,6 +43,11 @@
 #include <sstream>
 #include <iostream>
 #include <streambuf>
+
+#ifndef _WIN32
+#include <csignal>
+#include <sys/resource.h>
+#endif
 #include <thread>
 #ifdef _OPENMP
 #include <omp.h>
@@ -987,6 +992,8 @@ START_SECTION([EXTRA] subset_mode out_of_fold: no row is scored by a model that 
     Percolator::CappedTrainingInfo lc_seed;
     curve(0.002, 8, 18, &lc_seed, nullptr);
     TEST_TRUE(lc_seed.fold != lc.fold)
+    // (a curve of zeros would not show the labels that reach it)
+    TEST_TRUE(std::any_of(lc.curve_counts.begin(), lc.curve_counts.end(), [](const std::vector<long>& counts) { return counts[0] > 0; }))
     // no label of fold 0 reaches fold 0's curve, size or model: relabelling targets of fold-0 spectra as decoys (in the
     // samples, in the validation spectra, anywhere) leaves them unchanged; the other folds' curves change
     std::vector<bool> labels = input.is_decoy;
@@ -1711,6 +1718,47 @@ START_SECTION([EXTRA] use_pi0: true or false forces pi0 and auto decides as the 
   }
   TEST_EQUAL(counted, 100)
   TEST_TRUE(mean_on < mean_off)
+
+  // train_use_pi0: training with pi0 and reporting without it gives the scores of use_pi0 'true' and the q-values
+  // (decoys + 1) / targets on them, with and without target-decoy competition
+  for (const std::string tdc : {"true", "false"})
+  {
+    Percolator with_pi0, trained_with_pi0;
+    Param par = p_on.getParameters();
+    par.setValue("post_processing_tdc", tdc);
+    with_pi0.setParameters(par);
+    par.setValue("use_pi0", "false");
+    TEST_EQUAL(par.getValue("train_use_pi0").toString(), "same")
+    par.setValue("train_use_pi0", "true");
+    trained_with_pi0.setParameters(par);
+    const RescoreOutput reference = with_pi0.rescore(input);
+    const RescoreOutput split = trained_with_pi0.rescore(input);
+    TEST_TRUE(with_pi0.getPi0() < 1.0)
+    TEST_REAL_SIMILAR(trained_with_pi0.getPi0(), 1.0)
+    TEST_TRUE(split.scores == reference.scores)
+
+    std::vector<size_t> order(input.features.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return split.scores[a] > split.scores[b]; });
+    std::vector<double> expected(order.size());
+    size_t targets = 0, decoys = 0;
+    for (size_t k = 0; k < order.size();)
+    {
+      // PSMs with the same score count together (the merge of the folds makes some)
+      size_t end = k;
+      for (; end < order.size() && split.scores[order[end]] == split.scores[order[k]]; ++end) { ++(input.is_decoy[order[end]] ? decoys : targets); }
+      std::fill(expected.begin() + k, expected.begin() + end,
+                std::min(1.0, static_cast<double>(decoys + 1) / static_cast<double>(std::max<size_t>(targets, 1))));
+      k = end;
+    }
+    for (size_t k = order.size(); k-- > 1;) { expected[k - 1] = std::min(expected[k - 1], expected[k]); }
+    size_t different = 0;
+    for (size_t k = 0; k < order.size(); ++k)
+    {
+      if (!input.is_decoy[order[k]]) { different += std::fabs(split.q_values[order[k]] - expected[k]) > 1e-9; }
+    }
+    TEST_EQUAL(different, 0)
+  }
 }
 END_SECTION
 
@@ -1824,6 +1872,137 @@ START_SECTION([EXTRA] malformed input throws InvalidValue)
     input.is_decoy.push_back(true);
     TEST_EXCEPTION(Exception::InvalidValue, p.rescore(input))
   }
+}
+END_SECTION
+
+START_SECTION(([EXTRA] errors, with their reasons))
+{
+  RescoreInput input = makePortableModeratelySeparableInput_(100, 1);
+  Percolator p, no_direction;
+  Param param = no_direction.getParameters();
+  param.setValue("initial_direction", "no_such_feature");
+  no_direction.setParameters(param);
+  PercolatorModel model;
+  model.normalizer_type = "stdv";
+  model.feature_names = {"signal", "noise"};
+  model.weights = {1.0, 0.0, 0.5};
+  std::string file;
+  NEW_TMP_FILE(file)
+  const auto load = [&](const std::string& lines)
+  {
+    { std::ofstream(file) << "format_version: 1\nnormalizer: stdv\nn_features: 1\nbias: 0.1\n" << lines; }
+    return Percolator::loadModel(file);
+  };
+  const auto with_column = [&](const std::function<void(RescoreInput&)>& set)
+  {
+    return [&, set]() { RescoreInput wrong = input; set(wrong); p.rescore(wrong); };
+  };
+  PeptideHit hit(1.0, 0, 2, AASequence::fromString("PEPTIDEK"));
+  hit.setMetaValue("target_decoy", "target");
+  hit.setPeptideEvidences({PeptideEvidence("P", 0, 0, 'K', 'A')});
+  PeptideIdentification psm;
+  psm.setMZ(465.25);
+  psm.setHits({hit}); // (no numeric meta value)
+  PeptideIdentificationList psms, none;
+  psms.push_back(psm);
+  StringList feature_set = PercolatorInfile::getStandardFeatureSet(2, 2);
+  feature_set.push_back("score");
+
+  struct Case { std::string name; std::function<void()> call; std::string text; };
+  const std::vector<Case> table = {
+    {"groups", with_column([](RescoreInput& in) { in.cv_group_keys = {1}; }), "cv_group_keys must be empty or match n_rows"},
+    {"scans", with_column([](RescoreInput& in) { in.scan_numbers = {1}; }), "scan_numbers must be empty or match n_rows"},
+    {"files", with_column([](RescoreInput& in) { in.spec_file_numbers = {1}; }), "spec_file_numbers must be empty or match n_rows"},
+    {"masses", with_column([](RescoreInput& in) { in.exp_masses = {1.0}; }), "exp_masses must be empty or match n_rows"},
+    {"peptide masses", with_column([](RescoreInput& in) { in.calc_masses = {1.0}; }), "calc_masses must be empty or match n_rows"},
+    {"direction, rescore", [&]() { no_direction.rescore(input); }, "initial_direction not resolved"},
+    {"direction, train", [&]() { no_direction.train(input); }, "initial_direction not resolved"},
+    {"names of the model", [&]() { PercolatorModel wrong = model; wrong.feature_names.push_back("third"); p.score(input, wrong); }, "PercolatorModel feature_names size mismatch with input"},
+    {"weights to save", [&]() { PercolatorModel wrong = model; wrong.weights.pop_back(); Percolator::saveModel(wrong, file); }, "PercolatorModel invariant broken"},
+    {"folder to save in", [&]() { Percolator::saveModel(model, file + "_no_such_dir/x"); }, "could not be created"},
+    {"line without a colon", [&]() { load("seed: 1\nword\n"); }, "expected 'key: value' or 'name<TAB>weight', got 'word'"},
+    {"seed", [&]() { load("seed: one\nx\t0.5\n"); }, "cannot parse value for 'seed'"},
+    {"large seed", [&]() { load("seed: 99999999999\nx\t0.5\n"); }, "cannot parse value for 'seed'"},
+    {"weight", [&]() { load("seed: 1\nx\theavy\n"); }, "cannot parse weight on line"},
+    {"first without hits", [&]() { std::vector<PeptideIdentification> ids = {PeptideIdentification(), psm}; p.rescore(ids, StringList()); }, "first PeptideIdentification has no hits"},
+    {"no numbers", [&]() { std::vector<PeptideIdentification> ids = {psm}; p.rescore(ids, StringList()); }, "no numeric features found on first PeptideHit"},
+    {"missing number", [&]() { std::vector<PeptideIdentification> ids = {psm}; p.rescore(ids, StringList{"x"}); }, "PeptideHit missing feature meta value"},
+    {"results of the scorer", [&]() { p.rescorePSMsWithScorer(psms, feature_set, "trypsin", 2, 2, "q-value", [](const RescoreInput&, const auto&) { return RescoreOutput(); }); },
+     "The scorer returned 0 scores for 1 feature rows."},
+    {"train on nothing", [&]() { p.trainPSMs(none, feature_set, "trypsin", 2, 2); }, "No PSMs to rescore."},
+    {"score nothing", [&]() { p.scorePSMs(none, model, psms, feature_set, "trypsin", 2, 2, "q-value"); }, "No PSMs to rescore."},
+    {"score by nothing", [&]() { p.scorePSMs(psms, model, none, feature_set, "trypsin", 2, 2, "q-value"); }, "No PSMs to rescore."},
+    {"kind of the score", [&]() { p.scorePSMs(psms, model, psms, feature_set, "trypsin", 2, 2, "fdr"); }, "score_type must be 'q-value', 'pep' or 'svm'"}};
+  std::string failed;
+  for (const Case& test : table)
+  {
+    std::string error = "nothing";
+    try { test.call(); }
+    catch (const Exception::BaseException& e) { error = e.what(); }
+    catch (const std::exception& e) { error = std::string("std::exception: ") + e.what(); }
+    if (error.find(test.text) == std::string::npos || error.starts_with("std::exception")) { failed += test.name + ": " + error + "\n"; }
+  }
+  TEST_STRING_EQUAL(failed, "")
+}
+END_SECTION
+
+START_SECTION([EXTRA] rescore() without names takes the numeric meta values of the first hit that are no scores of before)
+{
+  const RescoreInput rows = makePortableTwoSignalInput_(200, 3);
+  std::vector<PeptideIdentification> found, named;
+  for (Size i = 0; i < rows.features.size(); ++i)
+  {
+    PeptideHit hit;
+    hit.setMetaValue("target_decoy", rows.is_decoy[i] ? "decoy" : "target");
+    hit.setMetaValue("signal", rows.features[i][0]);
+    hit.setMetaValue("signal2", rows.features[i][1]);
+    hit.setMetaValue("count", static_cast<int>(i % 7));
+    hit.setMetaValue("text", "1.5");
+    for (const char* no_feature : {"q-value", "score", "percolator_score", "isDecoy"}) { hit.setMetaValue(no_feature, rows.is_decoy[i] ? 0.0 : 1.0); }
+    PeptideIdentification psm;
+    psm.setHits({hit});
+    found.push_back(psm);
+  }
+  named = found;
+  Percolator().rescore(found, StringList());
+  Percolator().rescore(named, StringList{"count", "signal", "signal2"});
+  TEST_TRUE(found == named)
+  std::vector<PeptideIdentification> with_score = found;
+  Percolator().rescore(with_score, StringList{"count", "q-value", "signal", "signal2"});
+  TEST_FALSE(found == with_score) // (another feature would change the scores)
+}
+END_SECTION
+
+START_SECTION((static void fillPINCompatibleFields(const std::vector<PeptideIdentification>& peptide_ids, bool flatten_hits, RescoreInput& input)))
+{
+  const auto psm = [](const std::string& spectrum, const std::string& file, double mz, const std::vector<double>& masses)
+  {
+    PeptideIdentification id;
+    id.setSpectrumReference(spectrum);
+    id.setMetaValue("file_origin", file);
+    if (mz > 0.0) { id.setMZ(mz); }
+    std::vector<PeptideHit> hits;
+    for (const double mass : masses)
+    {
+      hits.emplace_back(1.0, 1, 2, AASequence::fromString("PEPTIDEK"));
+      if (mass > 0.0) { hits.back().setMetaValue("CalcMass", mass); }
+    }
+    id.setHits(hits);
+    return id;
+  };
+  const std::vector<PeptideIdentification> ids = {psm("scan=7", "a", 500.5, {999.0, 0.0}), psm("scan=8", "c", 1.0, {}), psm("scan=9", "b", 0.0, {998.0}), psm("scan=7", "a", 500.5, {997.0})};
+  const double mz = AASequence::fromString("PEPTIDEK").getMZ(2); // (of a hit without a CalcMass)
+  RescoreInput all, best, empty;
+  Percolator::fillPINCompatibleFields(ids, true, all);
+  TEST_TRUE(all.scan_numbers == std::vector<int>({7, 7, 9, 7}))
+  TEST_TRUE(all.spec_file_numbers == std::vector<int>({0, 0, 1, 0}))
+  TEST_TRUE(all.exp_masses == std::vector<double>({500.5, 500.5, 0.0, 500.5}))
+  TEST_TRUE(all.calc_masses == std::vector<double>({999.0, mz, 998.0, 997.0}))
+  Percolator::fillPINCompatibleFields(ids, false, best);
+  TEST_TRUE(best.scan_numbers == std::vector<int>({7, 9, 7}))
+  TEST_TRUE(best.calc_masses == std::vector<double>({999.0, 998.0, 997.0}))
+  Percolator::fillPINCompatibleFields({}, true, empty);
+  TEST_TRUE(empty.scan_numbers.empty())
 }
 END_SECTION
 
@@ -3088,7 +3267,10 @@ START_SECTION((Size rescorePSMs(PeptideIdentificationList& peptide_ids, const St
     all_annotated = all_annotated && hit.metaValueExists("MS:1001491") && hit.metaValueExists("MS:1001492")
                     && hit.metaValueExists("MS:1001493")
                     && double(hit.getMetaValue("hyperscore")) == original_scores[i]
-                    && hit.getScore() == double(hit.getMetaValue("MS:1001491"));
+                    && hit.getScore() == double(hit.getMetaValue("MS:1001491"))
+                    && hit.getMetaValue("MS:1001491") == hit.getMetaValue("percolator_q_value")
+                    && hit.getMetaValue("MS:1001492") == hit.getMetaValue("percolator_score")
+                    && hit.getMetaValue("MS:1001493") == hit.getMetaValue("percolator_pep");
     no_pin_left = no_pin_left && !hit.metaValueExists("ScanNr") && !hit.metaValueExists("ExpMass")
                   && !hit.metaValueExists("enzN") && !hit.metaValueExists("peplen") && !hit.metaValueExists("score")
                   && (i == 0 || !hit.metaValueExists("CalcMass"));
@@ -3743,6 +3925,43 @@ START_SECTION(([EXTRA] rescorePSMs with peptide_level: percolator_peptide_q_valu
   TEST_EQUAL(ids_reset[0].getHits()[0].metaValueExists("RESET:peptide_q_value"), true)
   // RESET trains no Percolator model to write as the executable's weights file
   TEST_EXCEPTION(Exception::MissingInformation, perc.storeWeights(reset_weights))
+  // a stem table that cannot be written: the PSMs keep the scores they had
+  prm.setValue("reset:stem_table", reset_weights + "_missing_directory/stems.tsv");
+  perc.setParameters(prm);
+  PeptideIdentificationList ids_no_table = makeIds();
+  const double score_before = ids_no_table[0].getHits()[0].getScore();
+  TEST_EXCEPTION(Exception::UnableToCreateFile, perc.rescorePSMs(ids_no_table, feature_set, "trypsin", 2, 2, "q-value"))
+  TEST_EQUAL(ids_no_table[0].getScoreType(), "hyperscore")
+  TEST_EQUAL(ids_no_table[0].getHits()[0].getScore(), score_before)
+  TEST_EQUAL(ids_no_table[0].getHits()[0].metaValueExists("percolator_q_value"), false)
+#ifndef _WIN32
+  {
+    // one that can be written but for its last bytes (written by the close only), as on a full disk: the same
+    const std::string stems = reset_weights + "_stems.tsv";
+    prm.setValue("reset:stem_table", stems);
+    perc.setParameters(prm);
+    PeptideIdentificationList ids_table = makeIds();
+    perc.rescorePSMs(ids_table, feature_set, "trypsin", 2, 2, "q-value");
+    rlimit old_limit;
+    ABORT_IF(getrlimit(RLIMIT_FSIZE, &old_limit) != 0)
+    rlimit limit = old_limit;
+    limit.rlim_cur = std::ifstream(stems, std::ios::binary | std::ios::ate).tellg() - std::streamoff(1);
+    const auto old_handler = std::signal(SIGXFSZ, SIG_IGN);
+    bool reported = false;
+    setrlimit(RLIMIT_FSIZE, &limit);
+    try { perc.rescorePSMs(ids_no_table, feature_set, "trypsin", 2, 2, "q-value"); }
+    catch (const Exception::UnableToCreateFile&) { reported = true; }
+    setrlimit(RLIMIT_FSIZE, &old_limit);
+    std::signal(SIGXFSZ, old_handler);
+    std::remove(stems.c_str());
+    TEST_TRUE(reported)
+    TEST_EQUAL(ids_no_table[0].getScoreType(), "hyperscore")
+    TEST_EQUAL(ids_no_table[0].getHits()[0].getScore(), score_before)
+    TEST_EQUAL(ids_no_table[0].getHits()[0].metaValueExists("percolator_q_value"), false)
+  }
+#endif
+  prm.setValue("reset:stem_table", "");
+  perc.setParameters(prm);
   // RESET values of an earlier rescoring do not stay where this one writes none: on a hit it does not score, as the
   // decoy role of a target, and on every hit after a rescoring with algorithm 'percolator'
   PeptideIdentificationList ids_stale = makeIds();

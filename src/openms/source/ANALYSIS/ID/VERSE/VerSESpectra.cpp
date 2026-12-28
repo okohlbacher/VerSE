@@ -297,25 +297,13 @@ namespace OpenMS
       {
         const Size count = end - begin;
         intensity.resize(count);
-        bool has_nan = false;
         for (Size i = 0; i < count; ++i)
         {
-          intensity[i] = spectrum[begin + i].getIntensity();
-          has_nan |= std::isnan(intensity[i]);
+          // not a number: counts as the lowest
+          const float value = spectrum[begin + i].getIntensity();
+          intensity[i] = std::isnan(value) ? -std::numeric_limits<float>::infinity() : value;
         }
-        if (has_nan)
-        {
-          // no strict weak order: which of these peaks are kept depends on the moves of the partial sort of the indices
-          std::vector<Size> indices(end - begin);
-          std::iota(indices.begin(), indices.end(), begin);
-          std::partial_sort(indices.begin(), indices.begin() + peaks_per_window, indices.end(), [&spectrum](Size a, Size b) {
-            if (spectrum[a].getIntensity() != spectrum[b].getIntensity()) { return spectrum[a].getIntensity() > spectrum[b].getIntensity(); }
-            return a < b;
-          });
-          std::sort(indices.begin(), indices.begin() + peaks_per_window);
-          selected.insert(selected.end(), indices.begin(), indices.begin() + peaks_per_window);
-        }
-        else if (count <= 256)
+        if (count <= 256)
         {
           // The peaks before each one in the order (more intense, or as intense and at a lower index), counted over all
           // pairs: for the usual windows of 20 to 60 peaks faster than a selection, whose branches are not predictable
@@ -400,6 +388,47 @@ namespace OpenMS
   {
     preprocessSpectra_(exp, fragment_mass_tolerance, fragment_mass_tolerance_unit_ppm, deisotope_requested, peaks_keep_n,
                        peaks_window_top, window_type, DeisotopingSettings_{});
+  }
+
+  void VerSEAlgorithm::deisotope_(MSSpectrum& spectrum, const double fragment_mass_tolerance, const bool fragment_mass_tolerance_unit_ppm,
+                                  const DeisotopingSettings_& deisotoping, const bool annotate_charge)
+  {
+    int max_charge = 3;
+    if (deisotoping.charge_cap_precursor && ! spectrum.getPrecursors().empty())
+    {
+      const int precursor_charge = spectrum.getPrecursors()[0].getCharge();
+      if (precursor_charge > 0) { max_charge = std::min(max_charge, precursor_charge); }
+    }
+    Deisotoper::deisotopeAndSingleCharge(spectrum,
+      fragment_mass_tolerance, fragment_mass_tolerance_unit_ppm,
+      1, max_charge,  // min / max charge
+      false,  // keep only deisotoped
+      deisotoping.min_peaks, 10,  // min / max isopeaks
+      true,   // convert fragment m/z to mono-charge
+      annotate_charge,  // annotate charge (calibration:recalibrate curve)
+      false,  // annotate isotopic peak counts
+      true,   // decreasing isotope intensities
+      1,      // start the intensity check at the monoisotopic peak
+      deisotoping.sum_intensity);  // the monoisotopic peak carries the envelope's intensity
+  }
+
+  void VerSEAlgorithm::deisotopeQuerySpectra_(PeakMap& query_spectra, FragmentIonLikelihoodModel::PeakLists* ion_evidence) const
+  {
+    const bool ppm = fragment_mass_tolerance_unit_ == "ppm";
+    const bool do_deisotope = deisotope_requested_ && Deisotoper::isToleranceSupported(fragment_mass_tolerance_, ppm);
+    if (ion_evidence != nullptr) { ion_evidence->reset(query_spectra.size()); }
+    FirstError error; // (an allocation failure)
+#pragma omp parallel for schedule(static)
+    for (SignedSize i = 0; i < static_cast<SignedSize>(query_spectra.size()); ++i)
+    {
+      try
+      {
+        if (do_deisotope) { deisotope_(query_spectra[i], fragment_mass_tolerance_, ppm, deisotoping_, false); }
+        if (ion_evidence != nullptr) { ion_evidence->assign(i, query_spectra[i]); }
+      }
+      catch (...) { error.set(i); }
+    }
+    error.rethrow();
   }
 
   void VerSEAlgorithm::preprocessSpectra_(PeakMap& exp,
@@ -532,6 +561,8 @@ namespace OpenMS
 #else
       const Size thread = 0;
 #endif
+      // An infinite intensity is none: the normalization would make 0 of all others
+      for (Peak1D& peak : exp[exp_index]) { if (std::isinf(peak.getIntensity())) { peak.setIntensity(0.0f); } }
       // remove 0 intensities, then normalize (formerly two serial full-map passes)
       // (a spectrum without such peaks is not written again)
       if (std::any_of(exp[exp_index].begin(), exp[exp_index].end(), [](const Peak1D& peak) { return !(peak.getIntensity() > 0.0f); }))
@@ -576,26 +607,7 @@ namespace OpenMS
       // The deisotoper does not exclude peaks that already belong to an earlier envelope, so an isotope peak can be
       // claimed by two monoisotopic peaks and, with summing, counted in both (two-peak envelopes make this more
       // frequent; Sage likewise adds a peak to several parents of the same charge). It does not depend on labels.
-      if (do_deisotope)
-      {
-        int max_charge = 3;
-        if (deisotoping.charge_cap_precursor && ! exp[exp_index].getPrecursors().empty())
-        {
-          const int precursor_charge = exp[exp_index].getPrecursors()[0].getCharge();
-          if (precursor_charge > 0) { max_charge = std::min(max_charge, precursor_charge); }
-        }
-        Deisotoper::deisotopeAndSingleCharge(exp[exp_index],
-          fragment_mass_tolerance, fragment_mass_tolerance_unit_ppm,
-          1, max_charge,  // min / max charge
-          false,  // keep only deisotoped
-          deisotoping.min_peaks, 10,  // min / max isopeaks
-          true,   // convert fragment m/z to mono-charge
-          charges != nullptr,  // annotate charge (calibration:recalibrate curve)
-          false,  // annotate isotopic peak counts
-          true,   // decreasing isotope intensities
-          1,      // start the intensity check at the monoisotopic peak
-          deisotoping.sum_intensity);  // the monoisotopic peak carries the envelope's intensity
-      }
+      if (do_deisotope) { deisotope_(exp[exp_index], fragment_mass_tolerance, fragment_mass_tolerance_unit_ppm, deisotoping, charges != nullptr); }
       // the charges, taken out of the spectrum again (the searched spectra stay as without them); kept only for spectra
       // with a charge-reduced peak
       std::vector<std::uint8_t> peak_z;

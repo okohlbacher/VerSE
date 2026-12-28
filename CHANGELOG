@@ -16,22 +16,139 @@ PR - Pull Request (on GitHub), i.e. integration of a new feature or bugfix
 ----                                OpenMS 3.7.0     (under development)              ----
 ------------------------------------------------------------------------------------------
 
+VerSE 1.0.1, changes since VerSE 1.0.0:
+
+ Results that differ from those of VerSE 1.0.0:
+  - The PSM q-values are (decoys + 1) / targets by default, whether Percolator scored the PSMs or not. Before, those of
+    Percolator contained a pi0 estimate, and the others were decoys / targets. This changes the number of PSMs, most in files
+    with few of them: a file with fewer than 100 target PSMs has none at 1 % FDR, with a warning that names the file.
+    '-Search:rescoring:use_pi0 true' brings back the q-values with pi0; the training of Percolator still uses pi0 (new:
+    rescoring:train_use_pi0) (#11328)
+  - A parameter file that VerSE 1.0.0 or an earlier ProSE wrote contains the former defaults (rescoring:use_pi0 true, low_memory
+    false), which then stay in use. Remove these two entries from the file to get the new ones
+  - delta_score is the distance to the best other peptide: peptides that differ only in I, L or J have the same fragments and
+    count as one. Before, it was 0 where the database held two such peptides. A decoy that differs from a target of the same
+    spectrum only in this way is not rescored. This changes the results slightly (#11339)
+  - BREAKING: a database is refused if at least half of its entries are the reverse of another entry and its decoys have no
+    known marker; '-Search:decoy_prefix' names the marker. Fewer such entries give a warning (#11339)
+  - Precursor tolerances above 0.5 Da (closed searches): a peptide that fits a spectrum at several isotope errors is reported at
+    the one closest to 0. Before, it was the one closest to '-Search:precursor:isotope_error_min' or, with the rescoring, the
+    one that Percolator preferred, which now gets the peptide once. This changes 'isotope_error', 'precursor_mz_error_ppm' and
+    'rank' of such PSMs and, through the rescoring, slightly the number of PSMs (a TMT run with 0.7 Da: 2,584 instead of 2,595
+    target PSMs at 1 % FDR)
+  - Spectra that are not searched, because their recorded precursor charge is outside the charge range, are no longer read from
+    mzML and mzPeak files, and the calibration no longer uses them. With a calibration, this changes the PSMs of runs with such
+    spectra: 0.2 % fewer in all in a test with 90 runs, up to 6 % more or fewer in single runs with at least 1,000
+    PSMs, and more in smaller ones
+  - calibration:recalibrate 'offset' (the default of the tool) and 'linear' also correct the peaks from which the fragment ion
+    likelihoods are learned (annotate:self_trained_ion_priors), as 'curve' did. This changes the results slightly
+  - With peptdeep:enable, decoys no longer take part in the calibration of PeptDeep, which changes its features
+  - The Percolator model for the files that are too small for one of their own is trained on at most 100,000 PSMs of the other
+    files, no longer on up to 500,000, and on the same PSMs for mzML and mzPeak input; before, percolator:max_train_psms could
+    take others, as the retention times differ in the last digit. This changes the PSMs of these small files
+  - Values that are not finite no longer spoil a spectrum: a peak whose intensity is infinite or not a number is left out
+    (before, an infinite one erased the intensities of all others), and with low_memory a peak at an infinite m/z no longer
+    removes all hits. A spectrum whose precursor m/z is not a number has no hits; before, it got those of arbitrary peptides
+  - Two variable modifications in custom_mods.xml with the same name and different masses give separate peptides. Before, one of
+    the two could be lost. The modifications that VerSE contains are not affected
+
+ Faster, or with less memory:
+  - low_memory is 'auto' by default: an unspecific search on the CPU whose index does not fit into the memory uses it if there
+    are few spectra (fewer than 2 candidates per peptide of the database, or 3.5 with a calibration, estimated before the
+    search). It is then faster than the database in parts, with the same results (one HLA class II run without calibration, 64
+    GB, 64 cores: 6 instead of 13 s). BREAKING: on the command line, '-Search:low_memory' needs a value ('auto',
+    'true' or 'false')
+  - A search of the database in parts generates the peptides of each part once and keeps them for the calibration and for
+    further groups of files, where the memory holds them and this does not split the files into many more groups (90 HLA class
+    II runs with calibration, NVIDIA RTX 5070, 12 cores: 205 instead of 269 s)
+  - Databases of millions of proteins are prepared faster, with the same results (6,000 spectra and 38.8 million proteins
+    without calibration: 56 instead of 150 s with an NVIDIA A30 and 64 cores, 104 instead of 198 s with 64 cores alone)
+  - On the CPU with many spectra per thread, the threads search different parts of the mass range, so that they no longer wait
+    for the same parts of the fragment index, with the same results (314,085 spectra and 2.4 million proteins with 64 cores: 59
+    instead of 97 s)
+  - A search of several files on the GPU writes two idparquet outputs at a time, as it does with idXML (36 TMT files with an
+    NVIDIA A30: 10.8 instead of 12.9 s)
+  - Linux: where the memory does not hold the spectra of all files at once, a search with a calibration takes less memory at its
+    peak
+
+ Searches that ended early, or without the GPU:
+  - The parts of a database that '-Search:database:chunk_size 0' makes so that an NVIDIA GPU has an index of each are now small
+    enough also where little of its memory is free; before, some or all of them were searched without an index there
+  - A search of several files ended with an error ('-Search:gpu always') or ran on the CPU if the free memory of the GPU was
+    only just enough for the whole database. The database is now split there
+  - A database that needs more than 10 parts to fit into the memory is split into smaller ones, as the largest one could take
+    more memory than there was; with '-Search:gpu always', the search could end with an error. If there are too many parts to
+    calibrate on all of them, a warning says that the calibration on a sample can change about 1 % of the PSMs
+  - An NVIDIA GPU that does not finish its work within 5 minutes (as the GPU of a Mac before), or a GPU driver that does not set
+    up a device within that time, is given up: the search continues on the CPU, or ends with an error with '-Search:gpu always'
+  - With the GPU of a Mac, running out of memory no longer gives wrong hits (at the start of a batch) or ends the program (while
+    the CPU builds the fragment index). Spectra with very many candidates of 255 or more matched fragments are searched on the
+    GPU, too
+  - Running out of memory in a step that uses several threads is reported as an error; before, the program was aborted. The same
+    holds for PeptideIndexing and the protein inference on a graph (#11356)
+  - A search whose index cannot fit into the memory of its batch job or container ends with an error that names the memory
+    needed and the limit; before, the system could end it without a message. If the index might still fit, there is a warning.
+    In a SLURM job, the limit is the memory requested, also on a cluster that does not enforce it: such a search needs a larger
+    request
+  - A search of several files against a very large database makes a table of the places where peptides can start only if the
+    memory for it is free (an estimated 21 to 24 GiB for 38.8 million proteins); before, the system could end the program there.
+    Without the table, finding the proteins of the peptides takes longer, with the same results
+
+ Windows:
+  - Threads that wait for work sleep, without the environment variable OMP_WAIT_POLICY (10 HLA class II runs with an NVIDIA RTX
+    5070: 37.5 instead of 43.7 s). If you set this variable yourself, your value is used
+  - The released package allocates memory through mimalloc (CMake option WITH_MIMALLOC), as the VerSE of the published
+    benchmarks did; that of 1.0.0 did not. If VerSE does not start on Windows on ARM, which emulates x86-64, set the environment
+    variable MIMALLOC_DISABLE_REDIRECT=1 (https://github.com/microsoft/mimalloc/issues/1558)
+
+ Input, output and messages:
+  - mzPeak: archives of the current specification (Draft 6), e.g. of mzPeakConverter, are read (#11350, #11351, #11359). Of
+    spectra that are stored both as profile and as centroids, VerSE searches the centroids; before, it searched the profile
+  - An output that is the same file or directory as another output or as an input is refused: a name given twice, links to one
+    file, one directory for '-out_qpx' and '-out_parquet', and names that differ only in case where the file system ignores the
+    case. Before, one overwrote the other without a message
+  - An XML file (mzML, idXML, featureXML, ...) or a text file (e.g. a .pin or .tsv) that cannot be written completely, e.g.
+    because the disk is full, is an error; before, it was cut off without a message (#11349). The same holds for the tables of
+    '-out_mod_analysis_dir'
+  - An open search always says that it is not calibrated; before, only a search of the database in parts did
+  - With rescore_reuse:mode 'joint' or 'static', the statistics keep the numbers of profile spectra and of spectra outside the
+    precursor charge range, which were 0 (#11354)
+  - If only '-out_merged' cannot be written, the message no longer says that the outputs of the single files are not final
+    (#11358)
+  - Percolator RESET: a stem table that cannot be written ends the rescoring before the scores of the PSMs are replaced (#11353)
+
+ For users of the OpenMS library and its other tools:
+  - VerSEAlgorithm: the N-terminal options of the rescoring follow the SearchContext, not the object that built it (#11357)
+  - VerSEAlgorithm: a progress display set with setLogger() gets the step 'Building fragment index...' also if the index is
+    built next to the first of several files
+  - VerSEAlgorithm with the GPU of a Mac: after a failed compilation of the kernels, the next search tries it again
+  - VerSEAlgorithm on Windows: database:partition_strategy 'mass', 'compact' and 'scheduled' work if the path of the temporary
+    directory has characters that are not ASCII, also in a program whose code page is not UTF-8 (that of the VerSE tool is)
+  - FragmentIndex::query() throws if the index holds no fragments (gpu, low_memory); before, it found nothing
+  - Percolator: a number out of range in a model file is reported with the name of the file
+  - Peptides with terminal modifications of the same name, e.g. the loss of ammonia at an N-terminal S and T, no longer count as
+    equal where peptides are sorted or collected (#11348)
+  - idXML: a PSM with several pepXML analysis results (e.g. PeptideProphet and InterProphet) keeps the sub-scores of each, and
+    which score is better (#11355); an identification run without proteins and peptides is also read if it is not the first
+
 Major additions:
   - VerSE (VERy fast peptide Search Engine) is the peptide search engine ProSE under a new name, with a search on the GPU
-    and a faster CPU search. It has the options and the results of ProSE and takes its parameter files. The tool ProSE, the
-    class ProSEAlgorithm (also in pyOpenMS) and the keys prose_* of the QPX mz view are now VerSE, VerSEAlgorithm and verse_*.
+    and a faster CPU search. It has the options of ProSE and takes its parameter files; its results are those of ProSE but for
+    the changes of VerSE 1.0.1 above. The tool ProSE, the class ProSEAlgorithm (also in pyOpenMS) and the keys prose_* of the
+    QPX mz view are now VerSE, VerSEAlgorithm and verse_*.
   - VerSE searches on the GPU: Apple silicon (Metal, on by default there) and NVIDIA (CUDA toolkit 12 or later; CMake
     options WITH_METAL and WITH_CUDA). -Search:gpu auto (the default) takes the GPU for open searches and for large closed
     ones, with the results of the CPU; without a GPU, or if it fails, the CPU searches. Several files are read, searched and
-    rescored at the same time. The database is split into parts by itself where the memory does not hold its index
-    (-Search:database:chunk_size 0), with the results of the whole database. (With more than 8 parts, or with
-    calibration:recalibrate curve, the calibration takes a sample of the database, which can change about 1 % of the PSMs.)
+    rescored at the same time. The database is split into parts by itself where the memory does not hold its index, or
+    where the GPU then has an index of each part (-Search:database:chunk_size 0), with the results of the whole database.
+    (With more than 8 parts, or with calibration:recalibrate curve, the calibration takes a sample of the database, which
+    can change about 1 % of the PSMs.)
   - OpenDIA: DIA analysis in one call, from a spectral library (also OpenSWATH TSV), a transition list or a FASTA
-    database (PeptDeep-predicted library), with rescoring, inference, ID transfer between runs and peptidoform
-    inference (IPF); several runs at the same time (#10373, #10383, #11014, #11064, #11076, #11077, #11079)
+    database (PeptDeep-predicted library), with rescoring, inference, ID transfer between runs and IPF; several runs
+    at the same time (#10373, #10383, #11014, #11064, #11076, #11077, #11079, #11291, #11324)
   - EntrapmentEvaluator, with DecoyDatabase -entrapment_ratio: the true false discovery proportion of
     identifications (#10629)
-  - mzPeak input and output (HUPO-PSI mzPeak 0.9.0) (#10771)
+  - mzPeak input and output (HUPO-PSI mzPeak 0.9.0); reading scales with -threads (#10771, #11233, #11308)
   - QPX export of search results from ProSE and OpenNuXL (-out_qpx, -qpx_extended) (#10676, #10705, #10829)
   - Reading XML files from HTTP, HTTPS, FTP and Amazon S3, experimental (#9262, #10727)
   - Thermo .raw: streaming with constant memory, random access (OnDiscThermoRawExperiment, also in pyOpenMS) and
@@ -49,11 +166,13 @@ Major additions:
   - mzIdentML: protein groups (protein inference results) are written and read (#10969)
   - IsobaricWorkflow -quantification:quant_value sn: quantification by reporter signal-to-noise ratios (Thermo
     Orbitrap), and a per-channel reporter table (-out_tsv) (#11222)
+  - FLASHTnT and FLASHAnnotator: identify proteoforms in top-down MS2 spectra from sequence tags and a protein
+    database, and annotate the matches on the raw spectra (#11281, #11295)
 
 Major changes:
-  - ProSE: Percolator rescoring, automatic mass tolerances and m/z recalibration are on by default; chimeric
-    spectra, raw-spectrum candidate retrieval, faster searches. BREAKING: low_memory replaces snes_enabled, and
-    precursor:isotopes is removed (#10399, #10491, #10578, #10638, #10740, #10804, #10805)
+  - ProSE: on by default: Percolator rescoring, automatic mass tolerances, m/z recalibration; chimeric spectra;
+    PSM q-values are (decoys + 1) / targets by default. BREAKING: low_memory replaces snes_enabled, no precursor:isotopes
+    (#10399, #10491, #10578, #10638, #10740, #10804, #10805, #11229, #11256, #11279, #11300)
   - VerSE: a database that database:chunk_size splits into 2 to 8 parts is calibrated on the whole database, no longer on
     a sample of its proteins (except with calibration:recalibrate curve or low_memory), which can change about 1 % of the PSMs
   - QPX export: the scan column holds all numbers of a native ID (e.g. frame, scan and precursor of a timsTOF spectrum), as the
@@ -66,8 +185,8 @@ Major changes:
   - MS1LabeledWorkflow quantifies targeted by default and joins separately detected channels
     (#10783, #10802, #10988, #10997)
   - Faster: OpenDIA and OpenSwathWorkflow extraction and scoring about 6x (#10642), Biosaur2 up to 24x (#10793),
-    parsing in the core classes (#10773), mzIdentML and idXML loading, IDMerger (#10986, #10987, #11047);
-    -threads 0 uses the physical cores (#10774)
+    parsing in the core classes (#10773), mzIdentML and idXML loading, IDMerger, feature linking (#10986,
+    #10987, #11047, #11087), mzML writing (#10962); -threads 0 uses the physical cores (#10774)
   - BREAKING: every PeptideIdentification needs the ProteinIdentification run it names; the writers refuse
     identifications without it instead of dropping them (#10475)
   - The installers and the SDK include the PeptDeep models with ONNX Runtime, the licenses of every bundled
@@ -75,15 +194,26 @@ Major changes:
   - pyOpenMS: correct docstrings and API documentation, and bindings that could not be called work; PeptDeep
     predictors and imaging data. BREAKING: matplotlib only comes with the extra pyopenms[plotting]
     (#10600, #10749, #10891, #11023)
-  - The contrib (OPENMS_CONTRIB_LIBS) is gone: the dependencies come from vcpkg or the system (#10327)
+  - The contrib (OPENMS_CONTRIB_LIBS) is gone: the dependencies come from vcpkg or the system (#10327); CRoaring 4.7 or
+    newer is a new dependency (#11295)
   - Bruker timsTOF .d: the latest recalibration of a run (calibration.sqlite) is applied without the Bruker SDK, as
     the SDK does, so m/z and 1/K0 can differ from before; FileConverter -bruker:calibration_state 0 gives the
     acquisition calibration (#11044, #11088)
-  - Corrected results: FalseDiscoveryRate's conservative FDR is (D+1)/T and no FDR exceeds 1 (#10874, #10878);
-    IsobaricNormalizer keeps the reference channel's intensities instead of setting them to 1 (#11224); a reporter
-    ion counts only for its closest channel (#11137); iBAQ counts peptides of 6 to 30 amino acids by default (#10999)
+  - Corrected results: FalseDiscoveryRate's conservative FDR is (D+1)/T, no FDR exceeds 1 and FDRs per charge cover all
+    charges of a run (#10874, #10878, #11282); XFDR gives the best-scoring hits a valid FDR (#11303); iBAQ counts
+    peptides of 6 to 30 amino acids by default (#10999)
+  - Corrected isobaric quantification: TMT correction matrices are read as on the Thermo data sheets, relative to the
+    main peak (#11301); IsobaricNormalizer keeps the reference channel's intensities instead of setting them to 1
+    (#11224); a reporter ion counts only for its closest channel (#11137)
+  - FLASHDeconv: revised deconvolution and scoring, so results differ; timsTOF .d input, MS1 quantification (-quant).
+    BREAKING: FD:merging_method, FD:merging_min_ms_level and FD:merging_max_ms_level are removed (#11281)
+  - Imaging data (library and pyOpenMS): one interface for imzML and Bruker timsTOF data, in memory and on disc.
+    BREAKING: MSImagingExperiment, MSImagingGeometry and IonImage have a new API, and the spectrum meta values
+    imzml:x, imzml:y and imzml:z are now coordinate_x, coordinate_y and coordinate_z (#11268)
   - New defaults: FeatureFinderMetaboIdent -detect:peak_width 20 s instead of 60 s (#10926), FeatureLinkerUnlabeledKD
     selects its LOWESS span by cross-validation (#10996), UniPEFF maps canonical annotations onto isoforms (#10887)
+  - MGF: several charges of a spectrum ('2+ and 3+') and negative charges ('2-') are read; negative charges are written as '2-',
+    not '-2-'; FileConverter -MGF_possible_charges writes the possible charges of a spectrum of unknown charge (#11339)
 
 Removed:
   - ConsensusID, and the ConsensusIDAlgorithm classes (Average, Best, Worst, Ranks, PEPMatrix, PEPIons, Identity,
@@ -104,6 +234,17 @@ Removed:
     method crawdad, WITH_CRAWDAD) (#10937)
   - setMSData() of FeatureFinderIdentificationAlgorithm and FeatureFinderAlgorithmMetaboIdent, also in pyOpenMS: it is
     setFromMS1Data(), named after what it keeps (#10933)
+  - Epifany and BayesianProteinInferenceAlgorithm, also from pyOpenMS, with FalseDiscoveryRate::applyEstimated() and
+    applyEvaluateProteinIDs(): use ProteinInference. BREAKING: ProteomicsLFQ and MS1LabeledWorkflow -protein_inference
+    and IsobaricWorkflow -inference_method no longer accept bayesian (#11287)
+  - OnDiscImzMLExperiment (use FileHandler::openImagingExperiment()) and ImzMLFile::buildImagingGeometry(), also from
+    pyOpenMS (#11268)
+
+Known issues:
+  - As in 3.6.0, three search engines that the installers bundle from THIRDPARTY contain outdated library code: Comet
+    embeds zlib 1.2.11 and expat 2.2.9, MaRaCluster zlib 1.2.3, and Sage SQLite 3.41.2. Run these engines only on
+    files you trust.
+  - OpenDIA: the calibration fails on some SCIEX TripleTOF SWATH runs, which then give no result (#11212)
 
 
 ------------------------------------------------------------------------------------------

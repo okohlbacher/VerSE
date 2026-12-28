@@ -11,6 +11,7 @@
 
 ///////////////////////////
 #include <OpenMS/FORMAT/OPTIONS/PeakFileOptions.h>
+#include <OpenMS/KERNEL/MSSpectrum.h>
 ///////////////////////////
 
 using namespace OpenMS;
@@ -315,6 +316,32 @@ START_SECTION((skipChromatograms))
   TEST_FALSE(opts.getSkipChromatograms())
   opts.setSkipChromatograms(true);
   TEST_TRUE(opts.getSkipChromatograms())
+}
+END_SECTION
+
+START_SECTION((void setPreferCentroids(bool prefer)))
+{
+  PeakFileOptions opts;
+  TEST_FALSE(opts.getPreferCentroids())
+  opts.setPreferCentroids(true);
+  TEST_TRUE(opts.getPreferCentroids())
+}
+END_SECTION
+
+START_SECTION((void setReadPeaksIf(std::function<bool(const MSSpectrum&)> condition)))
+{
+  PeakFileOptions opts;
+  MSSpectrum spectrum;
+  spectrum.setMSLevel(2);
+  TEST_TRUE(opts.readsPeaksOf(spectrum))
+  opts.setReadPeaksIf([](const MSSpectrum& s) { return s.getMSLevel() == 1; });
+  const PeakFileOptions copy(opts);
+  TEST_FALSE(copy.readsPeaksOf(spectrum))
+  spectrum.getInstrumentSettings().setScanMode(InstrumentSettings::ScanMode::SRM);
+  TEST_TRUE(copy.readsPeaksOf(spectrum)) // (becomes a chromatogram)
+  spectrum = MSSpectrum();
+  spectrum.setMSLevel(1);
+  TEST_TRUE(copy.readsPeaksOf(spectrum))
 }
 END_SECTION
 

@@ -34,21 +34,26 @@ namespace OpenMS
     /// fragments, ten files: 4.7 to 5.3 s with the GPU, 7.3 to 8.0 s without).
     static constexpr size_t gpuMinFragments(const Size files) { return 350'000'000 / (files < 1 ? 1 : files > 8 ? 8 : files); }
 
-    /// Device memory a fragment index on the GPU leaves free, for the buffers of the batches (IndexRequest::keep_free): they
-    /// took up to 1 GiB. If a batch needs more on CUDA, the index is freed. Metal: the memory is that of the host, too.
+    /// What the plans take from the platform. (An argument, so that the tests check the plan of each platform on every one)
+    struct Platform
+    {
+      /// Whether the GPU takes its memory from that of the host (Metal): a fragment index on the device then counts as main
+      /// memory (deviceIndexMemory(), databaseParts())
+      bool gpu_shares_memory;
+      /// Device memory a fragment index on the GPU leaves free, for the buffers of the batches (IndexRequest::keep_free): they
+      /// took up to 1 GiB. If a batch needs more on CUDA, the index is freed. Metal: the memory is that of the host, too.
+      size_t gpu_index_keep_free;
+      size_t gpu_peptide_bytes; ///< main memory of a peptide in a search without fragments on the host (indexMemory())
+    };
+    static constexpr Platform ON_MAC {true, size_t(8) << 30, 48};
+    static constexpr Platform ELSEWHERE {false, size_t(2) << 30, 40};
 #ifdef __APPLE__
-    static constexpr size_t GPU_INDEX_KEEP_FREE = size_t(8) << 30;
+    static constexpr Platform HERE = ON_MAC;
 #else
-    static constexpr size_t GPU_INDEX_KEEP_FREE = size_t(2) << 30;
+    static constexpr Platform HERE = ELSEWHERE;
 #endif
-
-    /// Whether the GPU takes its memory from that of the host (Metal): a fragment index on the device then counts as main
-    /// memory (deviceIndexMemory(), databaseParts())
-#ifdef __APPLE__
-    static constexpr bool GPU_SHARES_MEMORY = true;
-#else
-    static constexpr bool GPU_SHARES_MEMORY = false;
-#endif
+    static constexpr size_t GPU_INDEX_KEEP_FREE = HERE.gpu_index_keep_free;
+    static constexpr bool GPU_SHARES_MEMORY = HERE.gpu_shares_memory;
 
     /// A part of a database is searched about this many times as fast per peptide with its fragment index on the device as
     /// without (Mac Studio, one Astral file against an ocean metagenome: 211 s for each of four parts without it, 13 s for
@@ -77,6 +82,7 @@ namespace OpenMS
     /// Metal: whether the GPU builds the fragment index of the GPU search, else the CPU (whose build scales with the
     /// performance cores: faster than the GPU's with more than 16). CUDA: always the GPU.
     static bool indexOnGPU();
+    static constexpr bool indexOnGPU(int performance_cores) { return performance_cores <= 16; }
 
     /// The OpenMP threads that feed the GPU for one of the files, of the @p threads of its search: the loops of a batch are short
     static int feederThreads(int threads);
@@ -108,14 +114,47 @@ namespace OpenMS
     /// The memory that the spectra of the @p most largest of @p files take at most, from the sizes of the files
     static size_t spectraBound(const std::vector<std::string>& files, Size most);
 
+    /// The memory that the spectra of each of @p files take, from the spectra @p first of the first one and the sizes of the files (inputBytes(); as
+    /// the first one where a size is unknown): an mzPeak file is about 5 times smaller than the mzML file; at least half the size as mzML, should
+    /// the first file have few MS2 spectra
+    static std::vector<size_t> estimateSpectra(const std::vector<std::string>& files, const MSExperiment& first);
+
     /// How many files with @p spectra bytes of spectra each fit into the memory available now less the reserve(), with one of them loaded: at least
     /// one, 0 if either is unknown. A file takes about twice its spectra, three times during its search (measured with 40 GiB).
+    /// The queries and windows for a GPU are not counted: they are made for 2,048 spectra at a time (500 peaks, charges up to 5: 20 MB).
     /// @p index: the memory that an index still to be built will take; @p loaded: the spectra (bytes) of other files that are in memory
     /// already, which count as well
     static Size filesInMemory(size_t spectra, size_t index = 0, size_t loaded = 0);
 
+    /**
+      @brief Whether the files of a search in parts leave room for the peptides of all parts, from which the indices are built again:
+      if this saves more time than the further groups of files cost
+
+      Built from its kept peptides, an index takes 0.47 (on the device; 0.30 of the CPU time) and 0.77 (on the host) of the time of
+      its first build (HLA database, unspecific digest). A further group of files costs up to a third of a build of each part besides (90 HLA
+      files, 8 parts, 12 cores with a GeForce RTX 5070). With six files on Metal, five groups that kept the peptides took 36 s, two that did
+      not 24 s (medians of five runs). More memory never gives them up again, unless it holds all files in one group without them.
+
+      @param[in] peptides The bytes of the peptides of all parts
+      @param[in] file The bytes that a file takes on average
+      @param[in] files The number of files
+      @param[in] room The memory left for the files of a group and the peptides
+      @param[in] parts The number of parts
+      @param[in] calibrated Each group of files takes the index of each part but one twice, first for the calibration
+      @param[in] on_gpu The device searches the parts, and builds their fragment indices
+    */
+    static bool peptidesKept(size_t peptides, size_t file, Size files, size_t room, Size parts, bool calibrated, bool on_gpu);
+
     /// The memory that this process may still allocate, in bytes (0 if unknown)
     static size_t availableMemory();
+
+    /// Asked before memory is filled with @p what, which takes at least @p bytes: a warning if that is more than is left, as the system may
+    /// end the process without a message. An exception if it cannot fit: under the limit of a cgroup (container, batch job) or a SLURM job,
+    /// if it is more than what is left and all that this process has taken together (part of which may be free to be used again). The free
+    /// memory of the machine is no such limit (the system swaps or compresses). The memory that a SLURM job asked for is one, although not every
+    /// cluster enforces it. Up to 256 MiB too much pass, as what is left is not known better than that. @p advice: a sentence, what to do.
+    /// @exception Exception::InvalidParameter with a message that names the memory
+    static void requireMemory(size_t bytes, const std::string& what, const std::string& advice);
 
     /// The size of a database search, estimated by FragmentIndex::estimateSize()
     struct SearchSize
@@ -123,6 +162,7 @@ namespace OpenMS
       size_t peptides = 0;  ///< peptidoforms
       size_t fragments = 0; ///< their fragments
       size_t residues = 0;
+      double candidates = 0.0; ///< the peptidoforms in the precursor windows of the spectra given (one in n windows counts n times); 0 without
     };
 
     /// With more parts than this for the GPU, the whole database is searched on the CPU if the main memory holds its index
@@ -133,20 +173,46 @@ namespace OpenMS
     /// pays, by the number of files: VerSEAlgorithm::chooseChunkSize_())
     static constexpr Size GPU_MAX_INDEXED_PARTS = 16;
 
+    /**
+      @name When the whole database is searched in another way instead of in parts (VerSEAlgorithm::chooseChunkSize_())
+
+      Estimated from the peptidoforms, which are indexed once whatever is searched, and the candidates of all files (SearchSize). The
+      constants are of closed, unspecific searches of HLA class II runs (8 to 25 residues; a spectrum has 1 candidate per 8,000 peptidoforms).
+    */
+    //@{
+    /// Without a GPU and without enzyme specificity: whether an index of the peptide masses (parameter low_memory), which generates the
+    /// fragments of each candidate at every query, is clearly faster than the fragment indices of all parts: with fewer candidates than
+    /// LOW_MEMORY_CANDIDATES per peptidoform, or, if the search is @p calibrated and so indexes the parts twice, LOW_MEMORY_CANDIDATES_CALIBRATED.
+    ///
+    /// Measured on servers with 64 GiB (human proteins, one to three files): with 1.6, 3.4 and 5.5 candidates per peptidoform it took 0.52, 0.93 and
+    /// 1.35 times as long as the parts on 12 cores, 0.40, 0.63 and 0.88 times on 64; with a calibration 0.38, 0.69 and 1.01, or 0.29, 0.47 and 0.68
+    /// times. Other files with 3.0 to 3.7 took 1.03 to 1.15 times as long on 12 cores without a calibration, 0.75 to 0.82 on 64. With three
+    /// phosphorylations, whose combinations are tried for each candidate, 0.6, 2.0 and 3.7: 0.24, 0.67 and 1.67 (32 cores); 2.3: 1.28 (12 cores).
+    static bool lowMemoryPays(const SearchSize& size, bool calibrated);
+    static constexpr double LOW_MEMORY_CANDIDATES = 2.0;
+    static constexpr double LOW_MEMORY_CANDIDATES_CALIBRATED = 3.5; // (MSVC: a declaration of its own in an exported class)
+    //@}
+
     /// Main memory of the index of a search: measured as 48 bytes per peptide and 8 per fragment, and up to half a byte per
     /// fragment for the bucket directories of the query; with the closed search on the GPU, which leaves the fragments out,
     /// 22 to 39 bytes per peptide (Metal: and the 16 of the device's copy)
-    static size_t indexMemory(const SearchSize& size, bool without_fragments);
+    static size_t indexMemory(const SearchSize& size, bool without_fragments, const Platform& platform = HERE);
 
     /// Memory of the fragment index on the device of a closed search on the GPU: 4 bytes per fragment and 16 per peptide for
     /// the starts of its bins (measured on Metal: 87.37 GiB for 20.29e9 fragments of 0.81e9 peptides)
     static size_t deviceIndexMemory(const SearchSize& size);
 
+    /// The same with what the build of the index on a device with memory of its own (CUDA) takes besides: two buffers for the records (16 bytes) of
+    /// up to 2^25 peptides each. The starts of the bins take 7.8 of the 16 bytes per peptide of deviceIndexMemory() (measured): from 134
+    /// million peptides on, the buffers fit into the rest. And the residues, of which a part of a large tryptic database has many.
+    static size_t deviceIndexBuildMemory(const SearchSize& size);
+
     /**
       @brief The fewest parts of a database whose indices fit, one at a time, into the memory
 
-      @param[in] largest_part The size of the search of the largest of n parts (n = 1: of the whole database). A part can be larger than
-                 the n-th part of the whole, as proteins of different parts share peptides. Called only for an n that fits if they do not.
+      @param[in] largest_part The size of the search of the largest of n parts (n = 1: of the whole database), estimated: 10 % are added to that
+                 of a part, n % if they are 11 to 50 parts, 50 % if they are more (but 10 % of 256, the most). A part can be larger than the n-th part of the whole, as proteins of
+                 different parts share peptides. Called only for an n that fits if they do not.
       @param[in] memory_whole Main memory left for the index of the whole database
       @param[in] memory_parts The same for a part (less with several files: the spectra of all of them, which are searched in groups if they do not fit)
       @param[in] without_fragments Whether the search on the GPU leaves the fragments out (a closed search)
@@ -163,10 +229,11 @@ namespace OpenMS
       @param[in] fits_gpu_index If set: whether the GPU holds the fragment index of a search of this size next to its peptides. The
                  parts are then the fewest with such an index, if they are at most GPU_MAX_INDEXED_PARTS (or, with
                  @p gpu_index_in_memory, GPU_INDEX_GAIN times those without it).
+      @param[in] platform The platform that searches
       @return 1: the whole database at once; 0: no number of parts up to 256 fits
     */
     static Size databaseParts(const std::function<SearchSize(Size)>& largest_part, size_t memory_whole, size_t memory_parts, bool without_fragments,
                               const std::function<bool(const SearchSize&)>& fits_gpu, bool gpu_only = false, bool gpu_index_in_memory = false,
-                              size_t reserve = 0, const std::function<bool(const SearchSize&)>& fits_gpu_index = {});
+                              size_t reserve = 0, const std::function<bool(const SearchSize&)>& fits_gpu_index = {}, const Platform& platform = HERE);
   };
 }

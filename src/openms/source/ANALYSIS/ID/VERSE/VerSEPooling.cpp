@@ -22,6 +22,7 @@
 #include <OpenMS/PROCESSING/ID/IDFilter.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -183,14 +184,20 @@ namespace OpenMS
   // static
   std::vector<Size> VerSEAlgorithm::transferSample_(const PeptideIdentificationList& ids, Size max_psms, Size hits_per_spectrum)
   {
-    // place in the draw: FNV-1a of the spectrum reference, retention time and precursor m/z, mixed (splitmix64)
-    const auto priority = [](const PeptideIdentification& id)
+    // Place in the draw: FNV-1a of the spectrum reference, retention time and precursor m/z, mixed (splitmix64).
+    // mzPeak holds minutes: the seconds of an mzML file come back as from_minutes(seconds), which can differ in the last bit
+    // (the times of an mzML file in minutes do not change). So for both formats: the time in seconds with at most 6 decimals
+    // that comes back alike, i.e. that of the mzML file, or if there is none, the time that comes back.
+    const auto from_minutes = [](const double seconds) { return 60.0 * (seconds / 60.0); };
+    const auto priority = [&from_minutes](const PeptideIdentification& id)
     {
       std::uint64_t h = 1469598103934665603ULL;
       const auto add = [&h](const unsigned char* p, Size n) { for (Size k = 0; k < n; ++k) { h ^= p[k]; h *= 1099511628211ULL; } };
       const std::string& ref = id.getSpectrumReference();
       add(reinterpret_cast<const unsigned char*>(ref.data()), ref.size());
-      const double rt = id.getRT(), mz = id.getMZ();
+      double rt = std::floor(id.getRT() * 1e6 + 0.5) / 1e6;
+      if (from_minutes(rt) != from_minutes(id.getRT())) { rt = from_minutes(id.getRT()); }
+      const double mz = id.getMZ();
       std::uint64_t bits;
       std::memcpy(&bits, &rt, sizeof bits);
       add(reinterpret_cast<const unsigned char*>(&bits), sizeof bits);
@@ -304,7 +311,7 @@ namespace OpenMS
           id.setScoreType(svm_score);
           id.setHigherScoreBetter(true);
         }
-        if (!ids.empty()) { tdcQValues_(ids, true); }
+        if (!ids.empty()) { tdcQValues_(ids); }
       }
       for (PeptideIdentification& id : ids)
       {
@@ -339,8 +346,12 @@ namespace OpenMS
       }
       pf.inference_only_peptide_ids = PeptideIdentificationList();
       bool filtered = false;
+      pf.stats.lowest_psm_q_value = -1.0;
+      pf.stats.psm_fdr_targets = 0;
+      pf.stats.psm_fdr_charge_groups = false; // (one competition of the file)
       if (fdr_psm_ > 0.0)
       {
+        recordPsmFdrInput_(ids, pf.stats);
         if (fdr_protein_ > 0.0) { collectInferenceOnlyPsms_(ids, fdr_psm_, pf.inference_only_peptide_ids); }
         IDFilter::filterHitsByScore(ids, fdr_psm_);
         filtered = true;
@@ -431,13 +442,14 @@ namespace OpenMS
       // 'id_merge_index' keeps the spectra of the training files apart (spectrum file numbers).
       // At most percolator:max_train_psms / (the input files) PSMs of each file (Percolator's rows: the hits it rescores),
       // reproducible random whole spectra (transferSample_(): a file rescored on its own kept only these, unless
-      // setKeepPreFdrPsms(), see applyPsmFDR_())
+      // setKeepPreFdrPsms(), see applyPsmFDR_()), and of these at most max_transfer_train_psms_ / (the files that train)
       // The samples of the files are taken on the OpenMP threads, one file per thread at a time, then moved together in
       // file order (serial, it took about a second per group with pooled files). They are moved out of the files' copies,
       // which finish() releases anyway, and copied only if these are to be returned (setKeepPreFdrPsms()). The training
       // PSMs are not destroyed here but handed to the result (MultiFileSearchResult::rescoring_training).
       PeptideIdentificationList training;
       Size available = 0;
+      const Size share = std::max(Size(1), max_transfer_train_psms_ / own.size());
       {
         std::vector<PeptideIdentificationList> parts(own.size());
         std::vector<Size> part_available(own.size(), 0);
@@ -458,6 +470,13 @@ namespace OpenMS
               copy.setMetaValue(Constants::UserParam::ID_MERGE_INDEX, static_cast<int>(i));
             }
             cut_to_rescored(parts[k]);
+            Size kept = 0; // (drawn from the sample above, so that the model is the same with setKeepPreFdrPsms())
+            for (Size r : transferSample_(parts[k], share, rescored_hits))
+            {
+              if (r != kept) { parts[k][kept] = std::move(parts[k][r]); }
+              ++kept;
+            }
+            parts[k].resize(kept);
           }
           catch (...) { errors[k] = std::current_exception(); }
         }
@@ -482,14 +501,14 @@ namespace OpenMS
                       << " files it rescored on their own";
       if (training_psms < available)
       {
-        OPENMS_LOG_INFO << " (sampled from " << available << ": at most " << transferQuota_() << " of each file, "
-                        << "Search:percolator:max_train_psms " << max_train_psms_ << " / " << pool_files_ << " input files)";
+        OPENMS_LOG_INFO << " (sampled from " << available << ": at most " << std::min(share, transferQuota_()) << " of each file)";
       }
       OPENMS_LOG_INFO << "." << std::endl;
       try
       {
         Percolator perc;
         perc.setParameters(pp);
+        dropDecoyTwins_(training); // as in rescoreWithPercolator_()
         RescoreInput training_rows; // for the scoring below, which then does not build them again
         const PercolatorModel model = perc.trainPSMs(training, feature_set, enzyme, min_charge, max_charge, &training_rows);
         const std::string transferred = "its PSMs are scored with a model trained on the PSMs of the "
@@ -515,6 +534,7 @@ namespace OpenMS
         // the best hit of each spectrum by the SVM score (the q-values of the training PSMs at a score have plateaus,
         // which would leave ties to the search engine's order); target-decoy competition follows in adopt()
         cut_to_rescored(ids);
+        dropDecoyTwins_(ids);
         perc.scorePSMs(ids, model, training, feature_set, enzyme, min_charge, max_charge, "svm", &training_rows);
         IDFilter::keepNBestHits(ids, 1);
         std::vector<PeptideIdentificationList> parts(mfres.per_file.size());

@@ -14,9 +14,12 @@
 #include <OpenMS/SYSTEM/SysInfo.h>
 #include <OpenMS/FORMAT/MzMLFile.h>
 #include <algorithm>
+#include <fstream>
 #include <future>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <thread>
 #include <vector>
 #ifdef _OPENMP
@@ -123,8 +126,23 @@ START_SECTION(static bool getAvailableMemory(size_t& available_kb, std::string& 
   TEST_EQUAL(SysInfo::getAvailableMemory(available, source), true)
   TEST_EQUAL(available, 0)
   TEST_EQUAL(source.empty(), false)
-  if (before == nullptr) { unsetenv("SLURM_MEM_PER_NODE"); }
-  else { setenv("SLURM_MEM_PER_NODE", saved.c_str(), 1); }
+  // a request per CPU: times the CPUs of the job on this node, less what this process holds; that of the node comes first
+  std::map<std::string, std::string> outside;
+  for (const char* name : {"SLURM_MEM_PER_CPU", "SLURM_CPUS_ON_NODE"}) { if (const char* value = std::getenv(name)) { outside[name] = value; } }
+  size_t used_kb = 0;
+  SysInfo::getProcessMemoryConsumption(used_kb);
+  setenv("SLURM_MEM_PER_CPU", std::to_string(used_kb / 1024 / 4 + 64).c_str(), 1); // (256 MB more)
+  setenv("SLURM_CPUS_ON_NODE", "4", 1);
+  TEST_EQUAL(SysInfo::getAvailableMemory(available, source), true)
+  TEST_EQUAL(available, 0)
+  TEST_EQUAL(source, "SLURM_MEM_PER_NODE")
+  unsetenv("SLURM_MEM_PER_NODE");
+  TEST_EQUAL(SysInfo::getAvailableMemory(available, source), true)
+  TEST_EQUAL(available > 200 * 1024 && available < 300 * 1024, true)
+  TEST_EQUAL(source, "SLURM_MEM_PER_CPU x SLURM_CPUS_ON_NODE")
+  for (const char* name : {"SLURM_MEM_PER_CPU", "SLURM_CPUS_ON_NODE"}) { unsetenv(name); }
+  for (const auto& [name, value] : outside) { setenv(name.c_str(), value.c_str(), 1); }
+  if (before != nullptr) { setenv("SLURM_MEM_PER_NODE", saved.c_str(), 1); }
 #endif
 }
 END_SECTION
@@ -193,6 +211,22 @@ START_SECTION(static bool ompThreadCountIsGlobal())
   #endif
 #else
   TEST_EQUAL(global, false)
+#endif
+}
+END_SECTION
+
+START_SECTION(static bool ompRuntimeIsLLVM())
+{
+#if defined(KMP_VERSION_MAJOR) // (defined by libomp's omp.h)
+  TEST_TRUE(SysInfo::ompRuntimeIsLLVM())
+#elif defined(_OPENMP) && defined(__linux__)
+  // compiled for libgomp: true only if libomp is loaded (in its place)
+  std::ifstream maps("/proc/self/maps");
+  const std::string loaded((std::istreambuf_iterator<char>(maps)), std::istreambuf_iterator<char>());
+  TEST_FALSE(loaded.empty())
+  TEST_EQUAL(SysInfo::ompRuntimeIsLLVM(), loaded.find("/libomp.so") != std::string::npos || loaded.find("/libiomp5.so") != std::string::npos)
+#else
+  TEST_FALSE(SysInfo::ompRuntimeIsLLVM())
 #endif
 }
 END_SECTION

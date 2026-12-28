@@ -615,7 +615,7 @@ TronPairGroup::State* tronGroupX(TronPairGroup* group, const TronKernels::Ops& o
       rows += r1 - r0;
     }
     lock.lock();
-    g->finite = g->finite && finite;
+    if (!finite) g->finite = false;  // (a solve that built no row writes nothing: others may read it by now)
     g->builtRows += rows;
     if (g->builtRows == mp) {
       g->build = State::kBuilt;

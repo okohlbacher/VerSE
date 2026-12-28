@@ -174,10 +174,15 @@ public:
   /// archive without a metadata table.  (OpenMS change)
   const std::shared_ptr<const MetadataMap>& metadata_map() const { return md_map_; }
 
+  /// Fetch the centroids of a profile spectrum that is stored with both.
+  /// (OpenMS change)
+  void prefer_peaks(bool prefer) { prefer_peaks_ = prefer; }
+
 private:
   // Internal data access.
   std::shared_ptr<Data::Signals> data_;
   std::shared_ptr<Data::Signals> peaks_; // centroid-only file (optional)
+  bool prefer_peaks_ = false;            // see prefer_peaks()
   std::shared_ptr<Metadata::Table> meta_;
 
   // TOF -> m/z calibration, passed to each Spectrum (ims-compact layout only).

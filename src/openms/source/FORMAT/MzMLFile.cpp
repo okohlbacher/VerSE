@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <fstream>
 #include <exception>
+#include <optional>
 #include <sstream>
 
 #ifdef _OPENMP
@@ -145,7 +146,7 @@ namespace OpenMS
     startProgress(0, parts.size(), "loading mzML");
     #pragma omp parallel num_threads(std::min<int>(threads, static_cast<int>(parts.size())))
     {
-      std::ifstream part_in(to_path(filename), std::ios::binary);
+      std::optional<std::ifstream> part_in; // (opened in the loop, where an exception is caught: it allocates)
       // One buffer per thread, reused across chunks: freeing large buffers in a process with many threads
       // costs a TLB shootdown on every core, which dominated with several concurrent loads.
       std::string buffer;
@@ -154,15 +155,16 @@ namespace OpenMS
       {
         try
         {
+          if (!part_in) part_in.emplace(to_path(filename), std::ios::binary);
           buffer.assign(header);
           if (static_cast<Size>(p) < chunks)
           {
-            appendRange(part_in, bounds[p], bounds[p + 1], buffer);
+            appendRange(*part_in, bounds[p], bounds[p + 1], buffer);
             buffer += closing;
           }
           else
           {
-            appendRange(part_in, spectra_end, index_offset, buffer);
+            appendRange(*part_in, spectra_end, index_offset, buffer);
             if (wrapped) buffer += "</indexedmzML>";
           }
           MzMLFile part_file;
@@ -436,6 +438,7 @@ namespace OpenMS
     struct Restore { PeakFileOptions& options; const PeakFileOptions saved; ~Restore() { options = saved; } } restore{options_, options_};
     options_.setFillData(true); // we want the data as well (to allow estimation from data if metadata is missing)
     options_.setSkipPeaksMSLevels({});
+    options_.setReadPeaksIf({});
     std::map<UInt, SpecInfo> ret;
     Size first_n_spectra_only_remaining = first_n_spectra_only;
     auto f = [&ret, &first_n_spectra_only_remaining](const MSSpectrum& s)

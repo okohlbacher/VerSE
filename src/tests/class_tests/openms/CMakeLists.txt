@@ -16,8 +16,15 @@ set (CONFIGURED_TEST_CONFIG_H "${PROJECT_BINARY_DIR}/include/OpenMS/test_config.
 configure_file(${PROJECT_SOURCE_DIR}/include/OpenMS/test_config.h.in ${CONFIGURED_TEST_CONFIG_H})
 
 #------------------------------------------------------------------------------
+# What the sources of the devices repeat, for a test
+include(device_sources.cmake)
+
+#------------------------------------------------------------------------------
 # get the test executables
 include(executables.cmake)
+if(ENABLE_VERSE_GPU_TESTS)
+  list(APPEND TEST_executables FragmentIndex_gpu_test FragmentIndex_gpu_faults_test VerSESearch_gpu_test)
+endif()
 
 #------------------------------------------------------------------------------
 # scan this project's include dir for API docs, so TestFileValidation.h's
@@ -97,10 +104,63 @@ endforeach()
 if (MSVC)
   target_link_options(FragmentIndex_test PRIVATE "/STACK:8388608")
   target_link_options(VerSEAlgorithm_test PRIVATE "/STACK:8388608")
+  foreach(_test FragmentIndex_build_test FragmentIndexLimits_test FragmentIndexQuery_test VerSEAlgorithm_threads_test VerSECalibration_test
+                VerSEErrors_test VerSEKernels_test VerSELoading_test VerSEOutput_test VerSEParts_test VerSEPreparation_test VerSEProteins_test VerSERescoring_test
+                VerSEScoring_test VerSESearchMatrix_test) # (several searches each)
+    target_link_options(${_test} PRIVATE "/STACK:8388608")
+  endforeach()
+  if(ENABLE_VERSE_GPU_TESTS)
+    target_link_options(FragmentIndex_gpu_test PRIVATE "/STACK:8388608")
+    target_link_options(FragmentIndex_gpu_faults_test PRIVATE "/STACK:8388608")
+    target_link_options(VerSESearch_gpu_test PRIVATE "/STACK:8388608")
+  endif()
+endif()
+
+# These run searches or build an index with more than two threads. A search that hangs ends at the time-out
+set_tests_properties(FragmentIndex_build_test FragmentIndexLimits_test FragmentIndexQuery_test VerSEAlgorithm_threads_test VerSECalibration_test
+  VerSEErrors_test VerSEKernels_test VerSELoading_test VerSEPreparation_test VerSERescoring_test VerSEScoring_test VerSESearchMatrix_test
+  PROPERTIES PROCESSORS 4 ENVIRONMENT "OMP_WAIT_POLICY=passive" TIMEOUT 600)
+
+# VerSE gives the same results on every platform only if no compiler fuses a multiplication and an addition: the options of this build,
+# with those of all files (not MSVC, which has no such option)
+set(_options)
+function(_options_of name target)
+  get_target_property(options ${target} COMPILE_OPTIONS)
+  list(JOIN options " " options)
+  set(_options ${_options} "-D${name}=${options} ${ARGN}" PARENT_SCOPE)
+endfunction()
+if(NOT MSVC)
+  _options_of(CXX_OPTIONS OpenMS ${CMAKE_CXX_FLAGS})
+endif()
+if(TARGET OpenMS_GPU AND WITH_CUDA)
+  _options_of(CUDA_OPTIONS OpenMS_GPU ${CMAKE_CUDA_FLAGS})
+elseif(TARGET OpenMS_GPU)
+  _options_of(METAL_OPTIONS OpenMS_GPU ${CMAKE_OBJCXX_FLAGS})
+endif()
+add_test(NAME VerSE_float_flags COMMAND ${CMAKE_COMMAND} ${_options} -P "${OPENMS_HOST_DIRECTORY}/src/tests/verse/check_float_flags.cmake")
+
+# The tests that search on a GPU (src/tests/CMakeLists.txt): one after the other, as each may take the memory of the device
+if(ENABLE_VERSE_GPU_TESTS)
+  target_compile_definitions(VerSEAlgorithm_test PRIVATE VERSE_GPU_TESTS=1) # (its device parts fail without a device)
+  target_compile_definitions(VerSEKernels_test PRIVATE VERSE_GPU_TESTS=1)
+  target_compile_definitions(VerSEParts_test PRIVATE VERSE_GPU_TESTS=1)
+  if(WITH_CUDA)
+    target_compile_definitions(FragmentIndex_gpu_test PRIVATE WITH_CUDA=1)
+    target_compile_definitions(FragmentIndex_gpu_faults_test PRIVATE WITH_CUDA=1)
+  endif()
+  set_tests_properties(FragmentIndex_gpu_test FragmentIndex_gpu_faults_test VerSEAlgorithm_test VerSEKernels_test VerSEParts_test VerSESearch_gpu_test
+    PROPERTIES LABELS verse-gpu RESOURCE_LOCK verse_gpu PROCESSORS 4
+    ENVIRONMENT "OMP_WAIT_POLICY=passive")
 endif()
 
 # StopWatch_test needs to be run alone to avoid timing errors
 set_tests_properties(StopWatch_test PROPERTIES RUN_SERIAL 1)
+
+# VerSEAlgorithm_test plans searches with a memory limit just above what the process holds. On macOS that contains the large blocks that are
+# freed (2 of 2.4 GiB there), which the system takes back when it likes: the limit then leaves room for more than the test expects.
+if (APPLE)
+  set_property(TEST VerSEAlgorithm_test APPEND PROPERTY ENVIRONMENT "MallocLargeCache=0")
+endif()
 
 # PipEchoAlgorithm_realistic_test synthesises ~10k features across 3 runs and
 # drives the LIBSVM-based MBR FDR path over many rounds. It is slow (seconds to

@@ -1,0 +1,69 @@
+file	function	number	row_or_reason	note
+src/topp/VerSE.cpp	VerSE::buildQPXRunFiles_::[lambda]	1	T-PAIR-15	
+src/topp/VerSE.cpp	VerSE::main_::[lambda]	6	T-PAIR-02 T-PAIR-03 T-PAIR-06 T-PAIR-15 R-OUT-01 R-ERR-03	the vocabulary loaded by a thread, QPX files written in the background, a failed input with -qpx_extended
+src/openms/source/ANALYSIS/ID/VERSE/VerSEHits.cpp	VerSEAlgorithm::postProcessHits_::[lambda]	1	T-PAIR-03 E-THR-01	the order of the identifications after a search with several threads
+src/openms/source/ANALYSIS/ID/VERSE/VerSEImpl.h	BackgroundConsumer::takeBackThreadsIfDone	1	U-THREAD-02	
+src/openms/source/ANALYSIS/ID/VERSE/VerSEImpl.h	BackgroundConsumer::start::[lambda]	1	U-THREAD-02	
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	HostFragments::residueSlots	1	K-FRAG-08	the index of the device built on the CPU, as the next seven
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	HostFragments::applySlots	1	K-FRAG-08	
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	HostFragments::lookUp	1	K-FRAG-08	
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	HostFragments::slotFragments	1	K-FRAG-08	
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	HostFragments::decodedFragments	1	K-FRAG-08	
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	HostFragments::decodedFragments::[lambda]	2	K-FRAG-08	
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	HostFragments::indexedFragments	1	K-FRAG-08	
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	PeptideCounter::Impl::buildIndex::[lambda]	5	K-FRAG-08	
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	PeptideCounter::Impl::buildIndexOnGpu::[lambda]	2	K-INDEX-09	stop and time-out of the build on the GPU
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	PeptideCounter::Impl::prefaultRange	1	K-INDEX-12	
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	PeptideCounter::Impl::releaseIndex	1	K-INDEX-12	
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	PeptideCounter::Impl::giveUpIndex	1	K-INDEX-11 K-INDEX-12	
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	Buffer::release	1	K-INDEX-12	
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	copyIn [block]	1	K-HOST-24	the copy of a large buffer by several threads
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	FragmentCounter::numDevices	1	other platform	of the search on several CUDA devices; Metal has one
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	FragmentCounter::keepIfIdle	1	other platform	of the search on several CUDA devices; Metal has one
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	describe	1	driver	the text of an error that only the Metal driver reports
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::buildImpl_::PackedBinWriter::emplace_back	1	U-DIGEST-11	
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::buildImpl_::[lambda]	1	U-INDEX-04	
+src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h	FragmentIndex::Flag_::Flag_	1	trivial	copies a flag
+src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h	FragmentIndex::Flag_::operator=	1	trivial	copies a flag
+src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h	FragmentIndex::GPUMemoryTaken::GPUMemoryTaken	1	R-GPU-01	this and the lines below: only with a device
+src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h	FragmentIndex::hostBegun	1	C-SEARCH-10	
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::Shared::Shared	1	C-SEARCH-10	
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::Shared::block	1	C-SEARCH-10	
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::Shared::claim	1	C-SEARCH-10	
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::Shared::cores	1	C-SEARCH-10	
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::indexFragmentsOnHost	1	U-INDEX-10 C-SEARCH-10	
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::buildHostIndex_	1	U-INDEX-10 C-SEARCH-10	
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::buildHostIndex_::Unfinished::~Unfinished	1	U-INDEX-10	
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::buildHostIndex_::[lambda]	4	U-INDEX-10 C-SEARCH-10	
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::buildHostIndex_::[lambda] [OpenMP region]	1	U-INDEX-10 C-SEARCH-10	
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::hostBuildEnded_	1	trivial	empty without a back end
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::releaseGPUs	1	trivial	empty without a back end
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::setUpDeviceInBuild_	1	trivial	empty without a back end
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	ZeroedAllocator::operator==	1	trivial	every allocator of this kind is the same
+src/openms/source/ANALYSIS/ID/GPU/DevicePlan.h	GPU::MetalPlan::builder	1	R-PLAN-12	
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounter.h	GPU::logMessage	1	K-INDEX-08	what a device recovers from
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterCommon.h	GPU::gib	1	K-INDEX-07	
+src/openms/source/ANALYSIS/ID/VERSE/VerSEAlgorithm.cpp	VerSEAlgorithm::search::[lambda]	1	E-THR-01	the spectra of one mzML file read beside the build of the index
+src/openms/source/ANALYSIS/ID/VERSE/VerSEAlgorithm.cpp	VerSEAlgorithm::searchWithPlannedParts_::[lambda]	2	C-SEARCH-10 R-PLAN-21	the cores beside the device, and the peptides kept with many files
+src/openms/source/ANALYSIS/ID/VERSE/VerSEAlgorithm.cpp	VerSEAlgorithm::searchWithPlannedParts_::[lambda]::[lambda]	3	C-SEARCH-10 K-HOST-20 R-PLAN-21	
+src/openms/source/ANALYSIS/ID/VERSE/VerSEAlgorithm.cpp	VerSEAlgorithm::searchWithPlannedParts_::[lambda]::[lambda]::[lambda]	2	C-SEARCH-10	
+src/openms/source/ANALYSIS/ID/VERSE/VerSEImpl.h	VerSEAlgorithmHelpers::ActiveLoop::share	1	C-SEARCH-11 U-MULTI-07	
+src/openms/source/ANALYSIS/ID/VERSE/VerSEImpl.h	VerSEAlgorithmHelpers::ActiveLoop::team	1	C-SEARCH-11 U-MULTI-07	
+src/openms/source/ANALYSIS/ID/VERSE/VerSEImpl.h	VerSEAlgorithmHelpers::feederThread	1	C-SEARCH-08	
+src/openms/source/ANALYSIS/ID/VERSE/VerSEImpl.h	VerSEAlgorithmHelpers::feederThread::[lambda]	1	C-SEARCH-08	
+src/openms/source/ANALYSIS/ID/VERSE/VerSEImpl.h	VerSEAlgorithmHelpers::releaseDatabase::[lambda]	1	size	from one million proteins on
+src/openms/source/ANALYSIS/ID/VERSE/VerSEParts.cpp	VerSEAlgorithm::DatabaseParts_::calibratesOnParts	1	R-PLAN-21	the peptides kept with many files
+src/openms/source/ANALYSIS/ID/VERSE/VerSEParts.cpp	VerSEAlgorithm::DatabaseParts_::makePeptides_	1	R-PLAN-21	the peptides of the next part made next to the search of a part, as the next two: only with a device (VerSEAlgorithm_test, made_ahead)
+src/openms/source/ANALYSIS/ID/VERSE/VerSEParts.cpp	VerSEAlgorithm::DatabaseParts_::makePeptides_::[lambda]	2	R-PLAN-21	
+src/openms/source/ANALYSIS/ID/VERSE/VerSEParts.cpp	VerSEAlgorithm::DatabaseParts_::indexPart_::[lambda]::[lambda]	1	R-PLAN-21	
+src/openms/source/ANALYSIS/ID/VERSE/VerSEReport.cpp	VerSEAlgorithm::runCalibrationPass_ [OpenMP region]	1	C-SEARCH-08	
+src/openms/source/ANALYSIS/ID/VERSE/VerSEReport.cpp	VerSEAlgorithm::runCalibrationPass_::[lambda]	1	C-SEARCH-08	
+src/openms/source/ANALYSIS/ID/VERSE/VerSEResources.cpp	VerSEResources::indexOnGPU	1	R-PLAN-12	
+src/openms/source/ANALYSIS/ID/VERSE/VerSEScoring.cpp	VerSEAlgorithm::scoreSpectraAgainstIndex_::[lambda]	8	C-SEARCH-09 C-SEARCH-10 K-SCORE-01	
+src/openms/source/ANALYSIS/ID/VERSE/VerSEScoring.cpp	VerSEAlgorithm::scoreSpectraAgainstIndex_::[lambda] [OpenMP region]	1	C-SEARCH-10	
+src/openms/source/ANALYSIS/ID/VERSE/VerSEScoring.cpp	VerSEAlgorithm::scoreSpectraAgainstIndex_::[lambda]::[lambda]	3	C-SEARCH-10	
+src/topp/VerSE.cpp	VerSE::getDocumentationURL	1	trivial	
+src/topp/VerSE.cpp	memoryHelper	1	T-CLI-10 R-INT-02	the fast exit, which the sanitizers and the coverage switch off, as the next three
+src/topp/VerSE.cpp	rawSyscall	1	T-CLI-10 R-INT-02	
+src/topp/VerSE.cpp	tracedOrFiltered	1	T-CLI-10 R-INT-02	
+src/topp/VerSE.cpp	underValgrind	1	T-CLI-10 R-INT-02	

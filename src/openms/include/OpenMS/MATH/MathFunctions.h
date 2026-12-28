@@ -489,6 +489,9 @@ namespace Math
     /// The same shuffle for strings (e.g. decoy sequences), defined out of line so that drawing the index is inlined
     void portable_random_shuffle(std::string::iterator first, std::string::iterator last);
 
+    /// The same shuffle for indices: large ranges take a fraction of the time, as the elements to swap are fetched ahead
+    void portable_random_shuffle(std::vector<Size>::iterator first, std::vector<Size>::iterator last);
+
     void seed(uint64_t value)
     {
       rng_.seed(value);

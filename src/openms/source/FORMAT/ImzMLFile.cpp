@@ -396,6 +396,7 @@ void ImzMLFile::loadImpl_(const std::string& filename,
   // return the same metadata.
   handler_opts.setFillData(true);
   handler_opts.setSkipPeaksMSLevels({}); // (not supported: the .ibd reads do not know about it)
+  handler_opts.setReadPeaksIf({});       // (nor about this)
   if (keep_filtered)
   {
     // Stable-index rule: parse every spectrum. The consumer decides per spectrum with the

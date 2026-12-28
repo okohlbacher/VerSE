@@ -2049,6 +2049,31 @@ END_SECTION
 /// check the temporary files written above against their XML schema (types without a validator are skipped)
 VALIDATE_TMP_FILES
 
+START_SECTION([EXTRA] load - a run without protein and peptide identifications is kept)
+{
+  std::string file;
+  NEW_TMP_FILE(file)
+  std::ofstream(file) << R"(<?xml version="1.0" encoding="UTF-8"?>
+<IdXML version="1.5" xsi:noNamespaceSchemaLocation="https://www.openms.de/xml-schema/IdXML_1_5.xsd" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <SearchParameters id="SP_0" db="db.fasta" db_version="1" mass_type="monoisotopic" charges="2" peak_mass_tolerance="0.02" precursor_peak_tolerance="10"/>
+  <IdentificationRun date="2026-01-01T10:00:00" search_engine="EngineA" search_engine_version="1" search_parameters_ref="SP_0"/>
+  <IdentificationRun date="2026-01-01T11:00:00" search_engine="EngineB" search_engine_version="1" search_parameters_ref="SP_0">
+    <ProteinIdentification score_type="q-value" higher_score_better="false"/>
+  </IdentificationRun>
+  <IdentificationRun date="2026-01-01T12:00:00" search_engine="EngineC" search_engine_version="1" search_parameters_ref="SP_0"/>
+</IdXML>
+)";
+  std::vector<ProteinIdentification> prots;
+  PeptideIdentificationList peps;
+  IdXMLFile().load(file, prots, peps);
+  TEST_EQUAL(prots.size(), 3)
+  ABORT_IF(prots.size() != 3)
+  TEST_STRING_EQUAL(prots[0].getSearchEngine(), "EngineA")
+  TEST_STRING_EQUAL(prots[1].getSearchEngine(), "EngineB")
+  TEST_STRING_EQUAL(prots[2].getSearchEngine(), "EngineC")
+}
+END_SECTION
+
 START_SECTION([EXTRA] load - an empty file list ('spectra_data') is not stored)
 {
   // the protein run of this file has an empty 'spectra_data' list
@@ -2057,6 +2082,40 @@ START_SECTION([EXTRA] load - an empty file list ('spectra_data') is not stored)
   IdXMLFile().load(OPENMS_GET_TEST_DATA_PATH("comet.topperc_check.idXML"), proteins, peptides);
   TEST_EQUAL(proteins.size(), 1)
   TEST_EQUAL(proteins[0].metaValueExists("spectra_data"), false)
+}
+END_SECTION
+
+START_SECTION([EXTRA] several pepXML analysis results of a peptide hit are read back unchanged)
+{
+  std::vector<PeptideHit::PepXMLAnalysisResult> results(2);
+  results[0].score_type = "peptideprophet";
+  results[0].higher_is_better = true;
+  results[0].main_score = 0.75;
+  results[0].sub_scores = {{"fval", 1.5}, {"ntt", 2.0}};
+  results[1].score_type = "interprophet";
+  results[1].higher_is_better = true;
+  results[1].main_score = 0.5;
+  results[1].sub_scores = {{"nss", 0.25}};
+
+  PeptideHit hit(1.0, 0, 2, AASequence::fromString("PEPTIDEK"));
+  hit.setAnalysisResults(results);
+  std::vector<ProteinIdentification> prots(1);
+  prots[0].setIdentifier("run");
+  PeptideIdentificationList peps;
+  peps.resize(1);
+  peps[0].setIdentifier("run");
+  peps[0].insertHit(hit);
+
+  std::string file;
+  NEW_TMP_FILE_EXT(file, ".idXML")
+  IdXMLFile().store(file, prots, peps);
+  IdXMLFile().load(file, prots, peps);
+  ABORT_IF(peps.size() != 1 || peps[0].getHits().size() != 1)
+  const auto loaded = peps[0].getHits()[0].getAnalysisResults();
+  TEST_EQUAL(loaded.size(), 2)
+  ABORT_IF(loaded.size() != 2)
+  TEST_EQUAL(loaded[1].sub_scores.size(), 1) // not those of the first result, too
+  TEST_TRUE(loaded == results)
 }
 END_SECTION
 

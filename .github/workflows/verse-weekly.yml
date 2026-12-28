@@ -1,0 +1,194 @@
+name: "VerSE weekly"
+
+# What is too slow for every push: VerSE and its tests under the sanitizers, their coverage, the oldest and the newest CUDA toolkit, and
+# build options no other workflow uses. The runners have no GPU. It needs no secret and changes nothing: the dependencies come from the
+# public binary cache of OpenMS, and are built where that has none (Windows, about two hours).
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 1 * * 6'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verse:
+    name: ${{ matrix.name }}
+    if: ${{ github.repository == 'okohlbacher/VerSE' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: address, leak and undefined behaviour sanitizer
+            check: address
+            os: ubuntu-24.04
+            compiler: clang++
+            preset: linux-x64-ci
+            # (the memory that the sanitizer needs itself is more than this test leaves)
+            exclude: '^TOPP_VerSE_plan_memory_less$'
+            options: |-
+              -DCMAKE_BUILD_TYPE=Debug
+              -DADDRESS_SANITIZER=ON
+              -DCMAKE_CXX_FLAGS_DEBUG=-O1 -g1
+              -DCMAKE_C_FLAGS_DEBUG=-O1 -g1
+          - name: thread sanitizer
+            check: thread
+            os: ubuntu-24.04
+            compiler: clang++
+            preset: linux-x64-ci
+            # (muldefs: some tests have an operator new of their own, as the sanitizer has; its own is taken, and they notice)
+            options: |-
+              -DCMAKE_BUILD_TYPE=RelWithDebInfo
+              -DCMAKE_CXX_FLAGS=-fsanitize=thread
+              -DCMAKE_C_FLAGS=-fsanitize=thread
+              -DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g1
+              -DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g1
+              -DCMAKE_EXE_LINKER_FLAGS=-Wl,-z,muldefs
+          - name: coverage
+            check: coverage
+            os: ubuntu-24.04
+            compiler: clang++
+            preset: linux-x64-ci
+            options: |-
+              -DCMAKE_CXX_FLAGS=-fprofile-instr-generate -fcoverage-mapping
+              -DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG
+          - name: oldest CUDA toolkit
+            os: ubuntu-24.04
+            compiler: g++
+            preset: linux-x64-ci
+            cuda: '12.0.1'
+            options: |-
+              -DWITH_CUDA=ON
+              -DCMAKE_CUDA_HOST_COMPILER=g++-12
+          - name: newest CUDA toolkit
+            os: ubuntu-24.04
+            compiler: g++
+            preset: linux-x64-ci
+            cuda: '13.5.1'
+            options: |-
+              -DWITH_CUDA=ON
+          - name: Windows with CUDA and mimalloc, without ONNX
+            os: windows-2022 # (its compiler is the newest one that CUDA 12 takes)
+            compiler: cl.exe
+            preset: windows-x64-ci
+            cuda: '12.8.1'
+            features: isospec;eol-bspline;simde;nlohmann-json;sqlitecpp;opentims
+            options: |-
+              -DWITH_CUDA=ON
+              -DWITH_MIMALLOC=ON
+              -DWITH_ONNX=OFF
+          - name: macOS without Metal
+            os: macos-15
+            compiler: xcode
+            preset: macos-arm64-ci
+            options: |-
+              -DWITH_METAL=OFF
+    env:
+      CLASS_TESTS: "^((VerSE|FragmentIndex)[A-Za-z_]*|(Percolator|PeptDeep)[A-Za-z]*|HyperScore|Deisotoper|FragmentIonLikelihoodModel|\
+        FalseDiscoveryRate|PeptideIndexing|AhoCorasickAmbiguous|MetaInfoRegistry|SysInfo|FASTAFile|IdXMLFile|MzPeakFile|\
+        OnDiscMzPeakExperiment|BrukerTimsFile|QPXFile|QPXDatasetExport)_test$"
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Visual Studio shell
+        if: ${{ runner.os == 'Windows' }}
+        uses: egor-tensin/vs-shell@3b829f5acc8082151a836f5a3a179f69336ae1f2 # v2
+        with:
+          arch: x64
+
+      - name: Dependencies
+        id: dependencies
+        uses: ./.github/actions/dependencies
+        with:
+          compiler: ${{ matrix.compiler }}
+
+      - name: CUDA toolkit
+        if: ${{ matrix.cuda }}
+        env:
+          CUDA: ${{ matrix.cuda }}
+        run: |
+          python tools/ci/fetch_cuda_toolkit.py "$CUDA" _cuda || python3 tools/ci/fetch_cuda_toolkit.py "$CUDA" _cuda
+          echo "$GITHUB_WORKSPACE/_cuda/bin" >> "$GITHUB_PATH"
+
+      - name: Configure
+        env:
+          COMPILER: ${{ matrix.compiler }}
+          PRESET: ${{ matrix.preset }}
+          OPTIONS: ${{ matrix.options }}
+          FEATURES: ${{ matrix.features || 'isospec;eol-bspline;simde;nlohmann-json;sqlitecpp;opentims;onnxruntime' }}
+          CMAKE_PREFIX_PATH: ${{ steps.dependencies.outputs.cmake_prefix }}
+        run: |
+          case "$COMPILER" in
+            clang++) export CXX=clang++ CC=clang ;;
+            g++) export CXX=g++ CC=gcc ;;
+            cl.exe) export CXX=cl.exe CC=cl.exe ;;
+          esac
+          options=()
+          while IFS= read -r option; do options+=("$option"); done <<< "$OPTIONS"
+          cmake --preset "$PRESET" -B build -DENABLE_DOCS=OFF -DOPENMS_TEST_INSTALLED_CONSUMER=OFF -DOPENMS_VERIFY_INTERFACE_HEADER_SETS=OFF \
+            -DWITH_THERMO_RAW=OFF "-DVCPKG_MANIFEST_FEATURES=$FEATURES" "${options[@]}"
+
+      - name: Build VerSE and its tests
+        run: |
+          tests=$(ctest --test-dir build -N -R "$CLASS_TESTS" | sed -n 's/^ *Test *#[0-9]*: //p' | tr -d '\r')
+          # (names, one per line)
+          # shellcheck disable=SC2086
+          cmake --build build --parallel --target VerSE FileInfo FuzzyDiff ParquetDiff IDFileConverter FalseDiscoveryRate $tests
+
+      - name: Test
+        env:
+          CHECK: ${{ matrix.check }}
+          EXCLUDE: ${{ matrix.exclude || '^$' }}
+          # (coverage: threads that count in the same places are slower than one)
+          OMP_NUM_THREADS: ${{ matrix.check == 'coverage' && 1 || 4 }}
+          TESTS_AT_A_TIME: ${{ matrix.check == 'coverage' && 4 || 2 }}
+          OPENMS_FAST_EXIT: 0 # (a normal end of the tool, after which the leaks are looked for)
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1
+          CUDA_VISIBLE_DEVICES: -1
+        run: |
+          mkdir reports
+          case "$CHECK" in
+            thread)
+              llvm=/usr/lib/llvm-$(clang -dumpversion | cut -d. -f1)
+              export OMP_TOOL_LIBRARIES=$llvm/lib/libarcher.so TSAN_SYMBOLIZER_PATH=$llvm/bin/llvm-symbolizer
+              # (the next step looks at the reports)
+              export TSAN_OPTIONS="ignore_noninstrumented_modules=1:history_size=4:exitcode=0:log_path=$PWD/reports/thread"
+              ;;
+            coverage)
+              export LLVM_PROFILE_FILE=$PWD/reports/%4m.profraw
+              ;;
+          esac
+          ctest --test-dir build --output-on-failure --timeout 5400 --parallel "$TESTS_AT_A_TIME" -R "$CLASS_TESTS|TOPP_.*VerSE" -E "$EXCLUDE" \
+            --output-junit "$PWD/reports/tests.xml"
+
+      - name: Reports of the thread sanitizer
+        if: ${{ !cancelled() && matrix.check == 'thread' }}
+        run: python3 src/tests/verse/check_races.py reports/thread.*
+
+      - name: Coverage
+        if: ${{ matrix.check == 'coverage' }}
+        run: python3 src/tests/verse/check_coverage.py build reports
+
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            reports
+            !reports/*.profraw
+          if-no-files-found: ignore

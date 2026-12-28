@@ -1,0 +1,156 @@
+id	files	covered by	branch	reason of a guard
+B001	cuda metal	case	threads beyond the table of the tile starts end	
+B002	cuda metal	case	the last bucket is not full	
+B003	cuda metal	case	first fragment of a tile in a bucket	
+B004	cuda metal	case	the start fits 16 bits	
+B005	cuda metal	case	threads beyond the windows end	
+B006	cuda metal	case	the element after the last window is 0	
+B007	cuda metal	case	buckets below the window	
+B008	cuda metal	case	the bucket before may hold the start of the window	
+B009	cuda metal	case	buckets above the window	
+B010	cuda metal	case	an empty window has no bucket	
+B011	cuda metal	case	a visit for every bucket of a window	
+B012	cuda metal	case	all counters start at 0	
+B013	cuda metal	case	the visits of a query, one per warp	
+B014	cuda metal	case	the fragments of a bucket in a tile	
+B015	cuda metal	case	those fragments, one per lane	
+B016	cuda metal	case	fragment in the window, ends included	
+B017	cuda metal	case	peptide in the mass range of the query, its end excluded	
+B018	cuda metal	case	two counters in a word	
+B019	cuda metal	case	only counts from min_count on are candidates	
+B020	cuda metal	case	the last bin holds all larger counts	
+B021	cuda metal	case	a query of several tiles has one histogram	
+B022	cuda metal	case	the cut: the highest count that top_n peptides reach	
+B023	cuda metal	case	fewer than top_n candidates: the cut is min_count	
+B024	cuda metal	case	with the cut in the last bin all ties are kept	
+B025	cuda metal	case	ties at the cut: the first ones only	
+B026	cuda metal	case	a tile without a candidate writes nothing	
+B027	cuda metal	case	no room for the keys: none is written	
+B028	cuda metal	case	only counts from the cut on are written	
+B029	cuda metal-host	case	the final cut of a query, from all its tiles	
+B030	cuda metal-host	case	keys below the final cut are dropped	
+B031	cuda metal-host	case	the first key of a query	
+B032	cuda metal-host	case	a query with fewer than top_n candidates	
+B033	cuda metal	case	windows of the own charge keep their order	
+B034	cuda metal	case	rank among the windows of another charge	
+B035	cuda metal	case	equal middles: the lower charge first	
+B036	cuda metal	case	bounds of a window, rounded as on the CPU	
+B037	shared	case	queries with the same windows share a list	
+B038	shared	case	peaks that are not finite or not sorted	
+B039	shared	case	windows outside the m/z range of the fragments	
+B040	shared	case	a negative tolerance has no windows	
+B041	shared	case	the overlap is only counted for spectra of many windows	
+B042	cuda metal	case	more windows than fit the shared memory: read from device memory	
+B043	cuda metal	case	the windows are copied to shared memory	
+B044	cuda metal	case	m/z below 1 or not a number: bin 0	
+B045	cuda metal	case	m/z below the range: bin 0	
+B046	cuda metal	case	m/z above the range: last bin	
+B047	cuda metal	case	the bins of a window over several words	
+B048	cuda metal	case	rank of the first window of a word	
+B049	cuda metal	case	no window in the bin of a fragment	
+B050	cuda metal	case	windows that start at or below the fragment	
+B051	cuda metal	case	windows that end below the fragment	
+B052	cuda metal	case	a fragment in windows of two charges counts twice	
+B053	cuda metal	case	the last job of a query is not full	
+B054	cuda metal	case	a peptide whose modifications are not decoded among others	
+B055	cuda metal	case	kernel for peptides that are not decoded	
+B056	cuda metal	case	kernel for decoded peptides only	
+B057	cuda metal	case	a count fits 16 bits	
+B058	cuda metal	case	the fragments of electron-activated spectra	
+B059	cuda metal	case	the best peptides of a job are kept	
+B060	cuda metal	case	residues are read eight at a time	
+B061	cuda metal	case	no prefix ion of the whole peptide	
+B062	cuda metal	case	a residue that can carry a modification	
+B063	cuda metal	case	the prefix ions start with the N-terminus	
+B064	cuda metal	case	modification of a residue anywhere	
+B065	cuda metal	case	modification of the N-terminus of a peptide	
+B066	cuda metal	case	modification of the N-terminus of a protein	
+B067	cuda metal	case	modification of the C-terminus of a peptide	
+B068	cuda metal	case	modification of the C-terminus of a protein	
+B069	cuda metal	case	a protein may start after its first methionine	
+B070	cuda metal	case	the smallest fragments are left out	
+B071	cuda metal	case	fragments outside the m/z range are left out	
+B072	cuda metal	case	the ion series of the activation	
+B073	cuda metal	case	the modifications from the C-terminus on	
+B074	cuda metal	case	no more than 32 modification sites have a bit	
+B075	cuda metal	case	a sum in double precision, rounded to float once	
+B076	cuda metal-host	case	no modification: nothing to decode	
+B077	cuda metal-host	case	a peptide too long to decode	
+B078	cuda metal-host	case	N-terminal modifications of a protein	
+B079	cuda metal-host	case	two N-terminal modifications, or one with a high number	
+B080	cuda metal-host	case	the fifth modification of a residue	
+B081	cuda metal-host	case	a fourth modified residue, or two modifications of one residue	
+B082	cuda metal-host	case	a modification of an N-terminal residue	
+B083	cuda metal-host	case	two C-terminal modifications, or one with a high number	
+B084	cuda metal-host	case	what could not be decoded is marked	
+B085	cuda metal-host	case	the number of marked peptides	
+B086	metal-host	case	no modification is left	
+B087	cuda metal	case	a decoded modification of a residue	
+B088	cuda metal	case	a decoded modification of a terminus	
+B089	cuda metal	case	fragments of decoded peptides: the smallest are left out	
+B090	cuda metal	case	the matches of a peptide	
+B091	cuda metal	case	a job without a candidate ends	
+B092	cuda metal	case	the histogram of a job, larger counts in the last bin	
+B093	cuda metal	case	the cut of a job	
+B094	cuda metal	case	ties at the cut of a job: the first ones only	
+B095	cuda metal	case	no room for the keys of a job: none is written	
+B096	cuda metal	case	a job without a peptide at its cut	
+B097	cuda	case	a job of a part of a slice	
+B098	cuda metal-host	case	the candidates of all jobs of a query	
+B099	cuda metal-host	case	the best top_n of them, sorted	
+B100	cuda metal-host	case	keys that cannot reach the best top_n	
+B101	cuda metal-host	case	a query with fewer than top_n candidates	
+B102	metal-host	guard	a key of a query that is not in the batch	the kernel writes keys of its own jobs only
+B103	metal-host	case	many keys are sorted in parallel	
+B104	cuda	case	the queries of a spectrum are merged by count, rank and peptide	
+B105	cuda	case	no more than top_n candidates of a query	
+B106	cuda	FragmentIndex_gpu_test	a spectrum with peaks out of order is not scored	
+B107	cuda	case	a peptide or charge the device does not score	
+B108	cuda	guard	a residue without a weight	no peptide of the index has such a residue
+B109	cuda	case	the first prefix ion can be left out	
+B110	shared	HyperScore_test	the search for a peak starts at the last one	
+B111	shared	HyperScore_test	the tolerance in ppm or Da	
+B112	shared	HyperScore_test	the nearer one of two peaks	
+B113a	shared	HyperScore_test	an ion in the middle of two peaks	
+B113b	shared	HyperScore_test	two peaks of one m/z	
+B113c	shared	HyperScore_test	the nearest peak is outside the tolerance	
+B113d	shared	HyperScore_test	no ion matched	
+B113e	shared	HyperScore_test	a score that is not finite	
+B113f	shared	HyperScore_test	candidates within the error of the best ones	
+B113g	shared	HyperScore_test	too few matched ions	
+B113h	shared	HyperScore_test	no z-score of fewer than two candidates	
+B113i	shared	HyperScore_test	all scores are equal	
+B113j	shared	HyperScore_test	a z-score that the error could round to another float	
+B114	cuda metal	case	the last slice is not full	
+B115	cuda metal	case	only fragments of spectra that are not electron-activated are indexed	
+B116	cuda metal	guard	more than 65,535 fragments of a slice in a bin	no peptide has four fragments within the width of a bin (61 ppm)
+B117	cuda metal	case	more than 65,535 fragments of a slice in a group of bins	
+B118	cuda metal	case	the starts of the groups of a slice	
+B119	cuda metal	case	the bits of an entry	
+B120	cuda metal	case	the place of an entry in its bin	
+B121	metal	guard	the second pass generates another number of fragments	both passes run the same function on the same peptides
+B122	metal	guard	the second pass generates a fragment of another bin	both passes run the same function on the same peptides
+B123	metal	guard	a build that takes too long is stopped	only a build of more than 60 s is stopped
+B124	cuda metal	guard	a job of a slice that the index does not hold	the jobs are made from the slices of the index
+B125	cuda metal	case	the windows of a query in rounds	
+B126	cuda metal	case	a window is cut to the m/z range of the index	
+B127	cuda metal	guard	a window over more bins than an entry can tell apart	an index is only used up to 56 bins (K-INDEX-05)
+B128	cuda metal	case	the entries of a window in steps	
+B129	cuda metal	case	an entry outside the window	
+B130	cuda metal	case	peptides outside the job	
+B131	metal	case	bins without a count of the thread are only read	
+B132	metal	case	the pages of the index are touched before the search	
+B133	metal	FragmentIndexLimits_test	digits that are shifted out still round	
+B134	metal	FragmentIndexLimits_test	a result below the smallest normal number	
+B135	metal	FragmentIndexLimits_test	halfway between two doubles: to the even one	
+B136	metal	FragmentIndexLimits_test	a result of 0	
+B137	metal	FragmentIndexLimits_test	two numbers below the smallest normal one	
+B138	metal	FragmentIndexLimits_test	a sum of numbers of one exponent	
+B139	metal	FragmentIndexLimits_test	a sum of numbers of two exponents	
+B140	metal	FragmentIndexLimits_test	a sum without a carry	
+B141	metal	FragmentIndexLimits_test	a number and its negative give 0	
+B142	metal	FragmentIndexLimits_test	a difference far below its terms	
+B143	metal	case	a difference of numbers of two exponents	
+B144	metal	case	the signs decide between sum and difference	
+B145	metal	FragmentIndexLimits_test	0, infinity and what is no number as float	
+B146	metal	FragmentIndexLimits_test	halfway between two floats: to the even one	

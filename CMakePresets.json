@@ -276,14 +276,15 @@
         {
             "name": "windows-x64-ci",
             "displayName": "Windows x64 CI",
-            "description": "OpenMS CI preset with vcpkg dependencies on Windows x64. Builds Release, so the release-only triplet is sufficient and avoids building every dependency twice.",
+            "description": "OpenMS CI preset with vcpkg dependencies on Windows x64. Builds Release, so the release-only triplet is sufficient and avoids building every dependency twice. WITH_MIMALLOC as in the released package of VerSE.",
             "inherits": [
                 "windows-x64-base",
                 "release-base",
                 "ci-base"
             ],
             "cacheVariables": {
-                "VCPKG_TARGET_TRIPLET": "x64-windows-static-md-release"
+                "VCPKG_TARGET_TRIPLET": "x64-windows-static-md-release",
+                "WITH_MIMALLOC": "ON"
             }
         },
         {

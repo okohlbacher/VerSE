@@ -14,7 +14,9 @@
 #include <OpenMS/CONCEPT/LogStream.h>
 #include <OpenMS/DATASTRUCTURES/StringUtils.h>
 #include <OpenMS/SYSTEM/StopWatch.h>
+#include <OpenMS/SYSTEM/SysInfo.h>
 
+#include <algorithm>
 #include <numeric>
 
 namespace OpenMS
@@ -46,8 +48,9 @@ namespace OpenMS
     FileInParts_& file = *files_[i];
     file.spectra = std::move(spectra);
     file.electron_ions = algo.countElectronActivated_(file.spectra) > 0;
-    algo.preprocessSearchedSpectra_(file.spectra, names_[i], file.ion_evidence,
-                                     algo_.param_.getValue("annotate:local_fragment_evidence").toBool() ? &file.evidence_spectra : nullptr,
+    file.evidence_to_come = evidence_later_;
+    algo.preprocessSearchedSpectra_(file.spectra, names_[i], file.evidence_to_come && !algo_.ion_prior_scored_peaks_ ? nullptr : &file.ion_evidence,
+                                     algo_.param_.getValue("annotate:local_fragment_evidence").toBool() && !file.evidence_to_come ? &file.evidence_spectra : nullptr,
                                      algo_.query_raw_spectrum_ ? &file.query_spectra : nullptr, &file.peak_charges);
     const SpectraCounts_ counts = algo.countSpectra_(file.spectra);
     file.without_lists = counts.ms2 - counts.charge_out_of_range;
@@ -58,7 +61,11 @@ namespace OpenMS
     for (PeakMap* spectra : {&file.spectra, &file.query_spectra, &file.evidence_spectra})
     {
 #pragma omp parallel for schedule(static)
-      for (SignedSize s = 0; s < static_cast<SignedSize>(spectra->size()); ++s) { (*spectra)[s].shrink_to_fit(); }
+      for (SignedSize s = 0; s < static_cast<SignedSize>(spectra->size()); ++s)
+      {
+        try { (*spectra)[s].shrink_to_fit(); }
+        catch (const std::bad_alloc&) {} // (MSVC: no memory for the copy; the spectrum stays as it is)
+      }
     }
     if (partition_ != "compact" && partition_ != "scheduled") { return; }
     if (algo_.self_trained_ion_priors_)
@@ -105,6 +112,30 @@ namespace OpenMS
     return false;
   }
 
+  bool VerSEAlgorithm::DatabaseParts_::calibratesOnParts() const
+  {
+    return algo_.calibration_enabled_ && !algo_.isOpenSearchMode_() && !algo_.calibratesOnSample_(parts_);
+  }
+
+  void VerSEAlgorithm::DatabaseParts_::keepPart_(const bool next_kept)
+  {
+    if (!part_indexed_ || kept_.empty() || !again_) { return; }
+    const size_t bytes = next_kept ? 0 : ctx_.fragment_index.getPeptides().capacity() * sizeof(FragmentIndex::Peptide);
+    const size_t memory = VerSEResources::availableMemory(); // (0: unknown)
+    const size_t reserve = reserve_ + (more_files_ ? reserve_for_files_ : 0);
+    if (memory > 0 && memory < reserve) // the files come first
+    {
+      OPENMS_LOG_DEBUG << "[VerSE] " << gibibytes(memory) << " of memory are left: the peptides of the parts are not kept any more." << std::endl;
+      std::vector<FragmentIndex::KeptPeptides>().swap(kept_);
+    }
+    // (else those of this part, if there is room beside those of the parts before)
+    else if (memory == 0 || memory - reserve >= bytes)
+    {
+      indexed_ = false;
+      kept_[part_indexed_->first] = ctx_.fragment_index.keepPeptides();
+    }
+  }
+
   void VerSEAlgorithm::DatabaseParts_::index_(const std::function<void(FragmentIndex&)>& build, const bool sample)
   {
     StopWatch watch;
@@ -127,16 +158,60 @@ namespace OpenMS
     stats_.seconds_index_build += watch.getClockTime();
   }
 
-  void VerSEAlgorithm::DatabaseParts_::indexPart_(const Size part)
+  void VerSEAlgorithm::DatabaseParts_::makePeptides_(const Size part, const size_t bytes)
+  {
+    if (part >= parts_ || made_.valid() || reading_ || (!kept_.empty() && !kept_[part].peptides.empty())) { return; }
+    // (the peptides of a small database are made in no time, but those of two parts at once would raise the peak memory)
+    if (ctx_.db.size() < 1'000'000 && !FragmentIndex::gpuTestHooks_().small_auto) { return; }
+    // (until the repeated ones are removed, the peptides take up to about three times the memory)
+    const size_t memory = VerSEResources::availableMemory(); // (0: unknown)
+    if (memory > 0 && memory < reserve_ + reserve_for_files_ + 3 * bytes) { return; }
+#ifdef _OPENMP
+    const int threads = std::max(threads_, omp_get_max_threads()); // (threads_ is 1 where search() was given the spectra)
+#else
+    const int threads = threads_;
+#endif
+    if (SysInfo::getAvailableThreads() < 4 * static_cast<Size>(threads)) { return; } // (its threads, and as many to sort)
+    const auto make = std::make_shared<std::packaged_task<FragmentIndex::KeptPeptides()>>(
+      [this, part, threads, parameters = algo_.fragmentIndexParameters_(ctx_.electron_ions)]()
+      {
+        setThreadsOfHelper(threads);
+        FragmentIndex index;
+        index.setParameters(parameters);
+        return index.partPeptides(proteins_(part));
+      });
+    try { maker_ = OmpRootThread([make]() { (*make)(); }, threads); }
+    catch (const std::system_error&) { return; } // no thread: made when the part is indexed
+    made_ = make->get_future();
+    made_part_ = part;
+  }
+
+  void VerSEAlgorithm::DatabaseParts_::indexPart_(const Size part, const Size next)
   {
     const std::pair<Size, bool> wanted {part, ctx_.electron_ions};
     if (part_indexed_ == wanted) { return; }
-    index_([this, part](FragmentIndex& index)
+    const bool made = made_.valid() && made_part_ == part;
+    keepPart_(made || (!kept_.empty() && (!kept_[part].peptides.empty() || (part_indexed_ && part_indexed_->first == part))));
+    index_([this, part, next, made](FragmentIndex& index)
     {
-      OPENMS_LOG_INFO << "[VerSE] Part " << part + 1 << "/" << parts_ << " of the database" << std::endl;
-      const Size offset = part * algo_.database_chunk_size_;
-      part_db_.assign(ctx_.db.begin() + offset, ctx_.db.begin() + std::min(offset + algo_.database_chunk_size_, ctx_.db.size()));
-      index.build(part_db_);
+      OPENMS_LOG_INFO << "[VerSE] Part " << part + 1 << "/" << parts_ << " of the database"
+                      << (made ? " (its peptides were made next to the search of the part before)" : "") << std::endl;
+      const auto bytes = [](const std::vector<FragmentIndex::Peptide>& peptides) { return peptides.size() * sizeof(FragmentIndex::Peptide); };
+      FragmentIndex::KeptPeptides peptides;
+      if (made)
+      {
+        try { peptides = made_.get(); }
+        catch (...) {} // (made again below, which throws if it fails again)
+        maker_.join();
+      }
+      else if (!kept_.empty()) { peptides = std::exchange(kept_[part], {}); }
+      if (peptides.peptides.empty()) { index.buildPart(proteins_(part)); }
+      else
+      {
+        if (made) { makePeptides_(next, bytes(peptides.peptides)); } // (a device searched the part before)
+        index.buildAgain(proteins_(part), std::move(peptides));
+      }
+      if (index.isWithoutFragments()) { makePeptides_(next, bytes(index.getPeptides())); }
     });
     part_indexed_ = wanted;
   }
@@ -159,6 +234,7 @@ namespace OpenMS
     {
       // In the first pass, next to the first files, which are read and prepared meanwhile
       const bool first = files_[first_] == nullptr;
+      reading_ = first;
       std::promise<void> built;
       index_ready_ = built.get_future().share();
       const auto build_index = [&]()
@@ -188,6 +264,7 @@ namespace OpenMS
         }
         work(algo, i);
       });
+      if (first) { more_files_ = end_ < files_.size(); } // (known now; the build of the index, which reads it, has ended)
       if (!again.empty())
       {
         OPENMS_LOG_INFO << "[VerSE] " << again.size() << " files with electron-activated spectra: once more with c and z+1 ions in the index." << std::endl;
@@ -264,7 +341,7 @@ namespace OpenMS
     for (const std::exception_ptr& error : errors) { if (error) { std::rethrow_exception(error); } } // (that of the first file)
   }
 
-  void VerSEAlgorithm::DatabaseParts_::calibrate_(const VerSEAlgorithm& algo, const Size i, const std::vector<FASTAFile::FASTAEntry>& db, const CalibrationPart_* part)
+  void VerSEAlgorithm::DatabaseParts_::calibrate_(const VerSEAlgorithm& algo, const Size i, std::span<const FASTAFile::FASTAEntry> db, const CalibrationPart_* part)
   {
     FileInParts_& file = *files_[i];
     PeakMap* query = algo.query_raw_spectrum_ ? &file.query_spectra : nullptr;
@@ -278,7 +355,7 @@ namespace OpenMS
   }
 
   void VerSEAlgorithm::DatabaseParts_::score_(const VerSEAlgorithm& algo, const Size i, const Size part,
-                                              const std::vector<FASTAFile::FASTAEntry>& db, const Size offset, const ScanRoute_* route)
+                                              std::span<const FASTAFile::FASTAEntry> db, const Size offset, const ScanRoute_* route)
   {
     FileInParts_& file = *files_[i];
     FragmentIndex::Tolerances tolerances = ctx_.fragment_index.getTolerances();
@@ -346,6 +423,7 @@ namespace OpenMS
     read_ = read;
     another_ = another;
     without_lists_ = 0;
+    again_ = true;
     // (the same for each group of files, but for the c and z+1 ions, which the last one has if any has)
     stats_.indexed_peptides = stats_.indexed_fragments = 0;
     stats_.indexed_fragments_gpu = true;
@@ -359,21 +437,19 @@ namespace OpenMS
       }
     }
     if (partition_ != "protein") { searchBins_(); return end_; }
+    more_files_ = beside_ || end_ < files_.size();
 
-    bool calibrate = algo_.calibration_enabled_;
-    if (calibrate && algo_.isOpenSearchMode_())
-    {
-      OPENMS_LOG_WARN << "Warning: calibration not applicable in open-search mode." << std::endl;
-      calibrate = false;
-    }
+    bool calibrate = algo_.calibration_enabled_ && !algo_.isOpenSearchMode_();
     if (calibrate && algo_.calibratesOnSample_(parts_))
     {
       const std::vector<FASTAFile::FASTAEntry> sample = algo_.buildCalibrationSample_(ctx_.db);
-      OPENMS_LOG_INFO << "[VerSE] Calibration on a sample of the database (" << sample.size() << " proteins), not on all of its " << parts_ << " parts ("
+      // (not expected where the memory that is free now made the parts)
+      const bool by_memory = first == 0 && static_cast<int>(algo_.param_.getValue("database:chunk_size")) == 0;
+      (by_memory ? OPENMS_LOG_WARN : OPENMS_LOG_INFO) << "[VerSE] Calibration on a sample of the database (" << sample.size() << " proteins), not on all of its " << parts_ << " parts ("
                       << (algo_.calibration_recalibrate_ == "curve" ? "calibration:recalibrate curve takes several passes" :
                           parts_ > VerSEResources::GPU_MAX_PARTS ? "too many" : "low_memory")
-                      << "), which changes about 1 % of the PSMs." << std::endl;
-      pass_([&]() { index_([&sample](FragmentIndex& index) { index.build(sample); }, true); }, [&](const VerSEAlgorithm& algo, const Size i) { calibrate_(algo, i, sample); });
+                      << "), which changes about 1 % of the PSMs." << (by_memory ? " With more free memory (also of the GPU), the parts are fewer." : "") << std::endl;
+      pass_([&]() { keepPart_(false); index_([&sample](FragmentIndex& index) { index.build(sample); }, true); }, [&](const VerSEAlgorithm& algo, const Size i) { calibrate_(algo, i, sample); });
       calibrate = false;
     }
     // The calibration spectra of a file are searched against every part, for the hits in the whole database: in reverse
@@ -382,37 +458,43 @@ namespace OpenMS
     const auto calibrate_part = [this](const VerSEAlgorithm& algo, const Size i, const Size part)
     {
       const CalibrationPart_ p {ctx_.db, part * algo_.database_chunk_size_, part == 0, files_[i]->calibration_candidates};
-      calibrate_(algo, i, part_db_, &p);
+      calibrate_(algo, i, proteins_(part), &p);
     };
     for (Size part = parts_ - 1; calibrate && part > 0; --part)
     {
-      pass_([this, part]() { indexPart_(part); }, [&](const VerSEAlgorithm& algo, const Size i) { calibrate_part(algo, i, part); });
+      pass_([this, part]() { indexPart_(part, part - 1); }, [&](const VerSEAlgorithm& algo, const Size i) { calibrate_part(algo, i, part); });
     }
     for (Size part = 0; part < parts_; ++part)
     {
       const Size offset = part * algo_.database_chunk_size_;
+      if (part > 0) { again_ = more_files_; } // (the part before: by the next files)
       if (part + 1 < parts_)
       {
-        pass_([this, part]() { indexPart_(part); }, [&](const VerSEAlgorithm& algo, const Size i)
+        pass_([this, part]() { indexPart_(part, part + 1); }, [&](const VerSEAlgorithm& algo, const Size i)
         {
           if (calibrate && part == 0)
           {
             calibrate_part(algo, i, part);
             std::vector<std::vector<FragmentIndex::RankedPeptide>>().swap(files_[i]->calibration_candidates);
           }
-          score_(algo, i, part, part_db_, offset);
+          score_(algo, i, part, proteins_(part), offset);
         });
       }
       else
       {
-        indexPart_(part);
+        indexPart_(part, parts_);
         for (Size i = first_; i < end_; ++i)
         {
-          files_[i]->last_part = &part_db_;
+          files_[i]->last_part = proteins_(part);
           files_[i]->offset = offset;
         }
       }
       count_();
+    }
+    const auto kept = std::count_if(kept_.begin(), kept_.end(), [](const FragmentIndex::KeptPeptides& part) { return !part.peptides.empty(); });
+    if (kept > 0)
+    {
+      OPENMS_LOG_DEBUG << "[VerSE] After files " << first_ + 1 << " to " << end_ << ", the peptides of " << kept << " parts stay in memory for the next files." << std::endl;
     }
     return end_;
   }

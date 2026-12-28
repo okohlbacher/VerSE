@@ -361,7 +361,7 @@ namespace
     </table>
 </CENTER>
 
-@note VerSE continues ProSE, the peptide search engine of OpenMS, with the same search and the same results. It has the options of ProSE and takes its parameter files ('-ini'). In the results, VerSE takes the place of ProSE: as the search engine of runs without rescoring, and in the meta value 'percolator' of rescored runs, whose search engine is 'Percolator'.
+@note VerSE continues ProSE, the peptide search engine of OpenMS, with the same search. Its results are those of ProSE, but for the corrections that the CHANGELOG lists for VerSE 1.0.1. It has the options of ProSE and takes its parameter files ('-ini'); on the command line, '-Search:low_memory' needs a value (auto, true or false). In the results, VerSE takes the place of ProSE: as the search engine of runs without rescoring, and in the meta value 'percolator' of rescored runs, whose search engine is 'Percolator'.
 @note Currently mzIdentML (mzid) is not directly supported as an input/output format of this tool. Convert mzid files to/from idXML using @ref TOPP_IDFileConverter if necessary.
 @note Open-search mode is automatically determined by the precursor mass tolerance: enabled when tolerance exceeds 1 Da or 1000 ppm. No explicit open-search parameter is needed. This is logged at runtime and recorded in the output search parameters as UserParam 'open_search'.
 @note Mass tolerances are measured by default ('-Search:calibration:enabled', on in this tool; the library's VerSEAlgorithm default is off). A calibration pass over the 10 % most intense spectra, searched with at least 20 ppm precursor and fragment windows (in Da twice the configured window, up to 0.5 Da; the configured ones if wider), takes the offset (median) and the spread (robust standard deviation, 1.4826 * MAD) of the signed mass errors of its confident PSMs. The main search then uses the fragment tolerance |median| + 4 sigma ('-Search:calibration:sigma_factor'), never wider than '-Search:fragment:mass_tolerance' and never below 10 ppm (0.02 Da; 5 ppm or 0.01 Da with the m/z correction below); the precursor window stays as configured by default ('-Search:calibration:precursor_sigma_factor' 0: the precursor errors are measured and reported; a value such as 4 tightens the window to median +/- 4 sigma, asymmetric about zero when the run has an offset, within 2.5 ppm per side and the configured window). The configured tolerances are therefore the widest windows searched, and a stated window stays an upper bound. The pass takes its spectra per tenth of the run, and a fragment tolerance that covers less than 95 % of the matched peaks of the calibration PSMs (or a precursor window less than 98 % of the PSMs) is not trusted: the configured tolerance is kept, with a warning. On the 20-run benchmark at equal entrapment-estimated FDP the fragment window gains on Astral (+6 %) and ion-trap CID data (+1 %) and is neutral elsewhere, while a tightened precursor window cost 2-3 % on every Orbitrap HCD set, which is why it is off. The measured errors are also corrected: '-Search:calibration:recalibrate offset' with '-Search:calibration:recalibrate_rt_chunks 10' (the tool's defaults; the library's: none) subtracts the median error of each tenth of the run (interpolated between them; a tenth whose calibration PSMs are mostly false matches, more than a quarter of them decoy hits, takes the precursor offset of its neighbours) from the precursor and fragment m/z the search uses, before the windows are set around zero; 'linear' subtracts a line in m/z per chunk instead, 'curve' one cubic polynomial per run in the square root of the fragment m/z, measured in calibration passes until it is stable (for a fragment error that varies with m/z by more than the tolerance, e.g. timsTOF data converted with a two-point time-of-flight calibration; with a ppm fragment tolerance and the peaks as measured only, '-Search:fragment:query_spectrum' raw or, for high-resolution fragments, auto, otherwise the line), and 'none' only measures. The windows then follow the residual errors, with the fragment floor of 5 ppm (0.01 Da). The PSMs report the observed precursor m/z and the residual precursor error, their fragment annotations the observed peak m/z (with 'curve' the corrected one), and the models and the errors before and after the correction are recorded in the search parameters and the run summary. At equal entrapment FDP the correction adds +0.6 % on the 20 DDA runs, +6.5 % on HeLa diaPASEF (the fragment window can tighten once the offset is gone) and +1.6 % on the Astral runs; 'linear' adds nothing over 'offset'. Set '-Search:calibration:enabled false' to search with the configured tolerances as given. The measured errors (offset, sigma and |offset| + 4 sigma, before and after the correction) are logged and recorded in the search parameters ('calibration:*') and the run summary, with a warning when a configured window is tighter than them ('calibration:precursor_measurement_trusted' / 'calibration:fragment_measurement_trusted' are false when the measured error covers less than 98 % of the calibration PSMs or 95 % of their fragment peaks, e.g. two error modes or too few peaks, or reaches the window of the calibration pass, where the errors beyond it were cut off and the value is a lower bound: such a value should not be taken as a tolerance); the errors of the final PSMs, of the m/z as observed, are reported in the run summary and the QPX provenance ('precursor_error_*', 'fragment_error_*'); with 'curve' the fragment errors there are those of the corrected peaks, labelled "after the curve" in the run summary and without a recommended fragment tolerance (the errors as measured are 'calibration:fragment_error_offset' / 'calibration:fragment_error_sigma' and the model 'calibration:fragment_model'). '-Search:precursor:isotope_error_min' is -2 in this tool (the library: -1): a precursor may have been picked on the first or second 13C peak of its peptide, which holds for 2-4 % of the identifications of DIA pseudo-spectra and for some of DDA.
@@ -430,11 +430,11 @@ An individual file may have a higher error rate. If Percolator cannot rescore th
 The 'joint' mode shares training but still estimates PSM q-values per file. '-out_merged' alone only combines
 results after the PSM filter.
 
-@note PSM FDR: '-Search:FDR:PSM' filters the PSMs of each input on their q-values (Percolator's, or target-decoy competition of VerSE's score). It is never lifted: if no PSM in the competition matched a decoy, the q-value of its T PSMs is the conservative 1/T (target-decoy competition with +1, where the uncorrected 0/T would pass every PSM), so a lower threshold reports no PSM, as an unattainable protein FDR reports no protein. Only a search without decoys ('-Search:decoys ignore') skips the filter, with a warning. The proteins of a per-file intermediate ('-Search:FDR:protein' 0) are those the search indexed for its PSMs (also for the PSMs that the PSM FDR removed); a final result holds the proteins its reported PSMs reference (see "Final results vs. intermediates").
+@note PSM FDR: '-Search:FDR:PSM' filters the PSMs of each input on their q-values (Percolator's, or target-decoy competition of VerSE's score). The q-values are (decoys + 1) / targets, whether Percolator scored the PSMs or not (except with '-Search:rescoring:use_pi0 true', '-Search:rescore_method reset' and a pooled '-Search:FDR:PSM_scope'), so the T target PSMs of an input have none below 1/T. The filter is never lifted: if the lowest q-value of an input is above the threshold (e.g. fewer than 100 target PSMs at 1 %), it reports no PSM, with a warning that names this q-value, as an unattainable protein FDR reports no protein. Only a search without decoys ('-Search:decoys ignore') skips the filter, with a warning. The proteins of a per-file intermediate ('-Search:FDR:protein' 0) are those the search indexed for its PSMs (also for the PSMs that the PSM FDR removed); a final result holds the proteins its reported PSMs reference (see "Final results vs. intermediates").
 @note Percolator rescoring: by default ('-Search:rescore true'), the PSMs of each input file are rescored separately with OpenMS' built-in (in-process) Percolator implementation, the same backend PercolatorAdapter uses by default. No percolator executable is needed (the former '-percolator_executable' parameter and '-rescore' flag were removed).
-Training uses the standard Percolator feature set plus VerSE's search engine features, '-train_best_positive' and target-decoy competition ('-post_processing_tdc'), so q-values and PEPs come from target-decoy competition without a pi0 estimate, as with the percolator executable's -Y; Percolator q-values become the main score (the SVM score and PEP are kept as meta values MS:1001492/MS:1001493, the HyperScore as meta value 'ln(hyperscore)'), only the best hit per spectrum is kept, and the runs report 'Percolator' as search engine. The PSM and protein FDR thresholds are then applied on the rescored PSMs. A file with fewer than 100 PSMs or without decoys, or for which Percolator fails, is @em not rescored on its own: VerSE prints a warning and continues. Searched alone, such a file keeps its HyperScores (FDR is then computed from them); in a multi-file search, it gets the scores of a model trained on other inputs (see below) and keeps its HyperScores only if that fails too. The end-of-search report states how many files were rescored, and with '-qpx_extended' the run view has 'rescoring_applied' and 'rescoring_skipped_reason' per input.
+Training uses the standard Percolator feature set plus VerSE's search engine features, '-train_best_positive' and target-decoy competition ('-post_processing_tdc'), so q-values and PEPs come from target-decoy competition without a pi0 estimate, as with the percolator executable's -Y (only the merge of the cross-validation folds uses pi0, which helps files with few PSMs: '-Search:rescoring:train_use_pi0'); Percolator q-values become the main score (the SVM score and PEP are kept as meta values MS:1001492/MS:1001493, the HyperScore as meta value 'ln(hyperscore)'), only the best hit per spectrum is kept, and the runs report 'Percolator' as search engine. The PSM and protein FDR thresholds are then applied on the rescored PSMs. A file with fewer than 100 PSMs or without decoys, or for which Percolator fails, is @em not rescored on its own: VerSE prints a warning and continues. Searched alone, such a file keeps its HyperScores (FDR is then computed from them); in a multi-file search, it gets the scores of a model trained on other inputs (see below) and keeps its HyperScores only if that fails too. The end-of-search report states how many files were rescored, and with '-qpx_extended' the run view has 'rescoring_applied' and 'rescoring_skipped_reason' per input.
 In the default per_file mode, the inputs that Percolator rescores on their own with a model that passes its sanity check keep exactly these results, whatever other inputs are searched with them. An input that it cannot rescore on its own (e.g. a small file next to large ones), or whose own model fails the sanity check (Percolator would then score its PSMs with a single feature, which can rank a decoy second hit above a target first hit), gets the scores of a Percolator model trained on the PSMs of the inputs it rescored on their own, applied on the scale of that model's training PSMs: a PSM gets the score it would get among them and their PEP at that score (the score-to-PEP function is not estimated again on the few PSMs of the input); its q-values are those of target-decoy competition of the input's PSMs on that score (FDR per run, as for every input), on which '-Search:FDR:PSM' filters, and the run view's 'rescoring_warning' says that the scores come from a model trained on the other inputs. So every PSM has a Percolator PEP, and '-out_merged' ranks the proteins of all inputs by PEP. If Percolator can rescore no input on its own, the PSMs of all inputs are rescored together, with one model. Only if that fails too (e.g. fewer than 100 PSMs in all), such inputs keep their search engine scores (an input whose own model was rejected keeps Percolator's single-feature scores), and the pooled evaluation ('-Search:FDR:protein' > 0 or '-out_merged') then scores the proteins of all inputs by VerSE's score 'ln(hyperscore)' (as without rescoring) instead of Percolator's PEP, which only the rescored PSMs have (every pooled PSM has a q-value as main score).
-'-Search:percolator:max_train_psms' (default 500000) caps the PSMs a model is trained on, and so the PSMs a multi-file search keeps for the model of the inputs too small for their own (see there). Set '-Search:rescore false' to report VerSE's own scores. '-out_pin' always holds VerSE's own scores (see there).
+'-Search:percolator:max_train_psms' (default 500000) caps the PSMs a model is trained on, and so the PSMs a multi-file search keeps for the model of the inputs too small for their own, which trains on at most 100000 of them (see there). Set '-Search:rescore false' to report VerSE's own scores. '-out_pin' always holds VerSE's own scores (see there).
 @note `Search:peptide:clip_nterm_methionine=true` also searches the mature N-terminal
 peptide after loss of exactly the initial methionine of an M-leading protein.
 Both forms are searched with the configured length, mass and missed-cleavage limits.
@@ -572,11 +572,12 @@ key), also without '-qpx_extended'.
 @note Decoys: '-keep_decoys' keeps the decoy PSMs and decoy proteins that pass the FDR thresholds in a final result, e.g.
 for showing target and decoy score distributions (see "Final results vs. intermediates").
 @note Several input files: give all files that share the database and the search parameters to one call ('-in a.mzML b.mzML ...'). The fragment index is then built once instead of once per file, and with more than one thread the next mzML file is read while the current one is searched. Each file's outputs depend on '-Search:FDR:protein' (see "Final results vs. intermediates"), and the whole run usually takes less time than one call per file. Compare search engines in the same mode.
-@note Threads: '-threads' sets the threads of the search ('-threads 0': the physical cores the process may use, without their hardware threads); an mzML file read while the search runs takes its threads from these if they are fewer than the physical cores the process may use (otherwise, and for eight or more files, two to ten of which are read at a time, it is read with up to eight threads of its own). The post-processing of a file next to the search of the next one (from 12 threads on) and, on a GPU, the writers run on top of the search threads, and so do the readers from as many threads as physical cores; a run then gains from the hardware threads (SMT) of the cores where the process may use them, so a scheduler allocation should include the hardware threads of its cores. For many files on a machine with many cores, several processes at 16-32 threads, each searching a share of the files, finish sooner than one process at 64 threads. With many threads on a shared machine, set the environment variable OMP_WAIT_POLICY=passive: idle OpenMP threads then sleep instead of spinning, which saves CPU time at about the same wall time. Do not bind threads (OMP_PROC_BIND, OMP_PLACES, GOMP_CPU_AFFINITY), which made VerSE slower. With several input files and at least 12 threads, the post-processing of a file (protein mapping, Percolator, FDR) runs on max(9, threads/4) additional threads (in a GPU search of many files, with GNU OpenMP, a third of the threads) next to the search of the next file, which is then in memory as well; not with bound threads or 'low_memory'. Where the number of threads is limited (ulimit -u, or the pids.max of a container), fewer files are in flight (a search of many files with 96 threads has up to about 1,700 threads, most of them idle), then the search uses fewer threads.
-@note Large databases: if the available memory does not hold the index of the whole database, or the GPU cannot hold the search, VerSE splits the database into the fewest parts that fit, searches them one after the other and merges the candidates ('-Search:database:chunk_size' 0). So it does for several files where the GPU does not hold the fragment index of the whole database, but that of each part, which makes the search faster. The results are those of the whole database. (With a calibration of the masses, each part is indexed twice, which costs a search of a few files time. With more than 8 parts or '-Search:calibration:recalibrate curve', the mass errors are measured on a sample of the proteins as large as a part, so that slightly different corrections change about 1 % of the PSMs.) The available memory is that of the machine, or less within a cgroup or a Slurm job. '-Search:database:chunk_size' sets the size of the parts instead. The database is never split by itself with chimeric:enabled, low_memory or rescore_reuse:mode joint or static.
+@note Threads: '-threads' sets the threads of the search ('-threads 0': the physical cores the process may use, without their hardware threads); an mzML file read while the search runs takes its threads from these if they are fewer than the physical cores the process may use (otherwise, and for eight or more files, two to ten of which are read at a time, it is read with up to eight threads of its own). The post-processing of a file next to the search of the next one (from 12 threads on) and, on a GPU, the writers run on top of the search threads, and so do the readers from as many threads as physical cores; a run then gains from the hardware threads (SMT) of the cores where the process may use them, so a scheduler allocation should include the hardware threads of its cores. For many files on a machine with many cores, several processes at 16-32 threads, each searching a share of the files, finish sooner than one process at 64 threads. With many threads on a shared machine, set the environment variable OMP_WAIT_POLICY=passive (on Windows, VerSE does so itself): idle OpenMP threads then sleep instead of spinning, which saves CPU time at about the same wall time. Do not bind threads (OMP_PROC_BIND, OMP_PLACES, GOMP_CPU_AFFINITY), which made VerSE slower. With several input files and at least 12 threads, the post-processing of a file (protein mapping, Percolator, FDR) runs on max(9, threads/4) additional threads (in a GPU search of many files, with GNU OpenMP, a third of the threads) next to the search of the next file, which is then in memory as well; not with bound threads or 'low_memory'. Where the number of threads is limited (ulimit -u, or the pids.max of a container), fewer files are in flight (a search of many files with 96 threads has up to about 1,700 threads, most of them idle), then the search uses fewer threads.
+@note Large databases: if the available memory does not hold the index of the whole database, or the GPU cannot hold the search, VerSE splits the database into the fewest parts that fit, searches them one after the other and merges the candidates ('-Search:database:chunk_size' 0). So it does for several files where the GPU does not hold the fragment index of the whole database, but that of each part, which makes the search faster. The results are those of the whole database. (With a calibration of the masses, each part is indexed twice, which costs a search of a few files time. With more than 8 parts or '-Search:calibration:recalibrate curve', the mass errors are measured on a sample of the proteins as large as a part, so that slightly different corrections change about 1 % of the PSMs.) The available memory is that of the machine, or less within a cgroup or a Slurm job. '-Search:database:chunk_size' sets the size of the parts instead. The database is never split by itself with chimeric:enabled, low_memory 'true' or rescore_reuse:mode joint or static, nor where another search of the whole database is estimated to be faster than the parts: without a GPU, an unspecific search of few spectra is one with low_memory. The log line 'Plan' says so.
 @note Memory in chunked multi-file runs: '-Search:database:chunk_size' bounds the fragment-index memory only. With multiple '-in' files and chunking active, the preprocessed MS2 spectra of the input files stay in memory while they are searched against all partitions; if the memory does not hold those of all files, the files are searched in groups, one after the other. In fragment-index mode the search merges preliminary matches from all partitions. It retains up to '-Search:scoring:max_candidates_per_spectrum' compact matches per spectrum and scores them once after querying the last partition. Charge and isotope hypotheses remain distinct. Earlier versions applied the limit separately to each partition. The global limit can reduce accepted PSM counts. To score more candidates, increase '-Search:scoring:max_candidates_per_spectrum' and allow for additional memory and scoring time. The nonspecific peptide-mass mode still scores each partition separately. Allow about 32 bytes per retained candidate (about 1.6 GB for one million spectra at a cap of 50), plus container overhead. (Very large cohorts can also be split across separate invocations, see the sharded-FDR workflow below.)
-@note Memory: on Linux with glibc, VerSE sets glibc's malloc top pad to 64 MiB (mallopt M_TOP_PAD), so that the heap of a thread's arena is made writable at once instead of page by page (with many threads the latter kept the kernel busy; no change of results). Not if the environment sets the top pad itself (GLIBC_TUNABLES=glibc.malloc.top_pad=...), nor with OPENMS_MALLOC_DEFAULTS=0. Once the process holds more than 3/4 of the memory it may use (within the limits of its cgroup and its SLURM job), the memory that glibc's malloc keeps free is returned to the system (malloc_trim(), on a thread of its own) after each file whose outputs are written during the search (several inputs with '-out' or '-out_qpx', '-Search:FDR:protein' 0, no '-out_merged' and no '-qpx_extended'), and once after the search. Not with OPENMS_MALLOC_DEFAULTS=0. With several input files and at least 12 threads, each file in flight holds its spectra and PSMs: once a search runs on a GPU up to 3/8 of the threads, at least six (three without a GPU), next to the spectra of up to 40 files read ahead, and fewer where the memory available does not hold as many (each counted as twice the spectra of the largest file, which are estimated from those of the first one and the sizes of the files). Huge pages for glibc's malloc, which cut the page faults of a large search (a 64-thread HeLa search was 8 % faster), can be requested with GLIBC_TUNABLES=glibc.malloc.hugetlb=1 (glibc 2.35 or later, transparent huge pages 'madvise' or 'always').
+@note Memory: on Linux with glibc, VerSE sets glibc's malloc top pad to 64 MiB (mallopt M_TOP_PAD), so that the heap of a thread's arena is made writable at once instead of page by page (with many threads the latter kept the kernel busy; no change of results). Not if the environment sets the top pad itself (GLIBC_TUNABLES=glibc.malloc.top_pad=...), nor with OPENMS_MALLOC_DEFAULTS=0. Once the process holds more than 3/4 of the memory it may use (within the limits of its cgroup and its SLURM job), the memory that glibc's malloc keeps free is returned to the system (malloc_trim(), on a thread of its own) after each file whose outputs are written during the search (several inputs with '-out' or '-out_qpx', '-Search:FDR:protein' 0, no '-out_merged' and no '-qpx_extended'), and once after the search. Not with OPENMS_MALLOC_DEFAULTS=0. With the database in parts, it is also returned before each further group of files, if the files keep the spectra of the fragment evidence between the parts. With several input files and at least 12 threads, each file in flight holds its spectra and PSMs: once a search runs on a GPU up to 3/8 of the threads, at least six (three without a GPU), next to the spectra of up to 40 files read ahead, and fewer where the memory available does not hold as many (each counted as twice the spectra of the largest file, which are estimated from those of the first one and the sizes of the files). Huge pages for glibc's malloc, which cut the page faults of a large search (a 64-thread HeLa search was 8 % faster), can be requested with GLIBC_TUNABLES=glibc.malloc.hugetlb=1 (glibc 2.35 or later, transparent huge pages 'madvise' or 'always'). A search that cannot fit the memory limit of its cgroup or SLURM job ends with an error that names the memory.
 @note Exit: on Linux, VerSE hands the release of its memory at the end to a short-lived helper process, so that its caller sees the end earlier (40-80 ms for a small search, about 0.8 s for a 250,000-spectrum run; exit code and outputs unchanged). OPENMS_FAST_EXIT=0 (or false, no, off) turns this off. Caveat: the helper is a process of its own for that moment, so a parent that does not reap the children it adopts (an init process or subreaper that waits only for its own child) keeps one zombie process per run; shells, systemd, Slurm and Apptainer reap it. Not used under a debugger or tracer, nor under a seccomp filter (as in some container runtimes and systemd services).
+@note Windows: OpenMP threads that wait for work sleep, as with OMP_WAIT_POLICY=PASSIVE, unless this environment variable is set (ACTIVE: they spin).
 @note Distributed (sharded) searches: '-Search:FDR:protein' 0 on each node, then @ref TOPP_ProteomicsLFQ ('-psmFDR' and '-proteinFDR' 0.01, '-picked_proteinFDR' true, the same FASTA) on the intermediates of all shards (see "Final results vs. intermediates").
 
 <B>The command line parameters of this tool are:</B>
@@ -787,6 +788,57 @@ class VerSE :
         if (!reference.empty()) { references.push_back(std::move(reference)); }
       }
       return references;
+    }
+
+    /// A name among @p outputs that is the same file as an earlier one, or as one of @p inputs, and that name before it (both
+    /// empty: there is none). The file system decides, so that links and names in another case count where they lead to
+    /// one file. Files that exist are compared if they have the same size and time. Outputs that do not exist yet are compared
+    /// if they are in one folder and their names differ at most in the case of ASCII letters and in other characters (umlauts):
+    /// a file of the one name is written to a new folder next to them and looked for by the other name.
+    static std::pair<std::string, std::string> sameFile_(const StringList& inputs, const StringList& outputs)
+    {
+      namespace fs = std::filesystem;
+      std::map<std::string, StringList> alike;
+      for (const StringList* names : {&inputs, &outputs})
+      {
+        for (const std::string& name : *names)
+        {
+          std::error_code error; // (a file that cannot be looked up is no other one)
+          const fs::path path = fs::absolute(to_path(name), error);
+          const fs::file_status status = fs::status(path, error);
+          const bool exists = fs::is_regular_file(status) || fs::is_directory(status);
+          std::string key;
+          if (exists)
+          {
+            key = std::to_string(fs::is_directory(status) ? 0 : fs::file_size(path, error)) + " "
+                  + std::to_string(static_cast<Int64>(fs::last_write_time(path, error).time_since_epoch().count()));
+          }
+          else if (names == &outputs && status.type() == fs::file_type::not_found)
+          {
+            key = StringUtils::toLowered(from_path(fs::canonical(path.parent_path(), error) / path.filename()));
+            std::erase_if(key, [](const char c) { return static_cast<unsigned char>(c) > 127; });
+          }
+          else { continue; } // a device, a remote input
+          StringList& others = alike[key];
+          for (const std::string& other : others)
+          {
+            if (names == &inputs) { break; }
+            const fs::path other_path = fs::absolute(to_path(other), error);
+            bool same = exists ? fs::equivalent(path, other_path, error) : fs::equivalent(path.parent_path(), other_path.parent_path(), error);
+            if (same && !exists && path.filename() != other_path.filename())
+            {
+              const fs::path probe = path.parent_path() / to_path("." + File::getUniqueName(false));
+              fs::create_directory(probe, error);
+              std::ofstream(probe / path.filename()).close();
+              same = fs::exists(probe / other_path.filename(), error);
+              fs::remove_all(probe, error);
+            }
+            if (same) { return {other, name}; }
+          }
+          others.push_back(name);
+        }
+      }
+      return {};
     }
 
     /// The QPX files of one input without -qpx_extended (runs/<basename>.psm.parquet, and runs/<basename>.pg.parquet
@@ -1684,6 +1736,27 @@ class VerSE :
         }
       }
 
+      // An output that is the same file as another one or as an input would overwrite it
+      StringList outputs = out_id_list;
+      outputs.insert(outputs.end(), out_pin_list.begin(), out_pin_list.end());
+      for (const std::string& out : {out_merged, getStringOption_("summary_out"), out_qpx_dir, out_parquet_dir})
+      {
+        if (!out.empty()) { outputs.push_back(out); }
+      }
+      for (const std::string& dir : {out_qpx_dir, out_parquet_dir})
+      {
+        if (dir.empty()) { continue; }
+        for (const std::string& in_file : in_list) { outputs.push_back(dir + "/runs/" + File::stemName(in_file) + ".psm.parquet"); }
+      }
+      StringList inputs = in_list;
+      inputs.push_back(database);
+      if (const auto [first, second] = sameFile_(inputs, outputs); !second.empty())
+      {
+        OPENMS_LOG_ERROR << "The output '" << second << "' is the same file or directory as '" << first
+                         << "', which it would overwrite. Each output needs a name of its own." << endl;
+        return ILLEGAL_PARAMETERS;
+      }
+
       ProgressLogger progresslogger;
       progresslogger.setLogType(log_type_);
 
@@ -1896,20 +1969,9 @@ class VerSE :
       {
         const bool test_mode = getFlag_("test");
         // Two files at a time (setFileResultConsumer(): concurrent) where each is written to files of its own and nothing
-        // needs them in order: not with the QPX stream (quantms.psm.parquet, appended in input order), nor with an output
-        // named twice (absolute, with symbolic links resolved; hard links and names that differ in case only on a
-        // case-insensitive file system are not caught), nor with idparquet outputs (each write builds its whole PSM table
-        // in memory first).
-        bool concurrent_outputs = !early_qpx_files;
-        std::set<std::string> out_paths;
-        for (const std::string& out_name : out_id_list)
-        {
-          std::error_code error;
-          const std::filesystem::path absolute = std::filesystem::absolute(to_path(out_name), error);
-          std::string path = error ? out_name : from_path(std::filesystem::weakly_canonical(absolute, error));
-          if (error) { path = out_name; }
-          if (identificationOutputType_(out_name) == FileTypes::IDPARQUET || !out_paths.insert(path).second) { concurrent_outputs = false; }
-        }
+        // needs them in order: not with the QPX stream (quantms.psm.parquet, appended in input order). The write of an idparquet
+        // output builds the PSM table of its file in memory (see PSMArrowIO), so two of these tables are there at a time.
+        const bool concurrent_outputs = !early_qpx_files;
         sse.setFileResultConsumer([&, test_mode, early_idxml_files, early_qpx_files](Size i, const VerSEAlgorithm::SearchResult& result)
         {
           // The search's runs are written as they are where they already have what the outputs get: the database path,
@@ -2037,6 +2099,11 @@ class VerSE :
                          << ") does not match input file count (" << in_list.size() << ")." << endl;
         return INTERNAL_ERROR;
       }
+
+      // (the search itself writes the modification-analysis tables)
+      const bool mod_tables_written = mfres.aggregate.modification_analysis.tables_written
+        && std::all_of(mfres.per_file.begin(), mfres.per_file.end(),
+                       [](const VerSEAlgorithm::SearchResult& file) { return file.modification_analysis.tables_written; });
 
       // The output directories hold the files of this run only: the Parquet files of an earlier run into the same
       // directory (of other inputs, or views this run does not write, e.g. a pg file without protein inference) would
@@ -2243,8 +2310,11 @@ class VerSE :
         {
           OPENMS_LOG_ERROR << "The pooled evaluation of the " << in_list.size() << " inputs failed"
                            << (out_merged.empty() ? std::string() : " (-out_merged " + out_merged + ")") << ": " << e.what()
-                           << ". The run fails; its per-file outputs are written below with the PSMs of each input at "
-                           << "FDR:PSM, before the protein FDR: they are not its final result." << endl;
+                           << (merged_done || user_protein_fdr <= 0.0 // the per-file outputs are complete
+                               ? ". The run fails, but its per-file outputs, written below, are not affected; only the "
+                                 "pooled outputs are missing or incomplete."
+                               : ". The run fails; its per-file outputs are written below with the PSMs of each input at "
+                                 "FDR:PSM, before the protein FDR: they are not its final result.") << endl;
           // Do NOT propagate yet; the per-file outputs and the report follow.
           pooled_error = CANNOT_WRITE_OUTPUT_FILE;
         }
@@ -3039,7 +3109,7 @@ class VerSE :
         }
         if (!out_qpx_dir.empty()) { add_manifest("QPX parquet", {out_qpx_dir}); }
         if (!out_parquet_dir.empty()) { add_manifest("OpenMS parquet", {out_parquet_dir}); }
-        if (!out_mod_analysis_dir.empty() && open_search_mode) { add_manifest("mod-analysis tables", {out_mod_analysis_dir}); }
+        if (!out_mod_analysis_dir.empty() && open_search_mode && mod_tables_written) { add_manifest("mod-analysis tables", {out_mod_analysis_dir}); }
 
         // -- Command-line report. --
         if (!no_summary)
@@ -3197,6 +3267,11 @@ class VerSE :
                          << (out_merged.empty() ? std::string() : " (-out_merged " + out_merged + ")") << "." << endl;
         return pooled_error;
       }
+      if (!mod_tables_written)
+      {
+        OPENMS_LOG_ERROR << "VerSE failed to write one or more modification-analysis tables (-out_mod_analysis_dir " << out_mod_analysis_dir << ")." << endl;
+        return CANNOT_WRITE_OUTPUT_FILE;
+      }
       return EXECUTION_OK;
     }
 };
@@ -3205,6 +3280,11 @@ int main(int argc, const char** argv)
 {
 #ifdef VERSE_GLIBC_MALLOC
   configureMalloc();
+#endif
+#if defined(_MSC_VER) && defined(_OPENMP)
+  // Waiting threads sleep instead of spinning. The runtime reads this when its DLL is loaded: at the first use of OpenMP, after
+  // this line (/DELAYLOAD in CMakeLists.txt).
+  if (std::getenv("OMP_WAIT_POLICY") == nullptr) { _putenv_s("OMP_WAIT_POLICY", "PASSIVE"); }
 #endif
   VerSE tool;
   const int exit_code = tool.main(argc, argv);

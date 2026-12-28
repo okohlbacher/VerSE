@@ -34,6 +34,7 @@
 #include <OpenMS/KERNEL/Peak1D.h>
 #include <OpenMS/MATH/MathFunctions.h>
 #include <OpenMS/QC/QCBase.h>
+#include <OpenMS/SYSTEM/PathUtils.h>
 #include <OpenMS/SYSTEM/SysInfo.h>
 #ifdef _OPENMP
   #include <omp.h>
@@ -62,15 +63,17 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <boost/sort/sort.hpp>
 #include <future>
 #include <shared_mutex>
 #if defined(WITH_CUDA) || defined(WITH_METAL)
+  #include "GPU/DeviceLayouts.h"
+  #include "GPU/DevicePlan.h"
   #include "GPU/FragmentCounter.h"
   #include "GPU/FragmentCounterCommon.h"
+  #include "GPU/FragmentWindows.h"
 #endif
 #if defined(WITH_METAL)
   #define OPENMS_GPU_BACKEND "Metal"
@@ -905,7 +908,7 @@ namespace OpenMS
   }
 
   template <typename FragmentSink>
-  void FragmentIndex::generatePeptidoformFragments_(FragmentSink& fragments, FragmentSink& electron_fragments, const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+  void FragmentIndex::generatePeptidoformFragments_(FragmentSink& fragments, FragmentSink& electron_fragments, std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                                     const size_t peptide_idx, std::vector<double>& mod_masses) const
   {
     const Peptide& peptide = fi_peptides_[peptide_idx];
@@ -945,7 +948,7 @@ namespace OpenMS
     return mass;
   }
 
-  float FragmentIndex::packedEntryMz_(size_t e, const std::vector<FASTAFile::FASTAEntry>& fasta_entries) const
+  float FragmentIndex::packedEntryMz_(size_t e, std::span<const FASTAFile::FASTAEntry> fasta_entries) const
   {
     const UInt32 mother_mask = entry_sites_ ? ENTRY_MOTHER_MASK_ : ~UInt32{0};
     const Peptide& mother = fi_peptides_[entry_words_[e].word_ & mother_mask];
@@ -974,6 +977,22 @@ namespace OpenMS
 
   namespace
   {
+    // The first exception of the threads of an OpenMP region (std::bad_alloc of their buffers): one that leaves the region
+    // ends the program, so it is caught in the region, kept here and rethrown after the region
+    struct RegionError
+    {
+      std::atomic_flag taken = ATOMIC_FLAG_INIT; // (no omp critical: that of libomp is shared by all indices built at a time)
+      std::exception_ptr error;
+      void keep() noexcept
+      {
+        if (!taken.test_and_set()) error = std::current_exception();
+      }
+      void rethrow() const
+      {
+        if (error) std::rethrow_exception(error);
+      }
+    };
+
     // Gives the memory pages of a large buffer back to the operating system with the OpenMP
     // threads, so that the deallocation that follows has no pages left to unmap. Unmapping the
     // ~2 GB of a proteome-wide index is otherwise a serial step of 0.2 - 0.4 s per search.
@@ -1062,6 +1081,7 @@ namespace OpenMS
     std::vector<Peptide>().swap(fi_peptides_);
     std::vector<uint32_t>().swap(mass_bins_);
     std::vector<RemovedOccurrence>().swap(removed_occurrences_);
+    occurrences_lost_ = false;
     std::vector<SpanRepeat_>().swap(span_repeats_);
     span_repeat_entries_ = 0;
     std::vector<float>().swap(bucket_min_mz_);
@@ -1114,7 +1134,7 @@ namespace OpenMS
 
   AASequence FragmentIndex::reconstructModifiedSequence(
     const Peptide& peptide,
-    const std::vector<FASTAFile::FASTAEntry>& fasta_entries) const
+    std::span<const FASTAFile::FASTAEntry> fasta_entries) const
   {
     const string& protein_seq = fasta_entries[peptide.protein_idx].sequence;
     AASequence seq = unmodifiedSequence(protein_seq, peptide.sequence_.first, peptide.sequence_.second);
@@ -1182,7 +1202,7 @@ namespace OpenMS
     return seq;
   }
 
-  bool FragmentIndex::reconstructModifiedResidues(const Peptide& peptide, const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+  bool FragmentIndex::reconstructModifiedResidues(const Peptide& peptide, std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                                   std::vector<const Residue*>& residues, const ResidueModification*& n_term_mod,
                                                   const ResidueModification*& c_term_mod) const
   {
@@ -1232,7 +1252,7 @@ namespace OpenMS
   }
 
   int FragmentIndex::realizePrefixLength(const Peptide& mother,
-                                         const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+                                         std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                          double target_mh_plus,
                                          double tolerance_lower_magnitude,
                                          double tolerance_upper_magnitude,
@@ -1271,7 +1291,7 @@ namespace OpenMS
 
   AASequence FragmentIndex::reconstructRealizedSubSequence(
       const Peptide& mother,
-      const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+      std::span<const FASTAFile::FASTAEntry> fasta_entries,
       size_t realized_length,
       uint32_t subset_bitmask) const
   {
@@ -1334,20 +1354,6 @@ namespace OpenMS
     return seq;
   }
 
-
-  /// Compute precursor m/z at charge 1 (M+H)+ directly from amino acid chars.
-  /// Formula: (sum_of_internal_masses + H2O + proton) / 1
-  static float computePrecursorMzFromChars(const char* seq, size_t len, const std::array<double, 128>& table)
-  {
-    // M+H = sum(internal masses) + H2O + proton
-    static const double water = Residue::getInternalToFull().getMonoWeight(); // 18.0105646834
-    double mass = water + Constants::PROTON_MASS_U;
-    for (size_t i = 0; i < len; ++i)
-    {
-      mass += table[static_cast<unsigned char>(seq[i])];
-    }
-    return static_cast<float>(mass);
-  }
 
 #if defined(__GLIBCXX__) && defined(_OPENMP)
   namespace
@@ -1663,7 +1669,7 @@ namespace OpenMS
     std::sort(peptides.begin(), peptides.end(), by_mz_then_protein);
   }
 
-  void FragmentIndex::generateMothers_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries)
+  void FragmentIndex::generateMothers_(std::span<const FASTAFile::FASTAEntry> fasta_entries)
   {
     // Residue-mass table already initialized by the caller (generatePeptides).
     // Still need the modification tables for fixed-mod deltas.
@@ -1890,6 +1896,30 @@ namespace OpenMS
     // enumerates the same ones.
     constexpr size_t MAX_ENUMERATED_SLOTS = 31;
 
+    // Which sequences estimateSize() samples: std::hash as libstdc++ has it (MurmurHash64A), written out, as other standard
+    // libraries have others. The sample, and with it the number of parts planned, is then the same on every platform.
+    uint64_t sampleHash(const std::string_view sequence)
+    {
+      constexpr uint64_t factor = 0xc6a4a7935bd1e995ull;
+      const size_t whole = sequence.size() / 8 * 8;
+      uint64_t hash = 0xc70f6907ull ^ (sequence.size() * factor);
+      for (size_t i = 0; i < whole; i += 8)
+      {
+        uint64_t word;
+        std::memcpy(&word, sequence.data() + i, 8);
+        word *= factor;
+        hash = (hash ^ ((word ^ (word >> 47)) * factor)) * factor;
+      }
+      if (whole < sequence.size())
+      {
+        uint64_t word = 0;
+        for (size_t i = sequence.size(); i-- > whole;) word = word << 8 | static_cast<unsigned char>(sequence[i]);
+        hash = (hash ^ word) * factor;
+      }
+      hash = (hash ^ (hash >> 47)) * factor;
+      return hash ^ (hash >> 47);
+    }
+
     // The smallest x' >= x with at most max_set_bits bits set, or a value >= end if there is none below end
     // (end <= 2^32). Every number in [x, x + lowest set bit of x) keeps all bits of x and has at least as many set;
     // so while x has too many, the next candidate is x plus its lowest set bit.
@@ -1939,9 +1969,17 @@ namespace OpenMS
         }
       }
     }
+
+    size_t countResidues(std::span<const FASTAFile::FASTAEntry> db, const Size first, const Size last)
+    {
+      size_t residues = 0;
+#pragma omp parallel for schedule(static) reduction(+: residues) if (last - first >= 4096)
+      for (SignedSize i = static_cast<SignedSize>(first); i < static_cast<SignedSize>(last); ++i) { residues += db[i].sequence.size(); }
+      return residues;
+    }
   } // namespace
 
-  void FragmentIndex::generatePeptides(const std::vector<FASTAFile::FASTAEntry>& fasta_entries)
+  void FragmentIndex::generatePeptides(std::span<const FASTAFile::FASTAEntry> fasta_entries)
   {
     enumerate_(fasta_entries, 0, fasta_entries.size(), nullptr);
   }
@@ -1955,19 +1993,27 @@ namespace OpenMS
     }
   }
 
-  VerSEResources::SearchSize FragmentIndex::estimateSize(const std::vector<FASTAFile::FASTAEntry>& db, const Size first, Size last)
+  VerSEResources::SearchSize FragmentIndex::estimateSize(std::span<const FASTAFile::FASTAEntry> db, const Size first, Size last, const MSExperiment* const spectra)
   {
     constexpr size_t SAMPLED_RESIDUES = 250'000; // the peptides of about so many are generated
     constexpr size_t SAMPLED_PEPTIDES = 100'000; // the fragments of about so many of these are counted
     clear();
     VerSEResources::SearchSize size;
     last = std::min(last, db.size());
-    for (Size i = first; i < last; ++i) size.residues += db[i].sequence.size();
+    size.residues = countResidues(db, first, last);
     estimate_stride_ = std::max<size_t>(1, size.residues / SAMPLED_RESIDUES);
     {
       struct Reset { size_t& stride; ~Reset() { stride = 0; } } reset{estimate_stride_}; // (also if it throws)
       enumerate_(db, first, last, nullptr);
       size.peptides = fi_peptides_.size() * estimate_stride_;
+      std::vector<std::pair<float, float>> windows;
+      if (spectra != nullptr && !precursorWindows_(*spectra, false, windows, getTolerances())) { size.candidates = std::numeric_limits<double>::infinity(); }
+      for (const auto& [lo, hi] : windows)
+      {
+        const auto from = std::lower_bound(fi_peptides_.begin(), fi_peptides_.end(), lo, [](const Peptide& a, float b) { return a.precursor_mz_ < b; });
+        const auto to = std::upper_bound(from, fi_peptides_.end(), hi, [](float b, const Peptide& a) { return b < a.precursor_mz_; });
+        size.candidates += double(to - from) * double(estimate_stride_);
+      }
     }
 
     struct Counter
@@ -2003,7 +2049,7 @@ namespace OpenMS
   }
 
   Size FragmentIndex::databaseParts(const std::function<VerSEResources::SearchSize(Size)>& largest_part, const size_t memory_whole, const size_t memory_parts,
-                                    size_t& index_memory, size_t* by_total, const size_t reserve, const bool parts_for_index) const
+                                    size_t& index_memory, size_t* by_total, const size_t reserve, const bool parts_for_index, bool* const on_gpu) const
   {
     if (by_total != nullptr) *by_total = 0;
     // A small index fits the CPU at least: decided without a GPU call (startGPUContext() makes the context meanwhile)
@@ -2020,8 +2066,10 @@ namespace OpenMS
       std::function<bool(const VerSEResources::SearchSize&)> index_fits;
       const std::function<bool(const VerSEResources::SearchSize&)> gpu_holds = gpuHolds_(size, total, for_index ? &index_fits : nullptr);
       index_memory = !isOpenSearchMode_() && gpu_holds && gpu_holds(size) ? VerSEResources::indexMemory(size, true) : host_memory;
-      return VerSEResources::databaseParts(largest_part, memory_whole, memory_parts, !isOpenSearchMode_(), gpu_holds, always,
-                                           device_index && deviceIndexInMemory(gpuTestHooks_().total_memory), reserve, index_fits); // (the main memory holds it in any case)
+      const Size n = VerSEResources::databaseParts(largest_part, memory_whole, memory_parts, !isOpenSearchMode_(), gpu_holds, always,
+                                                   device_index && deviceIndexInMemory(gpuTestHooks_().total_memory), reserve, index_fits); // (the main memory holds it in any case)
+      if (on_gpu != nullptr) *on_gpu = n > 1 && gpu_holds && gpu_holds(largest_part(n));
+      return n;
     };
     const Size by_quarter = parts(by_total);
     if (by_total == nullptr || *by_total == 0 || by_quarter == 1) return by_quarter;
@@ -2029,6 +2077,12 @@ namespace OpenMS
     // parts have to fit the free memory of the device as well, which the build of a part does not ask again for
     *by_total = 0;
     return parts(nullptr);
+  }
+
+  bool FragmentIndex::lowMemoryFindsSame() const
+  {
+    const PeptidoformRendering_ rendering = peptidoformRendering_();
+    return rendering.runs_hold_peptidoforms && rendering.unique_variable_renderings;
   }
 
   size_t FragmentIndex::partMemory(const VerSEResources::SearchSize& part, bool& on_gpu) const
@@ -2040,7 +2094,7 @@ namespace OpenMS
     return VerSEResources::indexMemory(part, true) + (device_index ? VerSEResources::deviceIndexMemory(part) : 0);
   }
 
-  void FragmentIndex::enumerate_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+  void FragmentIndex::enumerate_(std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                  Size first, Size last, const DigestBatch* owners)
   {
       mass_bins_.clear(); // (of the peptides before; build() fills it again)
@@ -2093,8 +2147,7 @@ namespace OpenMS
       vector<PaddedPeptides> thread_peptides(num_threads);
       // A tryptic digest with two missed cleavages yields about one peptide per three residues. Reserving one per two
       // spares the per-thread vectors their reallocation copies in the common case; untouched pages cost nothing.
-      size_t total_residues = 0;
-      for (Size i = first; i < last; ++i) total_residues += fasta_entries[i].sequence.size();
+      const size_t total_residues = countResidues(fasta_entries, first, last);
       const size_t est_per_thread = std::max((last - first) * 5, total_residues / 2) / num_threads + 1;
       for (int t = 0; t < num_threads; ++t)
       {
@@ -2269,8 +2322,10 @@ namespace OpenMS
 
       vector<pair<size_t, size_t>> digested_peptides;
       vector<size_t> cleavage_sites;
+      RegionError digest_error;
       #pragma omp parallel for private(digested_peptides, cleavage_sites)
       for (SignedSize protein_idx = first; protein_idx < (SignedSize)last; ++protein_idx)
+      try
       {
 #ifdef _OPENMP
         const int tid = omp_get_thread_num();
@@ -2318,7 +2373,7 @@ namespace OpenMS
           {
             const std::string_view sub(protein.sequence.data() + digested_peptide.first, digested_peptide.second);
             // estimateSize(): a sample of the sequences, all repeats of each
-            if (estimate_stride_ > 1 && std::hash<std::string_view>{}(sub) % estimate_stride_ != 0) continue;
+            if (estimate_stride_ > 1 && sampleHash(sub) % estimate_stride_ != 0) continue;
             if (std::any_of(sub.begin(), sub.end(), is_unindexable))
             {
               #pragma omp atomic
@@ -2331,6 +2386,11 @@ namespace OpenMS
           emit_entries(tid, protein_idx, digested_peptide.first, digested_peptide.second, dedup_spans);
         }
       }
+      catch (...)
+      {
+        digest_error.keep();
+      }
+      digest_error.rethrow();
       if (dedup_spans)
       {
         size_t num_spans = 0;
@@ -2368,6 +2428,8 @@ namespace OpenMS
           vector<Span>().swap(thread_spans[t]);
         }
         vector<vector<SpanRepeat_>> chunk_repeats(num_chunks);
+        size_t num_repeats = 0;
+        RegionError span_error;
         #pragma omp parallel
         {
 #ifdef _OPENMP
@@ -2378,8 +2440,10 @@ namespace OpenMS
           vector<size_t> kept; // the distinct spans of the current key (positions in spans)
           vector<size_t> kept_entries; // and their numbers of entries
           size_t suppressed = 0; // entries the repeated spans would have had
+          size_t repeats = 0;
           #pragma omp for schedule(dynamic)
           for (SignedSize c = 0; c < static_cast<SignedSize>(num_chunks); ++c)
+          try
           {
             // The spans of a key together, each key's in (protein, start) order: the first of every group of equal spans is kept
             std::sort(spans.get() + chunk_start[c], spans.get() + chunk_start[c + 1], [](const Span& a, const Span& b)
@@ -2399,7 +2463,8 @@ namespace OpenMS
                 if (first.length == span.length && std::memcmp(first_protein.data() + first.start, protein.data() + span.start, span.length) == 0
                     && isProteinNTerminal_(first_protein, first.start) == nterm && (first.start + first.length == first_protein.size()) == cterm)
                 {
-                  chunk_repeats[c].push_back({first.protein, span.protein, first.start, span.start, span.length});
+                  if (!occurrences_lost_) chunk_repeats[c].push_back({first.protein, span.protein, first.start, span.start, span.length});
+                  ++repeats;
                   suppressed += kept_entries[j];
                   repeated = true;
                   break;
@@ -2412,13 +2477,18 @@ namespace OpenMS
               kept_entries.push_back(thread_peptides[tid].size() - before);
             }
           }
+          catch (...)
+          {
+            span_error.keep();
+          }
           #pragma omp atomic
           span_repeat_entries_ += suppressed;
+          #pragma omp atomic
+          num_repeats += repeats;
         }
+        span_error.rethrow();
         spans.reset();
-        size_t num_repeats = 0;
-        for (const vector<SpanRepeat_>& part : chunk_repeats) num_repeats += part.size();
-        span_repeats_.reserve(num_repeats);
+        if (!occurrences_lost_) span_repeats_.reserve(num_repeats);
         for (vector<SpanRepeat_>& part : chunk_repeats)
         {
           span_repeats_.insert(span_repeats_.end(), part.begin(), part.end());
@@ -2648,7 +2718,7 @@ namespace OpenMS
   }
 
   void FragmentIndex::renderPeptidoform_(const Peptide& peptide,
-                                         const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+                                         std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                          const PeptidoformRendering_& rendering,
                                          std::vector<uint32_t>& tokens) const
   {
@@ -2682,7 +2752,7 @@ namespace OpenMS
   }
 
   bool FragmentIndex::samePeptidoform_(const Peptide& a, const Peptide& b,
-                                       const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+                                       std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                        const PeptidoformRendering_& rendering,
                                        std::vector<uint32_t>& tokens_a, std::vector<uint32_t>& tokens_b) const
   {
@@ -2713,7 +2783,7 @@ namespace OpenMS
   }
 
   FragmentIndex::ChunkMerger::ChunkMerger(const FragmentIndex& index,
-                                           const std::vector<FASTAFile::FASTAEntry>& database, size_t offset)
+                                           std::span<const FASTAFile::FASTAEntry> database, size_t offset)
     : index_(index), database_(database), offset_(offset), rendering_(index.peptidoformRendering_())
   {
     if (index.isPeptideMassMode() || database.size() > std::numeric_limits<UInt32>::max() || offset > database.size())
@@ -2752,21 +2822,20 @@ namespace OpenMS
         c.ions = scores[k].ions;
       }
       c.peptide.protein_idx += static_cast<UInt32>(offset_);
-      // Local hits are ranked and the worst retained rank only improves. As in build(),
-      // equivalence to one index assumes peptide renderings distinguish different masses.
+      // Local hits are ranked and the worst retained rank only improves. As in build(), entries of different mass are
+      // different peptidoforms, also if they render alike.
       if (retained.size() == limit && !better(c, retained.back())) break;
       if (index_.deduplicate_ && !index_.unique_keys_)
       {
         const auto duplicate = [&](const RankedPeptide& old)
         {
-          if (c.charge != old.charge || c.isotope != old.isotope) return false;
+          if (c.charge != old.charge || c.isotope != old.isotope || c.peptide.precursor_mz_ != old.peptide.precursor_mz_) return false;
           if (!rendering_.runs_hold_peptidoforms)
           {
             return index_.reconstructModifiedSequence(c.peptide, database_).toString()
                 == index_.reconstructModifiedSequence(old.peptide, database_).toString();
           }
-          return c.peptide.precursor_mz_ == old.peptide.precursor_mz_
-              && index_.samePeptidoform_(c.peptide, old.peptide, database_, rendering_, lhs, rhs);
+          return index_.samePeptidoform_(c.peptide, old.peptide, database_, rendering_, lhs, rhs);
         };
         const auto old = std::find_if(retained.begin(), retained.end(), duplicate);
         if (old != retained.end())
@@ -2797,17 +2866,26 @@ namespace OpenMS
     }
   }
 
-  Size FragmentIndex::deduplicateByString_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries)
+  Size FragmentIndex::deduplicateByString_(std::span<const FASTAFile::FASTAEntry> fasta_entries)
   {
     // The definition of peptide:deduplicate, literally (OpenMS #10394): group by a hash of the rendered sequence,
-    // compare the strings within a group, keep the first entry of every string. build() uses it only for
-    // configurations in which equal renderings need not have equal precursor m/z (see PeptidoformRendering_).
+    // compare the strings within a group, keep the first entry of every string and mass. (Two modifications can have one
+    // name and two masses. Without the mass, a part of the database would keep the heavier entry if the lighter one is in
+    // another part only.) build() uses it only for configurations in which equal renderings need not have equal precursor
+    // m/z (see PeptidoformRendering_).
     std::vector<std::pair<size_t, Size>> fingerprints(fi_peptides_.size());
-#pragma omp parallel for default(none) shared(fingerprints, fasta_entries)
+    RegionError rendering_error;
+#pragma omp parallel for default(none) shared(fingerprints, fasta_entries, rendering_error)
     for (SignedSize i = 0; i < static_cast<SignedSize>(fi_peptides_.size()); ++i)
+    try
     {
       fingerprints[i] = {std::hash<std::string> {}(reconstructModifiedSequence(fi_peptides_[i], fasta_entries).toString()), static_cast<Size>(i)};
     }
+    catch (...)
+    {
+      rendering_error.keep();
+    }
+    rendering_error.rethrow();
     // Original index breaks hash ties so the first representative is stable.
     std::sort(fingerprints.begin(), fingerprints.end());
     std::vector<uint8_t> duplicate(fi_peptides_.size(), 0);
@@ -2822,11 +2900,12 @@ namespace OpenMS
       }
       if (end - begin > 1)
       {
-        std::unordered_map<std::string, Size> first_of; // rendered peptidoform -> its first (kept) entry
+        std::map<std::pair<std::string, float>, Size> first_of; // rendered peptidoform, mass -> its first (kept) entry
         for (Size i = begin; i < end; ++i)
         {
           const Size index = fingerprints[i].second;
-          const auto [it, inserted] = first_of.emplace(reconstructModifiedSequence(fi_peptides_[index], fasta_entries).toString(), index);
+          const auto [it, inserted] = first_of.emplace(
+            std::pair(reconstructModifiedSequence(fi_peptides_[index], fasta_entries).toString(), fi_peptides_[index].precursor_mz_), index);
           duplicate[index] = ! inserted;
           if (! inserted) removed_entries.emplace_back(it->second, index);
         }
@@ -2931,14 +3010,40 @@ namespace OpenMS
       }
     };
 
+    /// Memory of zeros from the system (calloc()): a large block costs nothing until the threads that count write to it
+    template <typename T>
+    struct ZeroedAllocator
+    {
+      using value_type = T;
+      ZeroedAllocator() = default;
+      template <typename U> ZeroedAllocator(const ZeroedAllocator<U>&) {}
+      T* allocate(const size_t n)
+      {
+        if (void* const memory = std::calloc(n, sizeof(T))) return static_cast<T*>(memory);
+        throw std::bad_alloc();
+      }
+      void deallocate(T* memory, size_t) { std::free(memory); }
+      template <typename U> void construct(U*) {} // (it is zero)
+      template <typename U> bool operator==(const ZeroedAllocator<U>&) const { return true; }
+    };
+    /// Per portion of the peptides and bin of the fragments: a number (gigabytes for a large database)
+    using CountTable = std::vector<size_t, ZeroedAllocator<size_t>>;
+
     // Turns the counts of the first pass (a row of num_bins per portion) into the position at which each portion fills each
     // bin; returns the number of fragments
-    size_t countsToPositions(std::vector<size_t>& table, const size_t num_bins)
+    size_t countsToPositions(CountTable& table, const size_t num_bins)
     {
       std::vector<size_t> bin_position(num_bins, 0);
-      for (size_t row = 0; row < table.size(); row += num_bins)
+      constexpr size_t width = 512; // the bins that a thread takes at a time, down all rows
+      const SignedSize blocks = static_cast<SignedSize>((num_bins + width - 1) / width);
+      #pragma omp parallel for schedule(static)
+      for (SignedSize block = 0; block < blocks; ++block)
       {
-        for (size_t bin = 0; bin < num_bins; ++bin) bin_position[bin] += table[row + bin];
+        const size_t first = block * width, end = std::min(first + width, num_bins);
+        for (size_t row = 0; row < table.size(); row += num_bins)
+        {
+          for (size_t bin = first; bin < end; ++bin) bin_position[bin] += table[row + bin];
+        }
       }
       size_t total = 0;
       for (size_t& position : bin_position)
@@ -2947,13 +3052,18 @@ namespace OpenMS
         position = total;
         total += count;
       }
-      for (size_t row = 0; row < table.size(); row += num_bins)
+      #pragma omp parallel for schedule(static)
+      for (SignedSize block = 0; block < blocks; ++block)
       {
-        for (size_t bin = 0; bin < num_bins; ++bin)
+        const size_t first = block * width, end = std::min(first + width, num_bins);
+        for (size_t row = 0; row < table.size(); row += num_bins)
         {
-          const size_t count = table[row + bin];
-          table[row + bin] = bin_position[bin];
-          bin_position[bin] += count;
+          for (size_t bin = first; bin < end; ++bin)
+          {
+            const size_t count = table[row + bin];
+            table[row + bin] = bin_position[bin];
+            bin_position[bin] += count;
+          }
         }
       }
       return total;
@@ -2982,17 +3092,19 @@ namespace OpenMS
 
       constexpr size_t num_cells = size_t(1) << MZ_BIN_SHIFT; // distinct m/z values of a bin
       bool binned = true;
+      RegionError error;
       #pragma omp parallel
       {
         std::vector<FragmentT> scratch;
-        std::vector<uint32_t> cell_next(num_cells);
+        std::vector<uint32_t> cell_next; // (allocated in the loop, where an exception is caught)
         #pragma omp for schedule(dynamic)
         for (SignedSize b = 0; b < num_bins; ++b)
+        try
         {
           const uint32_t id = bins[b].first;
           FragmentT* const bin = data + bins[b].second;
           const size_t n = bins[b + 1].second - bins[b].second;
-          std::fill(cell_next.begin(), cell_next.end(), 0u);
+          cell_next.assign(num_cells, 0u);
           bool in_bin = (n < std::numeric_limits<uint32_t>::max());
           for (size_t k = 0; k < n && in_bin; ++k)
           {
@@ -3017,12 +3129,17 @@ namespace OpenMS
           for (size_t k = 0; k < n; ++k) scratch[cell_next[std::bit_cast<uint32_t>(bin[k].fragment_mz_) & (num_cells - 1)]++] = bin[k];
           std::copy(scratch.begin(), scratch.begin() + n, bin);
         }
+        catch (...)
+        {
+          error.keep();
+        }
       }
+      error.rethrow();
       return binned;
     }
   }
 
-  void FragmentIndex::build(const std::vector<FASTAFile::FASTAEntry>& fasta_entries)
+  void FragmentIndex::build(std::span<const FASTAFile::FASTAEntry> fasta_entries)
   {
     build(fasta_entries, {});
   }
@@ -3111,13 +3228,13 @@ namespace OpenMS
     };
   } // namespace
 
-  void FragmentIndex::build(const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+  void FragmentIndex::build(std::span<const FASTAFile::FASTAEntry> fasta_entries,
                             const std::function<const MSExperiment*(Size)>& searched_spectra, const Tolerances* reach)
   {
       buildImpl_(fasta_entries, searched_spectra, nullptr, 0, reach);
   }
 
-  void FragmentIndex::validatePartition(const std::vector<FASTAFile::FASTAEntry>& db, Size batch, float width)
+  void FragmentIndex::validatePartition(std::span<const FASTAFile::FASTAEntry> db, Size batch, float width)
   {
     const auto require = [](bool condition, const char* message)
     {
@@ -3146,7 +3263,7 @@ namespace OpenMS
     for (const auto& slots : variable_mod_table_) check(slots);
   }
 
-  void FragmentIndex::partition(const std::vector<FASTAFile::FASTAEntry>& db, Size batch, MassBins& bins)
+  void FragmentIndex::partition(std::span<const FASTAFile::FASTAEntry> db, Size batch, MassBins& bins)
   {
     validatePartition(db, batch, bins.width);
     const auto rule = EnzymaticDigestion::SimpleCleavageRule::parse(ProteaseDB::getInstance()->getEnzyme(digestion_enzyme_)->getRegEx());
@@ -3159,7 +3276,7 @@ namespace OpenMS
       if (buffer.empty()) return;
       std::ofstream out;
       out.exceptions(std::ios::badbit | std::ios::failbit);
-      out.open(bins.path(i), std::ios::binary | (bins.counts[i] ? std::ios::app : std::ios::trunc));
+      out.open(to_path(bins.path(i)), std::ios::binary | (bins.counts[i] ? std::ios::app : std::ios::trunc));
       out.write(reinterpret_cast<const char*>(buffer.data()), buffer.size() * sizeof(Peptide));
       out.close();
       bins.counts[i] += buffer.size();
@@ -3225,7 +3342,7 @@ namespace OpenMS
     return result;
   }
 
-  void FragmentIndex::buildBin(const std::vector<FASTAFile::FASTAEntry>& db, const MassBins& bins, Size bin)
+  void FragmentIndex::buildBin(std::span<const FASTAFile::FASTAEntry> db, const MassBins& bins, Size bin)
   {
     buildImpl_(db, {}, &bins, bin);
     // This subset has no record of duplicate occurrences in the global FASTA.
@@ -3233,9 +3350,35 @@ namespace OpenMS
     protein_lengths_.clear();
   }
 
-  void FragmentIndex::buildImpl_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+  FragmentIndex::KeptPeptides FragmentIndex::keepPeptides()
+  {
+    KeptPeptides kept;
+    if (is_build_ && !is_peptide_mass_mode_) { kept = {std::move(fi_peptides_), fragment_bound_}; }
+    clear();
+    return kept;
+  }
+
+  void FragmentIndex::buildPart(std::span<const FASTAFile::FASTAEntry> db)
+  {
+    buildImpl_(db, {}, nullptr, 0, nullptr, nullptr, BuildOf_::PART);
+  }
+
+  FragmentIndex::KeptPeptides FragmentIndex::partPeptides(std::span<const FASTAFile::FASTAEntry> db)
+  {
+    buildImpl_(db, {}, nullptr, 0, nullptr, nullptr, BuildOf_::PART_PEPTIDES);
+    KeptPeptides kept {std::move(fi_peptides_), fragment_bound_};
+    clear();
+    return kept;
+  }
+
+  void FragmentIndex::buildAgain(std::span<const FASTAFile::FASTAEntry> db, KeptPeptides&& kept)
+  {
+    buildImpl_(db, {}, nullptr, 0, nullptr, &kept);
+  }
+
+  void FragmentIndex::buildImpl_(std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                  const std::function<const MSExperiment*(Size)>& searched_spectra,
-                                 const MassBins* bins, Size bin, const Tolerances* reach)
+                                 const MassBins* bins, Size bin, const Tolerances* reach, KeptPeptides* kept, const BuildOf_ of)
   {
       // A rebuild replaces the previous database. generatePeptides() appends, so stale
       // peptides would otherwise be kept and their coordinates interpreted against the
@@ -3248,9 +3391,19 @@ namespace OpenMS
           + (!has_backend ? "OpenMS was built without a GPU backend" : bins != nullptr ? "a database partitioned by mass is searched on the CPU"
                                                                                                  : "'low_memory' searches on the CPU") + ".");
       }
-      protein_lengths_.reserve(fasta_entries.size());
-      for (const auto& e : fasta_entries)
+      occurrences_lost_ = kept != nullptr || of != BuildOf_::DATABASE;
+      protein_lengths_.resize(fasta_entries.size());
+      bool too_long = false;
+#pragma omp parallel for schedule(static) reduction(||: too_long) if (fasta_entries.size() >= 4096)
+      for (SignedSize i = 0; i < static_cast<SignedSize>(fasta_entries.size()); ++i)
       {
+        const Size length = fasta_entries[i].sequence.size();
+        protein_lengths_[i] = static_cast<uint32_t>(length);
+        too_long = too_long || length > std::numeric_limits<uint16_t>::max();
+      }
+      for (Size i = 0; too_long && i < fasta_entries.size(); ++i) // (the first one)
+      {
+        const FASTAFile::FASTAEntry& e = fasta_entries[i];
         // Peptide coordinates (start offset, length) are stored as 16-bit values in
         // Peptide::sequence_, so a FASTA entry must not exceed 65535 residues. Beyond that,
         // the start-offset cast to uint16_t in generatePeptides()/generateMothers_ would
@@ -3264,7 +3417,6 @@ namespace OpenMS
             "Split long contigs / six-frame-translated frames into windows of at most 65535 residues "
             "(with overlap >= peptide:max_size so no peptide is lost across a split) before building the index.");
         }
-        protein_lengths_.push_back(static_cast<uint32_t>(e.sequence.size()));
       }
 
       if (bins)
@@ -3301,14 +3453,20 @@ namespace OpenMS
         {
           std::ifstream input;
           input.exceptions(std::ios::badbit | std::ios::failbit);
-          input.open(bins->path(bin), std::ios::binary);
+          input.open(to_path(bins->path(bin)), std::ios::binary);
           input.read(reinterpret_cast<char*>(fi_peptides_.data()), fi_peptides_.size() * sizeof(Peptide));
         }
         sortGenerated_();
       }
+      else if (kept != nullptr)
+      {
+        initResidueMassTable_();
+        initModificationTables_();
+        fi_peptides_ = std::move(kept->peptides);
+      }
       else generatePeptides(fasta_entries);
       // Peptide-mass mode: the entries carry the modification sites of their prefix in the bits the mother indices leave free
-      entry_sites_ = is_peptide_mass_mode_ && fi_peptides_.size() <= size_t(ENTRY_MOTHER_MASK_) + 1;
+      entry_sites_ = is_peptide_mass_mode_ && fi_peptides_.size() <= entry_sites_most_;
 
       OPENMS_LOG_INFO << "Generating fragments..." << std::endl;
 
@@ -3360,7 +3518,7 @@ namespace OpenMS
       // (fresh memory would cost more page faults than the comparisons cost time). The portions are then closed up,
       // and the second pass works on what is left of each. Otherwise (a modification configured fixed and variable,
       // or alike rendered ones of different mass or residue) the rendered strings are compared beforehand.
-      const bool deduplicate_requested = deduplicate_ && !unique_keys_ && !is_peptide_mass_mode_;
+      const bool deduplicate_requested = deduplicate_ && !unique_keys_ && !is_peptide_mass_mode_ && kept == nullptr; // (kept: done)
       const PeptidoformRendering_ rendering = deduplicate_requested ? peptidoformRendering_() : PeptidoformRendering_{};
       const bool deduplicate_by_string = deduplicate_requested && !rendering.runs_hold_peptidoforms;
       if (deduplicate_by_string)
@@ -3370,9 +3528,7 @@ namespace OpenMS
       }
 
       // Peptides that no spectrum can reach need no fragments (the open search windows reach nearly all peptides).
-      // After the deduplication by strings: equal renderings may have different precursor m/z there, so the kept
-      // entry of a peptidoform has to be chosen among all of its entries, not only among those in a window. The
-      // deduplication in runs of equal precursor m/z below keeps or drops a run as a whole and may follow.
+      // Before or after a deduplication makes no difference: a window keeps or drops a run of equal precursor m/z as a whole.
       // Peptide-mass mode: the mothers all stay (the entries refer to them by index); the entries no spectrum can reach
       // are left out instead (entry_reach below).
       // The windows are those of @p reach if given: the search is open or not by the parameters, also where the reach is
@@ -3476,8 +3632,8 @@ namespace OpenMS
       // counting pass, from an upper bound of the fragments ((length - 1) ions of each series per peptide): the count would
       // take the generation of all fragments, which the GPU never uses. The pass then only deduplicates. (Near the
       // threshold, the bound may decide for the GPU where the count would not.)
-      size_t fragment_bound = 0;
-      if (!is_peptide_mass_mode_)
+      size_t fragment_bound = kept != nullptr ? kept->fragment_bound : 0;
+      if (!is_peptide_mass_mode_ && kept == nullptr)
       {
         const size_t series = size_t(add_b_ions_) + add_a_ions_ + add_c_ions_ + add_y_ions_ + add_x_ions_ + add_z_ions_ + add_zp1_ions_;
         #pragma omp parallel for schedule(static) reduction(+ : fragment_bound)
@@ -3486,17 +3642,19 @@ namespace OpenMS
           fragment_bound += size_t(std::max<uint16_t>(fi_peptides_[i].sequence_.second, 1) - 1) * series;
         }
       }
+      fragment_bound_ = fragment_bound;
       // (a mass partition is searched on the CPU, by its route)
       // (startGPUContext()'s one_part_by_total counts once: a later build of this index, e.g. with other ions, takes the device as it is)
       const size_t by_total = std::exchange(one_part_by_total_, 0);
       plan_ = bins != nullptr ? "on the CPU (a database partitioned by mass)." : "on the CPU ('low_memory')."; // (else leaveOutFragments_())
-      const bool without_fragments = bins == nullptr && !is_peptide_mass_mode_ && leaveOutFragments_(fragment_bound, by_total);
+      const bool reference = gpuTestHooks_().host_without_fragments && bins == nullptr && !is_peptide_mass_mode_; // (test)
+      const bool without_fragments = reference || of == BuildOf_::PART_PEPTIDES || (bins == nullptr && !is_peptide_mass_mode_ && leaveOutFragments_(fragment_bound, by_total));
 
       // Per portion and bin: the number of fragments (first pass), then the position of the next one (second pass).
       // Not without fragments, which counts none (2 bytes per peptide: 2.4 GB for 1.2e9 phospho peptides).
       const size_t table_size = without_fragments ? 0 : num_portions * num_bins;
-      vector<size_t> positions(table_size, 0);
-      vector<size_t> electron_positions(electron_ions_ ? table_size : 0, 0); // ions:electron_ions
+      CountTable positions(table_size);
+      CountTable electron_positions(electron_ions_ ? table_size : 0); // ions:electron_ions
 
       // Residue masses with the fixed modifications included, for peptides without variable modifications.
       // They yield the same fragment masses as the array of per-residue deltas used otherwise: with that,
@@ -3549,6 +3707,8 @@ namespace OpenMS
       // Portion p takes the peptides [portion_start[p], portion_start[p + 1]). With deduplication, the first pass's
       // portions start at the first run of equal precursor_mz_ that begins at or after their nominal start.
       vector<size_t> portion_start(num_portions + 1, num_peptides);
+      // (in parallel: the runs hold thousands of peptides in a large database)
+      #pragma omp parallel for schedule(static)
       for (SignedSize portion = 0; portion < num_portions; ++portion)
       {
         size_t start = static_cast<size_t>(portion) * portion_size;
@@ -3595,6 +3755,7 @@ namespace OpenMS
       // fragments: the portions are handed out one by one so that all threads stay busy.
       const auto generate_fragments = [&](const auto make_sink, const bool first_pass)
       {
+        RegionError error;
         #pragma omp parallel
         {
           vector<double> mod_masses;
@@ -3612,6 +3773,7 @@ namespace OpenMS
           const size_t size = fi_peptides_.size();
           #pragma omp for schedule(dynamic)
           for (SignedSize portion = 0; portion < num_portions; ++portion)
+          try
           {
             auto fragment_sink = make_sink(false, positions.empty() ? nullptr : positions.data() + portion * num_bins);
             auto electron_sink = make_sink(true, electron_positions.empty() ? nullptr : electron_positions.data() + portion * num_bins);
@@ -3688,7 +3850,7 @@ namespace OpenMS
               }
               if (repeated < run_keys.size())
               {
-                removed_of_portion[portion].push_back({run_positions[repeated], peptide.protein_idx, peptide.sequence_.first});
+                if (!occurrences_lost_) removed_of_portion[portion].push_back({run_positions[repeated], peptide.protein_idx, peptide.sequence_.first});
                 continue;
               }
               run_keys.push_back(key);
@@ -3702,12 +3864,17 @@ namespace OpenMS
             fragment_sink.flush();
             electron_sink.flush();
           }
+          catch (...)
+          {
+            error.keep();
+          }
           if (first_pass)
           {
             #pragma omp atomic
             unreachable_entries += unreachable;
           }
         }
+        error.rethrow();
       };
 
       // First pass: count
@@ -3813,13 +3980,14 @@ namespace OpenMS
           vector<RemovedOccurrence>().swap(removed);
         }
       }
+      if (of == BuildOf_::PART_PEPTIDES) return;
       if (without_fragments)
       {
-        if (!setUpDeviceInBuild_(fasta_entries, fragment_bound))
+        if (!reference && !setUpDeviceInBuild_(fasta_entries, fragment_bound))
         {
           // 'auto' and the device failed: the fragments on the CPU, not the search without them there (hours)
-          vector<size_t>().swap(positions); // (not kept through the rebuild)
-          vector<size_t>().swap(electron_positions);
+          CountTable().swap(positions); // (not kept through the rebuild)
+          CountTable().swap(electron_positions);
           cpu_index_ = true;
           try { build(fasta_entries, searched_spectra, reach); }
           catch (...) { cpu_index_ = false; throw; }
@@ -3827,14 +3995,15 @@ namespace OpenMS
           return;
         }
         without_fragments_ = true;
-        fragment_bound_ = fragment_bound;
         fillMassBins_();
         is_build_ = true;
         return;
       }
       // Fragment's default constructor leaves the new elements uninitialised: the second pass writes them first
       // (so do EntryWord's and EntryLength's)
-      const size_t num_entries = countsToPositions(positions, num_bins);
+      const size_t num_entries = countsToPositions(positions, num_bins), num_electron = countsToPositions(electron_positions, num_bins);
+      VerSEResources::requireMemory(num_entries * (packed_entries_ ? sizeof(EntryWord) + sizeof(EntryLength) : sizeof(Fragment)) + num_electron * sizeof(Fragment),
+                                    "The fragment index", "Search with more memory, or the database in smaller parts ('database:chunk_size', 0: as the memory asks for).");
       // packed_entries_: where each bin starts (the positions of the first portion, before the second pass advances
       // them), for the sort by bin
       vector<size_t> bin_start;
@@ -3853,7 +4022,7 @@ namespace OpenMS
         fi_fragments_.resize(num_entries);
         adviseHugePages(fi_fragments_);
       }
-      electron_fragments_.resize(countsToPositions(electron_positions, num_bins));
+      electron_fragments_.resize(num_electron);
       adviseHugePages(electron_fragments_);
       if (entry_reach.active)
       {
@@ -3905,7 +4074,7 @@ namespace OpenMS
         bucket_min_mz_.resize((entry_words_.size() + bucketsize_ - 1) / bucketsize_);
         const SignedSize num_buckets = static_cast<SignedSize>(bucket_min_mz_.size());
         #pragma omp parallel for schedule(static)
-        for (SignedSize b = 0; b < num_buckets; ++b) bucket_min_mz_[b] = packedEntryMz_(static_cast<size_t>(b) * bucketsize_, fasta_entries);
+        for (SignedSize b = 0; b < num_buckets; ++b) { bucket_min_mz_[b] = packedEntryMz_(static_cast<size_t>(b) * bucketsize_, fasta_entries); } // (MSVC 19.44 crashes without the braces)
       }
       else if (is_peptide_mass_mode_)
       {
@@ -3949,12 +4118,12 @@ namespace OpenMS
     }
   }
 
-  void FragmentIndex::indexFragmentsOnHost(const std::vector<FASTAFile::FASTAEntry>& fasta_entries, const std::function<bool(Size)>& fits)
+  void FragmentIndex::indexFragmentsOnHost(std::span<const FASTAFile::FASTAEntry> fasta_entries, const std::function<bool(Size)>& fits)
   {
     if (hostFragmentsBeside() > 0 && !host_begun_.on.exchange(true)) buildHostIndex_(fasta_entries, fits, true);
   }
 
-  void FragmentIndex::buildHostIndex_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries, const std::function<bool(Size)>& fits, const bool beside)
+  void FragmentIndex::buildHostIndex_(std::span<const FASTAFile::FASTAEntry> fasta_entries, const std::function<bool(Size)>& fits, const bool beside)
   {
     const auto begin = std::chrono::steady_clock::now();
     struct Unfinished // however this ends without a ready index, what it holds is freed
@@ -3997,14 +4166,16 @@ namespace OpenMS
     const uint32_t first_bin = first_mz_bin, last = last_mz_bin;
     const size_t num_bins = size_t(last) + 1, portion_size = portionSize(num_bins), num_peptides = fi_peptides_.size();
     const SignedSize num_portions = static_cast<SignedSize>((num_peptides + portion_size - 1) / portion_size);
-    std::vector<size_t> positions(num_portions * num_bins, 0), electron_positions(electron_ions_ ? num_portions * num_bins : 0, 0);
+    CountTable positions(num_portions * num_bins), electron_positions(electron_ions_ ? num_portions * num_bins : 0);
     const auto generate_fragments = [&](const auto make_sink) // (as in buildImpl_())
     {
+      RegionError error;
       #pragma omp parallel
       {
         std::vector<double> mod_masses;
         #pragma omp for schedule(dynamic)
         for (SignedSize portion = 0; portion < num_portions; ++portion)
+        try
         {
           if (stop != nullptr && stop->load(std::memory_order_relaxed)) continue;
           auto fragment_sink = make_sink(false, positions.data() + portion * num_bins);
@@ -4023,7 +4194,12 @@ namespace OpenMS
           fragment_sink.flush();
           electron_sink.flush();
         }
+        catch (...)
+        {
+          error.keep();
+        }
       }
+      error.rethrow();
     };
     generate_fragments([&](bool /*electron*/, size_t* count) { return BinCounter{count, first_bin, last}; });
     if (abandoned()) return;
@@ -4061,7 +4237,7 @@ namespace OpenMS
                     << " s." << std::endl;
   }
 
-  void FragmentIndex::sortPackedEntries_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+  void FragmentIndex::sortPackedEntries_(std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                          const std::vector<size_t>& bin_start, uint32_t first_bin)
   {
     // sortBinnedFragmentsByMz() for the packed entries: a stable counting sort of each bin by the m/z bits within the bin
@@ -4219,15 +4395,18 @@ namespace OpenMS
       constexpr size_t radix_size = size_t(1) << radix_bits;
       constexpr int radix_passes = 3; // 12 + 12 + 8 bits of the peptide index
       bool binned = true;
+      RegionError error;
       #pragma omp parallel
       {
+        // (allocated in the loop, where an exception is caught)
         std::vector<FragmentT> scratch;
-        std::vector<uint32_t> cell_rank(num_cells);
-        std::vector<uint32_t> digit_count(radix_passes * radix_size);
+        std::vector<uint32_t> cell_rank;
+        std::vector<uint32_t> digit_count;
         std::vector<size_t> bucket_next;
 
         #pragma omp for schedule(dynamic)
         for (SignedSize b = 0; b < num_bins; ++b)
+        try
         {
           if (stopped()) continue;
           const uint32_t id = bins[b].id;
@@ -4263,7 +4442,7 @@ namespace OpenMS
           bool peptide_order = true;
           if (in_bin)
           {
-            std::fill(cell_rank.begin(), cell_rank.end(), 0u);
+            cell_rank.assign(num_cells, 0u);
             uint32_t previous = 0;
             for (size_t k = 0; k < n; ++k)
             {
@@ -4287,7 +4466,7 @@ namespace OpenMS
           if (!peptide_order)
           {
             // LSD radix sort by peptide index; a digit in which all indices agree needs no pass
-            std::fill(digit_count.begin(), digit_count.end(), 0u);
+            digit_count.assign(radix_passes * radix_size, 0u);
             for (size_t k = 0; k < n; ++k)
             {
               const uint32_t peptide = from[k].peptide_idx_;
@@ -4345,7 +4524,12 @@ namespace OpenMS
             }
           }
         }
+        catch (...)
+        {
+          error.keep();
+        }
       }
+      error.rethrow();
       if (!binned) return false;
 
       // A bucket that extends over several bins consists of one sorted piece per bin: merge them
@@ -4472,13 +4656,16 @@ namespace OpenMS
       // The rows are filled in cache lines, 16 buckets at a time: written bucket by bucket, every entry of a large index
       // would be a cache miss of its own.
       constexpr size_t group = 16;
+      RegionError error;
       #pragma omp parallel
       {
-        std::vector<BucketDirectory_::BucketOffset> starts(group * (num_cells + 1));
+        std::vector<BucketDirectory_::BucketOffset> starts; // (allocated in the loop, where an exception is caught)
         #pragma omp for schedule(dynamic)
         for (SignedSize g = 0; g < (SignedSize)((num_buckets + group - 1) / group); ++g)
+        try
         {
           if (stop != nullptr && stop->load(std::memory_order_relaxed)) continue;
+          starts.resize(group * (num_cells + 1));
           const size_t first = static_cast<size_t>(g) * group;
           const size_t count = std::min(group, num_buckets - first);
           for (size_t k = 0; k < count; ++k)
@@ -4498,7 +4685,12 @@ namespace OpenMS
             std::copy_n(&starts[cell * group], count, &directory.start[cell * num_buckets + first]);
           }
         }
+        catch (...)
+        {
+          error.keep();
+        }
       }
+      error.rethrow();
       const UInt32 lowest = directoryMz(bucket_min_mz.front());
       directory.first_bucket.resize(directoryMz(bucket_min_mz.back()) - lowest + 2);
       UInt32 bucket = 0;
@@ -4546,9 +4738,10 @@ namespace OpenMS
 
     const float lowest = precursor_mass + window.first;
     const float highest = precursor_mass + window.second;
+    if (!(lowest <= highest)) return {0u, 0u}; // (a bound is NaN: no peptide lies in the window)
     // Where a bound can lie: among all entries, or with mass_bins_ among those of its bin (the entries before a bin
     // are lighter than the bound, those after it heavier), which saves most of the cache misses of the search.
-    // Not for a negative or NaN bound, which has no bin.
+    // Not for a negative bound, which has no bin.
     auto left_begin = fi_peptides_.begin(), left_end = fi_peptides_.end(), right_begin = left_begin, right_end = left_end;
     if (!mass_bins_.empty() && lowest >= 0.0f && highest >= lowest)
     {
@@ -4628,10 +4821,10 @@ namespace OpenMS
             const auto window = computeMassWindow_(shifted_mass, tolerances);
             float lo = shifted_mass + window.first;
             float hi = shifted_mass + window.second;
-            // A NaN bound gives the query an arbitrary peptide range, and an infinite one no bin position in EntryReach_:
-            // keep them all. A reversed window (lo > hi, e.g. a precursor m/z of 0 with a negative isotope error) finds
-            // no candidate in either query path (querySpectrumPeptideMasses_() skips it, getPeptidesInMassWindow()
-            // yields an empty range): left out, before the margin, as the query leaves it out.
+            // A NaN or infinite bound has no bin position in EntryReach_: keep them all. A reversed window (lo > hi, e.g. a
+            // precursor m/z of 0 with a negative isotope error) finds no candidate in either query path
+            // (querySpectrumPeptideMasses_() skips it, getPeptidesInMassWindow() yields an empty range): left out, before the
+            // margin, as the query leaves it out.
             if (!std::isfinite(lo) || !std::isfinite(hi)) { part_nan[part] = 1; break; }
             if (!(lo <= hi)) { continue; }
             if (with_margin)
@@ -4724,6 +4917,11 @@ namespace OpenMS
                                                   const pair<size_t, size_t>& peptide_idx_range,
                                                   uint16_t peak_charge)
   {
+      if (is_peptide_mass_mode_ || (without_fragments_ && !host_ready_.on))
+      {
+        throw Exception::MissingInformation(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION,
+          "The index holds no fragments: build() left them out for a search on the GPU (parameter gpu), or low_memory is on.");
+      }
       float adjusted_mass = peak.getMZ() * (float)peak_charge -((peak_charge-1) * Constants::PROTON_MASS_U);
 
       float frag_tol = fragment_mz_tolerance_unit_ppm_ ? Math::ppmToMass(fragment_mz_tolerance_, adjusted_mass) : fragment_mz_tolerance_;
@@ -5219,7 +5417,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
   } // namespace
 
   void FragmentIndex::querySpectrumPeptideMasses_(const MSSpectrum& spectrum,
-                                                  const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+                                                  std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                                   SpectrumMatchesTopN& sms,
                                                   bool with_electron_ions,
                                                   const Tolerances& tolerances)
@@ -5261,7 +5459,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
           float frag_tol = fragment_mz_tolerance_unit_ppm_ ? Math::ppmToMass(tolerances.fragment, adjusted_mass) : tolerances.fragment;
           const float mz_lo = adjusted_mass - frag_tol;
           const float mz_hi = adjusted_mass + frag_tol;
-          if (!(mz_lo <= mz_hi)) continue; // matches nothing (e.g. NaN)
+          if (!(mz_hi > 0.0f && std::isfinite(mz_hi))) continue; // (NaN, too: they match nothing, and PeakWindows_ has no bins for an infinite range)
           w.windows.emplace_back(mz_lo, mz_hi);
           w.max_width = std::max(w.max_width, mz_hi - mz_lo);
         }
@@ -5730,14 +5928,14 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
   }
 
   void FragmentIndex::querySpectrum(const OpenMS::MSSpectrum& spectrum,
-                                    const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+                                    std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                     OpenMS::FragmentIndex::SpectrumMatchesTopN& sms)
   {
     querySpectrum(spectrum, fasta_entries, sms, false);
   }
 
   void FragmentIndex::querySpectrum(const OpenMS::MSSpectrum& spectrum,
-                                    const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+                                    std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                     OpenMS::FragmentIndex::SpectrumMatchesTopN& sms,
                                     bool with_electron_ions, const Tolerances* tolerances)
   {
@@ -5805,7 +6003,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
 
 
 
-  void FragmentIndex::querySpectrumWithoutFragments_(const MSSpectrum& spectrum, const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+  void FragmentIndex::querySpectrumWithoutFragments_(const MSSpectrum& spectrum, std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                                      SpectrumMatchesTopN& sms, const bool with_electron_ions, const Tolerances& tolerances) const
   {
     // The hits of searchDifferentPrecursorRanges() and queryPeaks(): the same windows and counts, only that the fragments
@@ -5830,7 +6028,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
           const float frag_tol = fragment_mz_tolerance_unit_ppm_ ? Math::ppmToMass(tolerances.fragment, adjusted_mass) : tolerances.fragment;
           const float mz_lo = adjusted_mass - frag_tol;
           const float mz_hi = adjusted_mass + frag_tol;
-          if (!(mz_lo <= mz_hi) || !std::isfinite(mz_lo)) continue; // (they match nothing)
+          if (!(mz_hi > 0.0f && std::isfinite(mz_hi))) continue; // (as in querySpectrumPeptideMasses_())
           windows.windows.emplace_back(mz_lo, mz_hi);
           windows.max_width = std::max(windows.max_width, mz_hi - mz_lo);
         }
@@ -5908,52 +6106,6 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
 
     [[maybe_unused]] const bool log_set = (Internal::GPU::log_sink = [](const std::string& message)
                                            { OPENMS_LOG_WARN << "[FragmentIndex] " << message << std::endl; }, true);
-
-    /// The windows of @p spectrum at the fragment charges 1 to @p fragment_charges appended to @p masses as a
-    /// PeptideCounter::Staged holds them: the ends of the series, the last one first, then the series, each without the
-    /// windows [m - t, m + t] outside [@p min_mz, @p max_mz]. Returns the most windows that hold one m/z, or more (0: at
-    /// most @p few).
-    size_t appendWindows(const MSSpectrum& spectrum, const uint16_t fragment_charges, const float tolerance, const bool ppm,
-                         const float min_mz, const float max_mz, const size_t few, std::vector<float>& masses)
-    {
-      const auto half = [tolerance, ppm](const float mass) { return ppm ? Math::ppmToMass(tolerance, mass) : tolerance; };
-      const size_t num_peaks = tolerance >= 0 ? spectrum.size() : 0; // (no window holds anything else)
-      const bool scan = num_peaks * fragment_charges > few;
-      const size_t first = masses.size() + fragment_charges;
-      masses.resize(first + num_peaks * fragment_charges);
-      float* const from = masses.data() + first;
-      float* to = from;
-      size_t overlap = 0;
-      for (uint16_t fragment_charge = 1; fragment_charge <= fragment_charges; ++fragment_charge)
-      {
-        float* begin = to;
-        float* end = begin + num_peaks;
-        for (size_t i = 0; i < num_peaks; ++i) // (as queryPeaks())
-        {
-          begin[i] = spectrum[i].getMZ() * (float)fragment_charge - ((fragment_charge - 1) * Constants::PROTON_MASS_U);
-        }
-        bool ascending = begin == end || (std::isfinite(*begin) && std::isfinite(end[-1])); // (false with a NaN)
-        for (size_t i = 1; i < num_peaks; ++i) ascending &= begin[i - 1] <= begin[i];
-        if (!ascending)
-        {
-          end = std::remove_if(begin, end, [](const float m) { return !std::isfinite(m); }); // (match nothing)
-          std::sort(begin, end);
-        }
-        end = std::partition_point(begin, end, [&](const float m) { return m - half(m) <= max_mz; });
-        begin = std::partition_point(begin, end, [&](const float m) { return m + half(m) < min_mz; });
-        size_t most = 0;
-        for (const float *m = begin, *open = begin; scan && m < end; ++m)
-        {
-          while (*open + half(*open) < *m - half(*m)) ++open;
-          most = std::max<size_t>(most, m - open + 1);
-        }
-        overlap += most;
-        to = std::copy(begin, end, to);
-        masses[first - fragment_charge] = std::bit_cast<float>(static_cast<uint32_t>(to - from));
-      }
-      masses.resize(first + (to - from));
-      return overlap;
-    }
   }
 
   struct FragmentIndex::GPUIndex_
@@ -6143,22 +6295,18 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     /// searches on the CPU, as without a GPU backend).
     int takeGPU(const std::string& gpu, const size_t required, const int device, const std::vector<size_t>& free)
     {
-      const auto gib = [](size_t bytes)
-      {
-        const size_t tenths = (bytes * 10 + (size_t(1) << 29)) >> 30; // rounded
-        return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + " GiB";
-      };
+      const auto mib = [](size_t bytes) { return std::to_string(bytes >> 20) + " MiB"; }; // (of small parts, free and needed are close to each other)
       if (device >= 0)
       {
-        OPENMS_LOG_DEBUG << "[FragmentIndex] GPU search on " << GPU_BACKEND << " device " << device << " of " << free.size() << ": " << gib(free[device])
-                         << " free, " << gib(required) << " needed." << std::endl;
+        OPENMS_LOG_DEBUG << "[FragmentIndex] GPU search on " << GPU_BACKEND << " device " << device << " of " << free.size() << ": " << mib(free[device])
+                         << " free, " << mib(required) << " needed." << std::endl;
         return device;
       }
       std::string message = std::string("No ") + GPU_BACKEND + " device";
       if (!free.empty())
       {
-        message += " has the " + gib(required) + " of free memory the GPU search needs (";
-        for (size_t d = 0; d < free.size(); ++d) message += std::string(d == 0 ? "" : ", ") + "device " + std::to_string(d) + ": " + gib(free[d]) + " free";
+        message += " has the " + mib(required) + " of free memory the GPU search needs (";
+        for (size_t d = 0; d < free.size(); ++d) message += std::string(d == 0 ? "" : ", ") + "device " + std::to_string(d) + ": " + mib(free[d]) + " free";
         message += ")";
       }
       if (gpu == "always")
@@ -6212,13 +6360,14 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
       std::condition_variable changed;
       Use use = OPEN;
       bool finished = false; ///< the thread is about to end
+      bool left = false;     ///< nobody waits for it any more: one of FragmentCounter::driver_hangs until it ends
       bool asked = false;
       int device = -1;
       std::vector<size_t> free;
     };
     std::shared_ptr<Shared> shared = std::make_shared<Shared>();
     std::thread thread;       ///< chooses the device, then waits for build(): gives the context up if the search stays on the CPU
-    bool asked = false;       ///< FragmentCounter::chooseDevice() returned (else the device is chosen as without the thread)
+    bool asked = false;       ///< FragmentCounter::chooseDevice() returned, or not in time (else the device is chosen as without the thread)
     int device = -1;          ///< the device it chose (-1: none)
     std::vector<size_t> free; ///< the free memory of every device then
 
@@ -6234,6 +6383,23 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
       return true;
     }
 
+    /// Joins the thread if it ends within @p seconds, else it is left to the end of the process (false)
+    bool joinWithin(const int seconds)
+    {
+      std::unique_lock<std::mutex> lock(shared->mutex);
+      bool ended = false; // (second by second: the clock goes on while the process is stopped)
+      for (int s = 0; s < seconds && !ended; ++s) ended = shared->changed.wait_for(lock, std::chrono::seconds(1), [this]() { return shared->finished; });
+      if (!ended)
+      {
+        shared->left = true;
+        ++Internal::GPU::FragmentCounter::driver_hangs;
+      }
+      lock.unlock();
+      if (ended) thread.join();
+      else thread.detach();
+      return ended;
+    }
+
     /// The build needs the device: waits for the thread (the first time) and returns whether it chose (asked); false
     /// after giveUp()
     bool need()
@@ -6241,7 +6407,13 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
       if (decide(Shared::NEEDED) && thread.joinable())
       {
         const auto begin = std::chrono::steady_clock::now();
-        thread.join();
+        const int fault = gpuTestHooks_().context_hangs;
+        if (!joinWithin(fault > 0 ? fault : static_cast<int>(Internal::GPU::TIMEOUT_S)))
+        {
+          OPENMS_LOG_WARN << "[FragmentIndex] The GPU driver did not answer within " << secondsSince(begin) << " s: the GPU is not used." << std::endl;
+          asked = true; // (no device: a rebuild does not wait for the driver either)
+          return true;
+        }
         OPENMS_LOG_DEBUG << "[FragmentIndex] The build needs the GPU: waited " << secondsSince(begin) << " s for the context thread." << std::endl;
         asked = shared->asked;
         device = shared->device;
@@ -6284,15 +6456,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
       if (!thread.joinable()) return;
       giveUp(); // (no build decided)
       // The thread ends at once unless it hangs in the GPU driver: left to the end of the process then
-      std::unique_lock<std::mutex> lock(shared->mutex);
-      const bool ended = shared->changed.wait_for(lock, std::chrono::seconds(10), [this]() { return shared->finished; });
-      lock.unlock();
-      if (ended)
-      {
-        thread.join();
-        return;
-      }
-      thread.detach();
+      if (joinWithin(10)) return;
       try { OPENMS_LOG_WARN << "[FragmentIndex] The GPU context thread did not end within 10 s (a hung driver?): left to the end of the process." << std::endl; }
       catch (...) {} // (a log line)
     }
@@ -6326,6 +6490,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
           {
             try
             {
+              if (gpuTestHooks_().context_hangs > 0) std::this_thread::sleep_for(std::chrono::seconds(2 * gpuTestHooks_().context_hangs)); // (test)
               e.device = Internal::GPU::FragmentCounter::chooseDevice(0, e.free);
               e.asked = true;
             }
@@ -6353,6 +6518,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
         {
           const std::lock_guard<std::mutex> lock(e.mutex);
           e.finished = true;
+          if (e.left) --Internal::GPU::FragmentCounter::driver_hangs; // (it has answered after all)
         }
         e.changed.notify_all();
       });
@@ -6388,8 +6554,8 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     {
       return std::function<bool(const SearchSize&)>([memory](const SearchSize& s)
       {
-        if (!VerSEResources::GPU_SHARES_MEMORY) return VerSEResources::deviceIndexMemory(s) + VerSEResources::GPU_INDEX_KEEP_FREE <= memory;
-        return !VerSEResources::indexOnGPU() || s.peptides <= Internal::GPU::GPU_BUILD_MAX_BYTES / Internal::GPU::GPU_BUILD_PEPTIDE_BYTES;
+        if (!VerSEResources::GPU_SHARES_MEMORY) return VerSEResources::deviceIndexBuildMemory(s) + VerSEResources::GPU_INDEX_KEEP_FREE <= memory;
+        return !VerSEResources::indexOnGPU() || Internal::GPU::MetalPlan::gpuBuilds(s.peptides);
       });
     };
     if (!open && by_total != nullptr)
@@ -6407,7 +6573,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
         if (index_fits != nullptr) *index_fits = holds_index(total / 4 * 3);
         OPENMS_LOG_DEBUG << "[FragmentIndex] The search fits a quarter of the GPU's " << (total >> 20) << " MiB: its parts are decided without a GPU context." << std::endl;
         // (what this counts on, for leaveOutFragments_())
-        *by_total = index_fits != nullptr && !VerSEResources::GPU_SHARES_MEMORY ? VerSEResources::deviceIndexMemory(size) + VerSEResources::GPU_INDEX_KEEP_FREE
+        *by_total = index_fits != nullptr && !VerSEResources::GPU_SHARES_MEMORY ? VerSEResources::deviceIndexBuildMemory(size) + VerSEResources::GPU_INDEX_KEEP_FREE
                                                                                 : Internal::GPU::PeptideCounter::requiredMemory(size.peptides, size.residues);
         return quarter_holds;
       }
@@ -6417,7 +6583,14 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     if (device < 0 || (open && !Internal::GPU::FragmentCounter::countsOn(device))) return {};
     const size_t memory = std::min(free[device], testFreeMemory(hooks.free_peptides));
     if (index_fits != nullptr) *index_fits = holds_index(memory);
-    return holds(memory);
+    if (open || num_files_ < 2) return holds(memory);
+    // leaveOutFragments_() counts the peptides before their repeats are collapsed, the estimate after it: up to 7 % fewer (HLA peptides), for
+    // which a whole database would find too little memory in the build. (databaseParts() adds more to the parts, and a single file reaches fewer.)
+    return [fits = holds(memory), all = size.peptides](SearchSize s)
+    {
+      if (s.peptides == all) s.peptides += all / 12;
+      return fits(s);
+    };
   }
 
   std::string FragmentIndex::unsuitedForGPUIndex_() const
@@ -6477,18 +6650,20 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     if (device >= 0) free[device] = std::min(free[device], testFreeMemory(gpuTestHooks_().free_peptides));
     const bool fits = device >= 0 && free[device] >= std::max(required, one_part_by_total);
     // (no device has the memory: the context of the one asked goes)
+    const bool hangs = device < 0 && Internal::GPU::FragmentCounter::driver_hangs > 0;
+    if (hangs) failIfAlways(param_, "its driver does not answer");
     if (!fits && early) early_context_->release();
     else if (!fits && device >= 0) Internal::GPU::FragmentCounter::releaseDevice(device);
-    if (!fits && (one_part_by_total > 0 || (replan_ && gpu == "auto" && !free.empty() && !hostHolds_(num_fragments))))
+    if (!fits && (one_part_by_total > 0 || (replan_ && gpu == "auto" && (!free.empty() || hangs) && !hostHolds_(num_fragments))))
     {
       // The one part was decided from the total memory of the device (databaseParts()), with its fragment index if the search is
       // to have one: with its free memory the parts are others, so nothing is indexed here, neither on the CPU ('auto') nor is
       // 'always' an error yet. The same where the free memory has changed since, and the host does not hold what the plan had for
       // the device.
       throw GPUMemoryTaken(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, "The free memory of the GPU does not hold the index ("
-                           + std::to_string(std::max(required, one_part_by_total) >> 20) + " MiB): the parts of the database are decided again.");
+                           + std::to_string(std::max(required, one_part_by_total) >> 20) + " MiB): the parts of the database are decided again.", hangs);
     }
-    on_cpu(free.empty() ? std::string("no ") + GPU_BACKEND + " device" : "no GPU has the " + std::to_string(required >> 20) + " MiB of free memory that the search needs");
+    on_cpu(hangs ? std::string("the GPU driver does not answer") : free.empty() ? std::string("no ") + GPU_BACKEND + " device" : "no GPU has the " + std::to_string(required >> 20) + " MiB of free memory that the search needs");
     return takeGPU(gpu, required, fits ? device : -1, free) >= 0;
   }
 
@@ -6516,7 +6691,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     {
       return isOpenSearchMode_() && !is_peptide_mass_mode_ && param_.getValue("gpu") != "off" && !open_search_on_cpu_.on;
     }
-    return !host_ready_.on || gpu_index_->anyDevice(); // (without either, querySpectraOnGPU() sees to the host index)
+    return gpu_index_ && (!host_ready_.on || gpu_index_->anyDevice()); // (without either, querySpectraOnGPU() sees to the host index)
   }
 
   void FragmentIndex::planOpenSearch_()
@@ -6543,7 +6718,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     return !gpuTestHooks_().no_host_index && (memory == 0 || VerSEResources::hostIndexFits(num_fragments, 0, 0, memory));
   }
 
-  void FragmentIndex::replaceLostGPU_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries)
+  void FragmentIndex::replaceLostGPU_(std::span<const FASTAFile::FASTAEntry> fasta_entries)
   {
     if (gpu_index_->anyDevice()) return;
     failIfAlways(param_, "the device was given up");
@@ -6564,10 +6739,12 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
                        "(avoid it with 'gpu' = 'off')." << std::endl;
   }
 
-  std::string FragmentIndex::setUpWithoutFragments_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries)
+  std::string FragmentIndex::setUpWithoutFragments_(std::span<const FASTAFile::FASTAEntry> fasta_entries)
   {
     using namespace Internal::GPU;
-    static_assert(sizeof(Internal::GPU::Peptide) == sizeof(FragmentIndex::Peptide));
+    // (the device reads the entries as they are: DeviceLayouts.h has the offsets on its side)
+    static_assert(sizeof(FragmentIndex::Peptide) == 16 && offsetof(FragmentIndex::Peptide, protein_idx) == 0 && offsetof(FragmentIndex::Peptide, mod_bitmask_) == 4
+                  && offsetof(FragmentIndex::Peptide, sequence_) == 8 && offsetof(FragmentIndex::Peptide::Span, second) == 2 && offsetof(FragmentIndex::Peptide, precursor_mz_) == 12);
     std::string error;
     {
       gpu_index_ = std::make_shared<GPUIndex_>();
@@ -6678,14 +6855,14 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
         const GPUTestHooks_& hooks = gpuTestHooks_();
         IndexRequest request;
         request.build = hooks.device_index == 0 ? IndexRequest::NONE
-                        : hooks.device_index == 1 || VerSEResources::indexOnGPU() ? IndexRequest::DEVICE : IndexRequest::HOST;
+                        : hooks.device_index == 1 || (hooks.device_index != 2 && VerSEResources::indexOnGPU()) ? IndexRequest::DEVICE : IndexRequest::HOST;
         request.top_n = static_cast<uint32_t>(max_processed_hits_);
         int max_threads = 1;
 #ifdef _OPENMP
         max_threads = omp_get_max_threads();
 #endif
         request.threads = static_cast<uint32_t>(max_threads);
-        request.keep_free = VerSEResources::GPU_INDEX_KEEP_FREE;
+        request.keep_free = hooks.index_keep_free > 0 ? hooks.index_keep_free : VerSEResources::GPU_INDEX_KEEP_FREE;
         request.most_fragments = bonds * (m.num_prefix_electron + m.num_suffix_electron);
         request.unsuited = unsuitedForGPUIndex_();
         request.fault = hooks.index_fault;
@@ -6702,6 +6879,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
                          << "), fragment index " << (request.build == IndexRequest::NONE ? "none" : !request.unsuited.empty() ? "unsuited (" + request.unsuited + ")"
                                                      : request.build == IndexRequest::DEVICE ? "built on the GPU" : "built on the CPU") << "." << std::endl;
         if (hooks.setup_fault) throw std::runtime_error("failure injected (test)");
+        if (metal_limits != hooks.metal_limits) metal_limits = hooks.metal_limits;
         const auto set_up = [&](const int number)
         {
           auto d = std::make_unique<GPUIndex_::Device>();
@@ -6796,7 +6974,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     return error;
   }
 
-  bool FragmentIndex::setUpDeviceInBuild_(const std::vector<FASTAFile::FASTAEntry>& fasta_entries, const size_t num_fragments)
+  bool FragmentIndex::setUpDeviceInBuild_(std::span<const FASTAFile::FASTAEntry> fasta_entries, const size_t num_fragments)
   {
     // A device that fails now (e.g. its memory taken since leaveOutFragments_()) is noticed before the files are searched
     // (one that fails later: replaceLostGPU_()).
@@ -6960,7 +7138,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
           }
         }
         // the match count of a peptide and the number of windows must fit the 16 bits of the device (else: the CPU)
-        if (most_overlap * gpu.max_fragments > PeptideCounter::MAX_COUNT || most_windows > gpu.max_windows)
+        if (!Internal::GPU::deviceCounts(most_overlap, gpu.max_fragments, most_windows, gpu.max_windows))
         {
           p.queries.resize(at.query);
           p.origins.resize(at.query);
@@ -6976,6 +7154,12 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
         if (!prepare_error) prepare_error = std::current_exception();
       }
       if (prepare_error) std::rethrow_exception(prepare_error);
+      if (size_t* const most = gpuTestHooks_().prepared)
+      {
+        size_t bytes = 0;
+        for (const Part& p : parts) bytes += p.queries.size() * sizeof(PeptideCounter::ElectronQuery) + p.masses.size() * sizeof(float);
+        *most = std::max(*most, bytes);
+      }
     };
 
     // A batch of spectra on its way: staged while the devices count those before, then counted while those before are
@@ -7041,7 +7225,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
       for (; end < last; ++end)
       {
         const Prepared& p = prepared[end];
-        if (end > first && b.first_query.back() + p.num_queries > PeptideCounter::MAX_QUERIES) break;
+        if (Internal::GPU::batchEnds(end - first, b.first_query.back(), p.num_queries)) break;
         b.first_query.push_back(b.first_query.back() + p.num_queries);
         b.first_window.push_back(b.first_window.back() + p.num_windows);
         b.first_peak.push_back(b.first_peak.back() + (scoring != nullptr && p.num_queries > 0 ? (*scoring->spectra)[end].size() : 0));
@@ -7061,6 +7245,12 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     const auto stage = [&](Batch& b)
     {
       PeptideCounter& counter = *b.slot.device->counter;
+      const int faulty = gpuTestHooks_().device_fault;
+      if (faulty >= 0 && faulty < int(gpu.devices.size()) && b.slot.device == gpu.devices[faulty].get())
+      {
+        b.fault = Fault::upload;
+        b.fault_again = true;
+      }
       try
       {
         const Size n = b.end - b.begin;
@@ -7095,10 +7285,9 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
           for (size_t q = 0; q < at.num_queries; ++q)
           {
             const QueryOrigin& origin = p.origins[at.query + q];
-            if (origin.charge > MAX_RANKED_CHARGE || std::abs(origin.isotope_error) > MAX_RANKED_ISOTOPE_ERROR) scorable = false;
+            if (!deviceRanks(origin.isotope_error, origin.charge, at.num_queries)) scorable = false;
             to_score.ranks[b.first_query[i] + q] = queryRank(origin.isotope_error, origin.charge);
           }
-          if (at.num_queries > ScoreModel::MAX_QUERIES) scorable = false;
           ScoredSpectrum& s = to_score.spectra[i];
           s = {static_cast<uint32_t>(b.first_query[i]), at.num_queries, static_cast<uint32_t>(b.first_peak[i]),
                static_cast<uint32_t>(b.first_peak[i + 1] - b.first_peak[i]), with_electron_ions[b.begin + i] ? 1u : 0u};
@@ -7335,17 +7524,17 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     return handled;
   }
 
-  Size FragmentIndex::querySpectraOnGPU(const MSExperiment& spectra, const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+  Size FragmentIndex::querySpectraOnGPU(const MSExperiment& spectra, std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                         const std::vector<char>& with_electron_ions, std::vector<SpectrumMatchesTopN>& sms, std::vector<char>& done,
                                         const std::function<void(Size, Size)>& batch_done, CandidateScoring* scoring, const Tolerances* tolerances,
                                         Shared* shared)
   {
     using namespace Internal::GPU;
-    static_assert(sizeof(Internal::GPU::Fragment) == sizeof(FragmentIndex::Fragment));
+    static_assert(sizeof(FragmentIndex::Fragment) == 8 && offsetof(FragmentIndex::Fragment, peptide_idx_) == 0 && offsetof(FragmentIndex::Fragment, fragment_mz_) == 4);
     const Size num_spectra = spectra.size();
     sms.assign(num_spectra, SpectrumMatchesTopN());
     done.assign(num_spectra, 0);
-    if (is_build_ && without_fragments_ && !isOpenSearchMode_() && with_electron_ions.size() == num_spectra
+    if (is_build_ && without_fragments_ && gpu_index_ && !isOpenSearchMode_() && with_electron_ions.size() == num_spectra
         && fasta_entries.size() == protein_lengths_.size())
     {
       if (scoring != nullptr)
@@ -7385,6 +7574,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
         size_t longest = 0;
         for (const Peptide& peptide : fi_peptides_) longest = std::max<size_t>(longest, peptide.sequence_.second);
         gpu_index_->max_fragments = longest * 7; // at most the seven ion series a, b, c, x, y, z, z+1
+        if (metal_limits != gpuTestHooks_().metal_limits) metal_limits = gpuTestHooks_().metal_limits;
         gpu_index_->counter = std::make_unique<FragmentCounter>(device,
           reinterpret_cast<const Internal::GPU::Fragment*>(fi_fragments_.data()), fi_fragments_.size(),
           bucket_min_mz_.data(), bucket_min_mz_.size(), bucketsize_, fi_peptides_.size());
@@ -7416,8 +7606,10 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
       const Size batch_end = std::min(num_spectra, batch + batch_size);
       // The windows and queries of every spectrum: the values querySpectrum(), searchDifferentPrecursorRanges() and
       // queryPeaks() compute. (An open search has no isotope errors.)
+      RegionError error;
 #pragma omp parallel for schedule(dynamic, 16)
       for (SignedSize scan = batch; scan < (SignedSize)batch_end; ++scan)
+      try
       {
         Prepared& p = prepared[scan - batch];
         p.queries.clear();
@@ -7464,6 +7656,11 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
                                static_cast<uint32_t>(spectrum.size() * std::min(charge, max_fragment_charge_))});
         }
       }
+      catch (...)
+      {
+        error.keep();
+      }
+      error.rethrow();
       queries.clear();
       origins.clear();
       windows.clear();
@@ -7483,12 +7680,16 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
       }
       // A failed batch is counted once more; if that fails too, its spectra are left to the CPU (not done), and after
       // MAX_FAILED_BATCHES such batches in a row the rest of the run is
+      const GPUTestHooks_& hooks = gpuTestHooks_();
+      const Size number = batch / batch_size + 1, every = hooks.batch_fault_every, fault = every > 0 && number % every == 0 ? number / every : 0;
       bool counted = false;
       for (int attempt = 0; attempt < 2 && !counted; ++attempt)
       {
         try
         {
-          gpu_index_->counter->count(queries, windows, top_n, static_cast<uint32_t>(std::max<size_t>(min_matched_peaks_, 1)), candidates);
+          if (fault > 0 && (attempt == 0 || every == 1 || fault % 2 == 0)) throw std::runtime_error("failure injected (test)");
+          gpu_index_->counter->count(queries, windows, top_n, static_cast<uint32_t>(std::max<size_t>(min_matched_peaks_, 1)), candidates,
+                                     attempt == 0 ? hooks.open_buffer_fault : 0);
           counted = true;
         }
         catch (const std::exception& e)
@@ -7532,18 +7733,26 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
 
   void FragmentIndex::releaseGPUs() { Internal::GPU::FragmentCounter::releaseDevices(); }
 
+  int FragmentIndex::numGPUs() { return Internal::GPU::FragmentCounter::numDevices(); }
+
   Size FragmentIndex::getNumGPUFragments() const
   {
     if (!without_fragments_ || !gpu_index_ || gpu_index_->devices.empty()) return 0;
     const std::lock_guard<std::mutex> lock(gpu_index_->slots.m);
-    const auto& counter = gpu_index_->devices[0]->counter;
-    return counter ? counter->indexedFragments() : 0;
+    Size fragments = 0; // (every device holds the same ones; one that was given up, or that built no index: none)
+    for (const auto& device : gpu_index_->devices)
+    {
+      if (device->counter) { fragments = std::max(fragments, Size(device->counter->indexedFragments())); }
+    }
+    return fragments;
   }
 #else
   struct FragmentIndex::GPUIndex_ {};
   struct FragmentIndex::EarlyContext_ {};
 
   void FragmentIndex::releaseGPUs() {}
+
+  int FragmentIndex::numGPUs() { return 0; }
 
   Size FragmentIndex::getNumGPUFragments() const { return 0; }
 
@@ -7568,9 +7777,9 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
   std::function<bool(const VerSEResources::SearchSize&)> FragmentIndex::gpuHolds_(const VerSEResources::SearchSize& /*size*/, size_t* /*by_total*/,
                                                                                   std::function<bool(const VerSEResources::SearchSize&)>* /*index_fits*/) const { return {}; }
 
-  bool FragmentIndex::setUpDeviceInBuild_(const std::vector<FASTAFile::FASTAEntry>& /*fasta_entries*/, size_t /*num_fragments*/) { return true; }
+  bool FragmentIndex::setUpDeviceInBuild_(std::span<const FASTAFile::FASTAEntry> /*fasta_entries*/, size_t /*num_fragments*/) { return true; }
 
-  Size FragmentIndex::querySpectraOnGPU(const MSExperiment& spectra, const std::vector<FASTAFile::FASTAEntry>& /*fasta_entries*/,
+  Size FragmentIndex::querySpectraOnGPU(const MSExperiment& spectra, std::span<const FASTAFile::FASTAEntry> /*fasta_entries*/,
                                         const std::vector<char>& /*with_electron_ions*/, std::vector<SpectrumMatchesTopN>& sms, std::vector<char>& done,
                                         const std::function<void(Size, Size)>& /*batch_done*/, CandidateScoring* /*scoring*/, const Tolerances* /*tolerances*/,
                                         Shared* /*shared*/)
@@ -7882,7 +8091,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     return fi_peptides_;
   }
 
-  bool FragmentIndex::isBuiltFrom(const std::vector<FASTAFile::FASTAEntry>& fasta_entries) const
+  bool FragmentIndex::isBuiltFrom(std::span<const FASTAFile::FASTAEntry> fasta_entries) const
   {
     if (!is_build_ || is_peptide_mass_mode_ || protein_lengths_.size() != fasta_entries.size()) return false;
     bool same_lengths = true;
@@ -7894,9 +8103,9 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     return same_lengths;
   }
 
-  bool FragmentIndex::hasProteinOccurrences(const std::vector<FASTAFile::FASTAEntry>& fasta_entries) const
+  bool FragmentIndex::hasProteinOccurrences(std::span<const FASTAFile::FASTAEntry> fasta_entries) const
   {
-    if (!isBuiltFrom(fasta_entries)) return false;
+    if (occurrences_lost_ || !isBuiltFrom(fasta_entries)) return false;
     // The configured modifications themselves (not the tables built from them): a protein-terminal one, fixed or
     // variable, may make the entries of a span depend on its position in the protein.
     for (const StringList* mods : {&modifications_fixed_, &modifications_variable_})
@@ -7910,7 +8119,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     return true;
   }
 
-  void FragmentIndex::getProteinOccurrences(Size peptide_idx, const std::vector<FASTAFile::FASTAEntry>& fasta_entries,
+  void FragmentIndex::getProteinOccurrences(Size peptide_idx, std::span<const FASTAFile::FASTAEntry> fasta_entries,
                                             std::vector<std::pair<UInt32, UInt32>>& occurrences) const
   {
     const Size first_new = occurrences.size();

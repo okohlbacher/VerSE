@@ -1,0 +1,24 @@
+# file, floor of the lines in percent, floor of the branches in percent (check_coverage.py --raise)
+src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h	93.2	99.5
+src/openms/include/OpenMS/ANALYSIS/ID/VERSE/VerSEAlgorithm.h	99.5	95.0
+src/openms/include/OpenMS/ANALYSIS/ID/VERSE/VerSEResources.h	99.5	99.5
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	94.7	88.4
+src/openms/source/ANALYSIS/ID/GPU/CandidateScorer.h	99.5	99.5
+src/openms/source/ANALYSIS/ID/GPU/DevicePlan.h	95.9	99.5
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounter.h	0.0	99.5
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterCommon.h	96.1	99.5
+src/openms/source/ANALYSIS/ID/VERSE/OmpRootThread.h	99.5	82.8
+src/openms/source/ANALYSIS/ID/VERSE/SpectrumGenerators.h	99.5	99.5
+src/openms/source/ANALYSIS/ID/VERSE/VerSEAlgorithm.cpp	93.9	81.0
+src/openms/source/ANALYSIS/ID/VERSE/VerSEHits.cpp	98.2	92.2
+src/openms/source/ANALYSIS/ID/VERSE/VerSEImpl.h	88.3	69.1
+src/openms/source/ANALYSIS/ID/VERSE/VerSELoading.cpp	97.2	78.1
+src/openms/source/ANALYSIS/ID/VERSE/VerSEParts.cpp	91.0	78.9
+src/openms/source/ANALYSIS/ID/VERSE/VerSEPooling.cpp	97.7	84.8
+src/openms/source/ANALYSIS/ID/VERSE/VerSEProteins.cpp	98.3	94.4
+src/openms/source/ANALYSIS/ID/VERSE/VerSEReport.cpp	94.7	83.7
+src/openms/source/ANALYSIS/ID/VERSE/VerSERescoring.cpp	95.9	86.3
+src/openms/source/ANALYSIS/ID/VERSE/VerSEResources.cpp	98.0	94.0
+src/openms/source/ANALYSIS/ID/VERSE/VerSEScoring.cpp	84.9	75.7
+src/openms/source/ANALYSIS/ID/VERSE/VerSESpectra.cpp	99.5	91.7
+src/topp/VerSE.cpp	76.8	59.6

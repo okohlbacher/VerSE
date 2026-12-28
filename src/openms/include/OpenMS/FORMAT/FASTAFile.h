@@ -70,6 +70,8 @@ namespace OpenMS
 
             FASTAEntry& operator=(const FASTAEntry& rhs) = default;
 
+            FASTAEntry& operator=(FASTAEntry&& rhs) noexcept = default;
+
             bool operator==(const FASTAEntry& rhs) const
             {
                 return identifier == rhs.identifier

@@ -181,21 +181,26 @@ namespace OpenMS::Internal
       consumer_ = consumer;
     }
 
-    bool MzMLHandler::skipSpectrumPeaks_() const
-    {
-      // (the MS level and spectrum type precede the binary data arrays in mzML; SRM spectra keep their peaks, as they
-      // become chromatograms)
-      return in_spectrum_list_ && options_.hasSkipPeaksMSLevels() && options_.containsSkipPeaksMSLevel(spec_.getMSLevel())
-             && spec_.getInstrumentSettings().getScanMode() != InstrumentSettings::ScanMode::SRM;
-    }
-
     namespace
     {
+      /// Whether @p spectrum is read without its peaks (SRM spectra keep them, as they become chromatograms)
+      bool withoutPeaks(const MSSpectrum& spectrum, const PeakFileOptions& options)
+      {
+        return (options.hasSkipPeaksMSLevels() && options.containsSkipPeaksMSLevel(spectrum.getMSLevel())
+                && spectrum.getInstrumentSettings().getScanMode() != InstrumentSettings::ScanMode::SRM)
+               || !options.readsPeaksOf(spectrum);
+      }
+
       /// Whether @p name is that of a sampled noise array (PSI-MS MS:1002743 to MS:1002745), loaded as a spectrum meta value
       bool isSampledNoiseArray(const std::string& name)
       {
         return name == "sampled noise m/z array" || name == "sampled noise intensity array" || name == "sampled noise baseline array";
       }
+    }
+
+    bool MzMLHandler::skipSpectrumPeaks_() const
+    {
+      return in_spectrum_list_ && withoutPeaks(spec_, options_); // (the metadata precede the binary data arrays in mzML)
     }
 
     bool MzMLHandler::skipBinaryDataArray_() const
@@ -216,15 +221,12 @@ namespace OpenMS::Internal
         #pragma omp parallel for
         for (SignedSize i = 0; i < (SignedSize)spectrum_data_.size(); i++)
         {
-          // a spectrum of an MS level read without peaks has no data to decode (as in skipSpectrumPeaks_())
-          const MSSpectrum& spectrum = spectrum_data_[i].spectrum;
-          if (options_.hasSkipPeaksMSLevels() && options_.containsSkipPeaksMSLevel(spectrum.getMSLevel())
-              && spectrum.getInstrumentSettings().getScanMode() != InstrumentSettings::ScanMode::SRM) { continue; }
           // parallel exception catching and re-throwing business
           if (!errCount) // no need to parse further if already an error was encountered
           {
           try
           {
+            if (withoutPeaks(spectrum_data_[i].spectrum, options_)) { continue; } // (no data to decode)
             populateSpectraWithData_(spectrum_data_[i].data,
                                       spectrum_data_[i].default_array_length,
                                       options_,
