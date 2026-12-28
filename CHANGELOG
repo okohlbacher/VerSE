@@ -60,9 +60,9 @@ VerSE 1.0.1, changes since VerSE 1.0.0:
     'true' or 'false')
   - A search of the database in parts generates the peptides of each part once and keeps them for the calibration and for
     further groups of files, where the memory holds them and this does not split the files into many more groups (90 HLA class
-    II runs with calibration, NVIDIA RTX 5070, 12 cores: 205 instead of 269 s)
+    II runs with calibration, NVIDIA RTX 5070, 12 cores: 204 instead of 266 s)
   - Databases of millions of proteins are prepared faster, with the same results (6,000 spectra and 38.8 million proteins
-    without calibration: 56 instead of 150 s with an NVIDIA A30 and 64 cores, 104 instead of 198 s with 64 cores alone)
+    without calibration: 56 instead of 148 s with an NVIDIA A30 and 64 cores, 104 instead of 198 s with 64 cores alone)
   - On the CPU with many spectra per thread, the threads search different parts of the mass range, so that they no longer wait
     for the same parts of the fragment index, with the same results (314,085 spectra and 2.4 million proteins with 64 cores: 59
     instead of 97 s)
