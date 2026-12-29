@@ -38,7 +38,7 @@ VerSE 1.0.2, changes since VerSE 1.0.1:
     CPU or, with 'gpu' 'always', ended the search. And a single file could need several times the planned memory with such a
     database, which now stays whole only if the memory holds the repeats as well
   - On a Mac with little free memory, a database is split into up to 8 times the parts for the sake of a small index on the GPU,
-    but no longer into parts so small that the GPU does not search them. Before, the CPU searched these
+    but no longer into parts so small that the GPU does not search even the largest. Before, the CPU searched all of these
   - Decoys of the database that VerSE replaces ('decoys' 'generate') or ignores no longer count for the number of parts
   - Several files on a GPU wait less for each other. In the last part of the database, the first file, for whose result all others
     wait, has the GPU to itself and all threads, and then as many files are in work as the memory left holds, not only as many as

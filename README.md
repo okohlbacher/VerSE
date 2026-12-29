@@ -4,7 +4,7 @@
 
 VerSE identifies peptides in mass spectra (MS/MS). It searches on the GPU, on NVIDIA cards (CUDA) and on Apple silicon (Metal), or on the CPU. VerSE continues ProSE, the peptide search engine of [OpenMS](https://www.openms.org/): it runs the same search with the same options, but faster. The results are those of ProSE, except for a few corrections, which the [CHANGELOG](CHANGELOG) lists under VerSE 1.0.1. Searches of many files are faster without a GPU as well.
 
-The repository contains the development version of OpenMS of 27 December 2026 (commit [`27484a5507`](https://github.com/OpenMS/OpenMS/commit/27484a5507)) with VerSE in place of ProSE. The results of VerSE 1.0.1 differ slightly from those of VerSE 1.0.0, so search all files of a study with the same version. This is not an official OpenMS release.
+The repository contains the development version of OpenMS of 27 December 2026 (commit [`27484a5507`](https://github.com/OpenMS/OpenMS/commit/27484a5507)) with VerSE in place of ProSE. VerSE 1.0.2 gives the results of VerSE 1.0.1, except for some searches of very large databases (see *Limits*). The results of VerSE 1.0.0 differ slightly. Search all files of a study with the same version. This is not an official OpenMS release.
 
 ## Speed
 
@@ -22,7 +22,7 @@ The repository contains the development version of OpenMS of 27 December 2026 (c
 
 - Times with a GPU are means of two searches. The other times come from one search, that of ProSE from its fastest.
 - The time of ProSE in the rows for the A100, the A30, and the server without a GPU was measured on a server with the same two processors of 32 cores each. ProSE is faster there on one processor than on both.
-- On the Windows PC, ProSE ran with `-Search:low_memory`, the faster of the two settings tested that fit into the memory. VerSE used the memory allocator mimalloc and `OMP_WAIT_POLICY=PASSIVE`; the package of VerSE 1.0.1 does both by itself. The package of VerSE 1.0.0 did not contain mimalloc and took 1,211 s.
+- On the Windows PC, ProSE ran with `-Search:low_memory`, the faster of the two settings tested that fit into the memory. VerSE used the memory allocator mimalloc and `OMP_WAIT_POLICY=PASSIVE`; the packages from VerSE 1.0.1 on do both by themselves. The package of VerSE 1.0.0 did not contain mimalloc and took 1,211 s.
 
 The speedup grows with the number of runs. On these computers with a GPU, VerSE searches a single run 1.1 to 2 times as fast as ProSE and ten runs 15 to 26 times as fast; 353 runs take 35 s instead of 56 min on the server with the H200. Tryptic searches and searches of small databases gain less: without a GPU, a tryptic run with 226,750 spectra takes 4.3 s instead of 6.6 s on a server with 64 CPU cores.
 
@@ -57,8 +57,8 @@ Unpack the archive; the program is `bin/VerSE` in the folder `verse`.
 - **Coming from ProSE:** replace `ProSE` by `VerSE` in the command. The options are the same, except that `-Search:low_memory` needs a value (`auto`, `true`, or `false`). VerSE takes parameter files (`-ini`) of ProSE. A file written by ProSE or by VerSE 1.0.0 contains their values of `low_memory` and `rescoring:use_pi0`; remove these two entries to get the defaults of this version. In the results, `VerSE` takes the place of `ProSE`: as the search engine of runs without rescoring, and in the meta value `percolator` of rescored runs (the default), whose search engine is `Percolator`.
 - **Output:** `-out` writes one idXML file per run. `-out_qpx DIR` writes the results as Parquet tables in the [QPX](https://github.com/bigbio/qpx) format instead; for large results, these take less than a tenth of the space.
 - **`-Search:gpu auto`** is the default: open searches and large closed searches use the GPU, small closed searches the CPU. NVIDIA cards of the GTX and RTX 20 series cannot run open searches; the CPU does these. `always` uses the GPU for every search and stops with an error if there is none; `off` searches on the CPU.
-- **Several GPUs:** by default, VerSE uses one NVIDIA card, the one with the most free memory. To use several cards for a closed search, list them in `CUDA_VISIBLE_DEVICES`; cards whose memory another program uses are left out.
-- **Memory:** VerSE splits the database into parts if the main memory does not hold its index. If only the memory of the GPU is too small, VerSE splits the database if there are enough files: at least three, or five for 8 parts (the largest number with mass calibration). With fewer files, the GPU searches without an index. The log states the plan and the reason. For an unspecific search of few spectra on the CPU, VerSE uses an index that needs less memory instead (`-Search:low_memory auto`), if that is faster. In a SLURM job, VerSE takes the requested memory as its limit.
+- **Several GPUs:** by default, VerSE uses one NVIDIA card, the one with the most free memory. To use several cards, list them in `CUDA_VISIBLE_DEVICES`, e.g. `CUDA_VISIBLE_DEVICES=0,1`; cards whose memory another program uses are left out. A short open search uses fewer cards than listed.
+- **Memory:** VerSE splits the database into parts if the main memory does not hold its index. If only the memory of the GPU is too small, VerSE splits the database if there is enough to search: three files, or more if there are many parts. On NVIDIA cards, one or two large files with 150,000 MS/MS spectra in total are also enough for a few parts. With less, the GPU searches without an index. The log states the plan and the reason. For an unspecific search of few spectra on the CPU, VerSE uses an index that needs less memory instead (`-Search:low_memory auto`), if that is faster. In a SLURM job, VerSE takes the requested memory as its limit.
 
 `VerSE --helphelp` lists all options.
 
@@ -75,7 +75,7 @@ As for [OpenMS](https://openms.readthedocs.io), with these additional CMake opti
 ## Limits
 
 - The GPU finds and preselects the candidates; the CPU computes the final scores and rescores the hits. For many small files, this can take longer than the search itself.
-- If the database is split into more than 8 parts, the masses are calibrated on a sample of the database, which changes about 1 % of the identifications.
+- If the database is split into more than 8 parts, or into any number of parts with `-Search:calibration:recalibrate curve`, the masses are calibrated on a sample of the database, which changes about 1 % of the identifications. The number of parts depends on the memory and on the version of VerSE; the log states it.
 - A file with fewer than 100 target PSMs has none at 1 % FDR, and one with slightly more can have none as well, because q-values are (decoys + 1) / targets. The log names such files.
 - If the memory limit of a job is far below what the search needs, the system can still end VerSE without an error message.
 - AMD and Intel GPUs are not supported.
