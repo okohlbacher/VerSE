@@ -8,6 +8,7 @@
 
 #include <OpenMS/CONCEPT/ClassTest.h>
 #include <OpenMS/test_config.h>
+#include <OpenMS/VerSEFakeCards.h>
 #include <OpenMS/VerSETestHelpers.h>
 
 ///////////////////////////////
@@ -281,6 +282,9 @@ static uint32_t bin(float mz) { return std::bit_cast<uint32_t>(mz) >> Internal::
 static size_t freeMemory() { return Internal::GPU::FragmentCounter::freeMemory(0); }
 
 START_TEST(FragmentIndex_gpu_faults, "$Id$")
+#ifndef OPENMS_WINDOWSPLATFORM
+const VerSETest::FirstDevice one_device;
+#endif
 
 START_SECTION(([EXTRA] a search without a fault: the device does every spectrum, in the batches planned, with the hits of the CPU))
 {
@@ -313,7 +317,7 @@ START_SECTION(([EXTRA] a device without the memory: 'gpu' 'auto' warns once in a
   try { index.build(s.db); }
   catch (const Exception::InvalidParameter& e) { error = e.what(); }
   const std::string needed = CUDA ? "2048 MiB" : "3072 MiB";
-  TEST_EQUAL(error.find("device has the " + needed + " of free memory the GPU search needs (device 0: " + needed + " free") != std::string::npos, true)
+  TEST_EQUAL(error.find("device has the " + needed + " of free memory the GPU search needs (device 0: " + needed + " free at most") != std::string::npos, true)
 }
 END_SECTION
 
@@ -356,6 +360,163 @@ START_SECTION(([EXTRA] a batch, a device or the fragment index that fails: the o
   TEST_STRING_EQUAL(cases.failed, "")
 }
 END_SECTION
+
+#ifndef OPENMS_WINDOWSPLATFORM
+START_SECTION(([EXTRA] an open search on several devices: the hits of the CPU for any size of the batches, and the devices left go on without one that fails, also one not used before))
+{
+  const VerSETest::AllDevices all;
+  const auto parameters_of = [](Values values)
+  {
+    values["precursor:mass_tolerance_lower"] = values["precursor:mass_tolerance_upper"] = 150.0;
+    values["precursor:mass_tolerance_unit"] = "Da";
+    return values;
+  };
+  const Search s(small().db, parameters_of({{"precursor:min_charge", 1}, {"precursor:max_charge", 8}}), 300, 0);
+  const std::vector<VerSETest::FakeCards::Card> idle(8, {140, 139});
+  Cases cases;
+  for (const int n : {1, 2, 4, 8})
+  {
+    for (const int batch : {1, 7, 60, 2048})
+    {
+      Internal::GPU::Devices devices(std::make_shared<VerSETest::FakeCards>(std::vector(idle.begin(), idle.begin() + n)));
+      const Hooked hooked([&](Hooks& h) { h.gpus = &devices; h.open_batch = batch; });
+      FragmentIndex index;
+      build(index, s);
+      const std::string name = std::to_string(n) + " devices, batches of " + std::to_string(batch) + ": ";
+      cases.check(name + "devices before a query", index.openSearchGPUs(), 0);
+      const Queried q = query(index, s);
+      cases.check(name + "done", q.done, 300);
+      cases.check(name + "wrong", q.wrong, 0);
+      cases.check(name + "devices", index.openSearchGPUs(), batch >= 60 ? 1 : n);
+    }
+  }
+
+  // Three devices with 15 batches of 20 spectra: after a query, some fail
+  struct { std::string name; SetHooks set; Size lost, others_go_on, cpu_goes_on; int left; } const rows[] = {
+    {"none", {}, 0, 0, 0, 3},
+    {"one", [](Hooks& h) { h.device_fault = 1; }, 3 * 20, 1, 0, 2},
+    {"all", [](Hooks& h) { h.batch_fault_every = 1; }, 4 * 300, 2, 1, 0},
+    {"every third batch", [](Hooks& h) { h.batch_fault_every = 3; }, 4 * 2 * 20, 0, 0, 3}}; // (6 and 12, twice)
+  for (const auto& row : rows)
+  {
+    Internal::GPU::Devices devices(std::make_shared<VerSETest::FakeCards>(std::vector(idle.begin(), idle.begin() + 3)));
+    const Hooked hooked([&](Hooks& h) { h.gpus = &devices; h.open_batch = 20; });
+    const LogText log;
+    {
+      FragmentIndex index;
+      build(index, s);
+      cases.check(row.name + ": done before", query(index, s).done, 300);
+      if (row.set) { row.set(FragmentIndex_test::hooks()); }
+      Size done = 0, wrong = 0;
+      for (int round = 0; round < 4; ++round)
+      {
+        const Queried q = query(index, s);
+        done += q.done;
+        wrong += q.wrong;
+      }
+      cases.check(row.name + ": done", done, 4 * 300 - row.lost);
+      cases.check(row.name + ": wrong", wrong, 0);
+      cases.check(row.name + ": devices left", index.openSearchGPUs(), row.left);
+    }
+    cases.check(row.name + ": the others go on", count(log.str(), "continuing on the devices other than "), row.others_go_on);
+    cases.check(row.name + ": the CPU goes on", count(log.str(), "continuing on the CPU"), row.cpu_goes_on);
+    for (int d = 0; d < 3; ++d) { cases.check(row.name + ": batches of a device", number(log.str(), "GPU device " + std::to_string(d) + ": ") >= 3, true); }
+  }
+
+  // 8 batches of 40 spectra are work for one device only: if it fails, or its set-up, the next one takes its place
+  struct { std::string name; int devices; SetHooks set; Size done, others_go_on, cpu_goes_on; int left; } const short_rows[] = {
+    {"no fault", 3, {}, 2 * 300, 0, 0, 1},
+    {"the first fails", 3, [](Hooks& h) { h.device_fault = 0; }, 2 * 300 - 3 * 40, 1, 0, 1},
+    {"all fail", 3, [](Hooks& h) { h.batch_fault_every = 1; }, 0, 2, 1, 0},
+    {"the set-up of the first fails", 3, [](Hooks& h) { h.setup_fault = true; }, 2 * 300, 0, 0, 1},
+    {"the set-up of the only one fails", 1, [](Hooks& h) { h.setup_fault = true; }, 0, 0, 0, 0}};
+  for (const auto& row : short_rows)
+  {
+    Internal::GPU::Devices devices(std::make_shared<VerSETest::FakeCards>(std::vector(idle.begin(), idle.begin() + row.devices)));
+    const Hooked hooked([&](Hooks& h) { h.gpus = &devices; h.open_batch = 40; });
+    if (row.set) { row.set(FragmentIndex_test::hooks()); }
+    const LogText log;
+    FragmentIndex index;
+    build(index, s);
+    Size done = 0, wrong = 0;
+    for (int round = 0; round < 2; ++round)
+    {
+      const Queried q = query(index, s);
+      done += q.done;
+      wrong += q.wrong;
+    }
+    cases.check(row.name + ": done", done, row.done);
+    cases.check(row.name + ": wrong", wrong, 0);
+    cases.check(row.name + ": devices left", index.openSearchGPUs(), row.left);
+    cases.check(row.name + ": on the GPU", index.searchesOnGPU(), row.left > 0);
+    cases.check(row.name + ": the others go on", count(log.str(), "continuing on the devices other than "), row.others_go_on);
+    cases.check(row.name + ": the CPU goes on", count(log.str(), "continuing on the CPU"), row.cpu_goes_on);
+  }
+
+  // An error of one device ends the query on all, and leaves every one free for the next query; so do the queries of 8 threads at once
+  Internal::GPU::Devices devices(std::make_shared<VerSETest::FakeCards>(std::vector(idle.begin(), idle.begin() + 4)));
+  const Hooked hooked([&](Hooks& h) { h.gpus = &devices; h.open_batch = 7; });
+  FragmentIndex index;
+  build(index, s);
+  index.setParameters(parameters(s.values, "always"));
+  for (int round = 0; round < 4; ++round)
+  {
+    FragmentIndex_test::hooks().batch_fault_every = 1;
+    TEST_EXCEPTION_WITH_MESSAGE(Exception::InvalidParameter, query(index, s), "The GPU search failed, but 'gpu' is 'always'. Set it to 'auto' to go on on the CPU then: failure injected (test)")
+    FragmentIndex_test::hooks().batch_fault_every = 0;
+    std::atomic<Size> done {0}, wrong {0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t)
+    {
+      threads.emplace_back([&]()
+      {
+        const Queried q = query(index, s);
+        done += q.done;
+        wrong += q.wrong;
+      });
+    }
+    for (std::thread& t : threads) { t.join(); }
+    TEST_EQUAL(done, 8 * 300)
+    TEST_EQUAL(wrong, 0)
+    TEST_EQUAL(index.openSearchGPUs(), 4)
+  }
+  TEST_STRING_EQUAL(cases.failed, "")
+}
+END_SECTION
+
+START_SECTION(([EXTRA] a device that is given up, or whose set-up fails, searches no later part of the database))
+{
+  const auto cards = std::make_shared<VerSETest::FakeCards>(std::vector<VerSETest::FakeCards::Card>(2, {140, 139}));
+  Internal::GPU::Devices devices(cards);
+  const VerSETest::AllDevices all;
+  const Hooked hooked([&](Hooks& h) { h.device_index = 1; h.gpus = &devices; h.device_fault = 1; });
+  const LogText log;
+  FragmentIndex index;
+  build(index, small());
+  TEST_EQUAL(count(index.plan(), " Device 1 searches as well."), 1)
+  TEST_EQUAL(query(index, small()).wrong, 0)
+  TEST_EQUAL(count(log.str(), "GPU device 1 failed on 3 batches in a row, searching on the others"), 1)
+  FragmentIndex_test::hooks().device_fault = -1;
+  build(index, small());
+  TEST_EQUAL(count(index.plan(), " searches as well."), 0)
+  const Queried later = query(index, small());
+  TEST_EQUAL(later.done, SPECTRA)
+  TEST_EQUAL(later.wrong, 0)
+  TEST_STRING_EQUAL(cards->contexts(), "1/0 1/1")
+
+  FragmentIndex_test::hooks().setup_fault = true;
+  FragmentIndex_test::hooks().small_auto = true;
+  FragmentIndex other;
+  other.setParameters(parameters(small().values, "auto"));
+  other.build(small().db);
+  TEST_EQUAL(other.isWithoutFragments(), false)
+  FragmentIndex_test::hooks().setup_fault = false;
+  other.build(small().db);
+  TEST_EQUAL(count(other.plan(), " device 1)"), 1)
+  TEST_EQUAL(query(other, small()).done, SPECTRA)
+}
+END_SECTION
+#endif
 
 START_SECTION(([EXTRA] with 'gpu' 'always' a batch that fails twice is an error, and the index searches again afterwards))
 {
@@ -999,18 +1160,22 @@ END_SECTION
 #ifndef _WIN32
 START_SECTION(([EXTRA] an allocation that fails in a query on the device or in the set-up of the device: an exception of the query, or a batch for the CPU, never the end of the process))
 {
-  // The first query of an index, with one allocation after the other failing: those of the batch, of its slot and of the hits
+  // The first query of an index, with one allocation after the other failing: those of the batch, of its slot and of the hits; the last
+  // search is an open one on two devices
   Values open = small().values;
   open["precursor:mass_tolerance_lower"] = open["precursor:mass_tolerance_upper"] = 150.0;
   open["precursor:mass_tolerance_unit"] = "Da";
   open["precursor:isotope_error_min"] = open["precursor:isotope_error_max"] = 0;
   Cases cases;
-  for (const Search& s : {small().first(5), Search(small().db, open, 5, 0)})
+  const VerSETest::AllDevices all;
+  Internal::GPU::Devices two(std::make_shared<VerSETest::FakeCards>(std::vector<VerSETest::FakeCards::Card>(2, {140, 139})));
+  struct { Search s; Internal::GPU::Devices* gpus; } const rows[] = {{small().first(5), nullptr}, {Search(small().db, open, 5, 0), nullptr}, {Search(small().db, open, 10, 0), &two}};
+  for (const auto& [s, gpus] : rows)
   {
     Size thrown = 0, left = 0, again = 0, wrong = 0, most = 0;
     for (long n = 1; n < 1000; ++n)
     {
-      const Hooked hooked([](Hooks& h) { h.device_index = 1; });
+      const Hooked hooked([gpus = gpus](Hooks& h) { h.device_index = 1; h.gpus = gpus; h.open_batch = gpus != nullptr ? 1 : 2048; });
       const LogText log;
       FragmentIndex index;
       build(index, s);

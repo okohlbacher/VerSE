@@ -29,6 +29,7 @@ namespace OpenMS
     partition_(algo.param_.getValue("database:partition_strategy").toString()),
     parts_((ctx.db.size() + algo.database_chunk_size_ - 1) / algo.database_chunk_size_), threads_(threads), reason_(std::move(reason)), files_(names_.size())
   {
+    ctx_.fragment_index.keepGPUs();
     if (algo_.chimeric_enabled_)
     {
       OPENMS_LOG_WARN << "[VerSE] chimeric:enabled is not supported with database:chunk_size > 0 and is ignored." << std::endl;
@@ -160,12 +161,17 @@ namespace OpenMS
 
   void VerSEAlgorithm::DatabaseParts_::makePeptides_(const Size part, const size_t bytes)
   {
-    if (part >= parts_ || made_.valid() || reading_ || (!kept_.empty() && !kept_[part].peptides.empty())) { return; }
+    if (part >= parts_ || made_.valid() || (!kept_.empty() && !kept_[part].peptides.empty())) { return; }
     // (the peptides of a small database are made in no time, but those of two parts at once would raise the peak memory)
     if (ctx_.db.size() < 1'000'000 && !FragmentIndex::gpuTestHooks_().small_auto) { return; }
+    if (reading_) // the files need the threads, and the memory they take is not known: once all are prepared (eachFile_())
+    {
+      after_reading_.emplace(part, bytes);
+      return;
+    }
     // (until the repeated ones are removed, the peptides take up to about three times the memory)
     const size_t memory = VerSEResources::availableMemory(); // (0: unknown)
-    if (memory > 0 && memory < reserve_ + reserve_for_files_ + 3 * bytes) { return; }
+    if (memory > 0 && memory < reserve_ + reserve_for_files_ + listsToCome() + 3 * bytes) { return; }
 #ifdef _OPENMP
     const int threads = std::max(threads_, omp_get_max_threads()); // (threads_ is 1 where search() was given the spectra)
 #else
@@ -235,6 +241,7 @@ namespace OpenMS
       // In the first pass, next to the first files, which are read and prepared meanwhile
       const bool first = files_[first_] == nullptr;
       reading_ = first;
+      after_reading_.reset();
       std::promise<void> built;
       index_ready_ = built.get_future().share();
       const auto build_index = [&]()
@@ -286,6 +293,7 @@ namespace OpenMS
     std::mutex next_mutex; // of next, and held while the spectra of a file are taken: in the order of the files
     std::mutex turn_mutex; // held by the file that the cores search
     Size next = 0;
+    std::atomic<Size> prepared{0};
     std::vector<std::exception_ptr> errors(files.size() + 1); // (the last one: no file was taken)
     const int team = std::max(1, threads_ / 3); // (as the files in flight in the multi-file search)
     const auto run = [&](const VerSEAlgorithm& algo)
@@ -309,6 +317,11 @@ namespace OpenMS
           // a GPU that was lost since, the cores are busy, and so many teams of all threads might not start.)
           const std::shared_future<void> index(index_ready_);
           index.wait();
+          if (first && ++prepared == files.size()) // (not if the memory does not hold all files)
+          {
+            reading_ = false;
+            if (after_reading_) { makePeptides_(after_reading_->first, after_reading_->second); }
+          }
           std::unique_lock<std::mutex> turn(turn_mutex, std::defer_lock);
           const bool in_turn = at_a_time_ <= 3 && !ctx_.fragment_index.searchesOnGPU();
           if (in_turn)

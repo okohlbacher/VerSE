@@ -50,7 +50,7 @@
 #include <OpenMS/IONMOBILITY/IMTypes.h>
 #include <OpenMS/SYSTEM/File.h>
 #include <OpenMS/SYSTEM/TempFiles.h>
-#include <OpenMS/VerSETestHelpers.h>
+#include <OpenMS/VerSESearches.h>
 #include "../../../../openms/source/ANALYSIS/ID/VERSE/OmpRootThread.h"
 
 #include <algorithm>
@@ -238,6 +238,7 @@ public:
   using VerSEAlgorithm::consumerHelperThreads_;
   using VerSEAlgorithm::prepareContext_;
   using VerSEAlgorithm::chooseChunkSize_;
+  using VerSEAlgorithm::fragmentIndexParameters_;
   using VerSEAlgorithm::without_gpu_;
   using VerSEAlgorithm::low_memory_;
   using VerSEAlgorithm::database_chunk_size_;
@@ -4976,12 +4977,13 @@ START_SECTION(([EXTRA] a search that would take longer in parts of the database 
     // takes some 100 MiB more until the plan, as on a loaded machine, got more than eight parts, and other rules for the calibration
     const char* before = std::getenv("SLURM_MEM_PER_NODE");
     const std::string saved = before == nullptr ? "" : before;
-    const auto limit = []()
+    const auto used = []() // MiB
     {
       size_t used_kb = 0;
       SysInfo::getProcessMemoryConsumption(used_kb);
-      setenv("SLURM_MEM_PER_NODE", StringUtils::toStr(used_kb / 1024 + 1000).c_str(), 1);
+      return used_kb / 1024;
     };
+    const auto limit = [&]() { setenv("SLURM_MEM_PER_NODE", StringUtils::toStr(used() + 1000).c_str(), 1); };
     const vector<FASTAFile::FASTAEntry> db = proteins(1000);
     const PeakMap few = run(100), many = run(20000);
     const std::map<std::string, ParamValue> wide{{"precursor:mass_tolerance_unit", "Da"}, {"precursor:mass_tolerance_lower", 0.9}, {"precursor:mass_tolerance_upper", 0.9}};
@@ -5015,6 +5017,75 @@ START_SECTION(([EXTRA] a search that would take longer in parts of the database 
     TEST_FALSE(low_memory({{"modifications:variable", vector<std::string>{"Acetyl (N-term)", "Acetyl (Protein N-term)"}}}, few, {file}))
     TEST_EQUAL(reads, 0)
     TEST_TRUE(low_memory({{"calibration:enabled", "true"}}, few, {file}))
+
+    // One file: the index holds each peptide once, but the build generates the repeated ones as well (here 2.2 GiB). The memory has to hold them
+    {
+      const vector<FASTAFile::FASTAEntry> once = proteins(200);
+      vector<FASTAFile::FASTAEntry> copies;
+      for (int copy = 0; copy < 80; ++copy)
+      {
+        for (FASTAFile::FASTAEntry entry : once) { entry.identifier += "_" + StringUtils::toStr(copy); copies.push_back(entry); }
+      }
+      const auto whole = [&](const vector<FASTAFile::FASTAEntry>& targets)
+      {
+        VerSEAlgorithm_test algo;
+        configure(algo, {{"low_memory", "false"}});
+        limit();
+        return plan(algo, targets, few, {file}) == 0;
+      };
+      TEST_TRUE(whole(once))
+      TEST_FALSE(whole(copies))
+    }
+
+    // With generated decoys as well, parts that share their peptides are more: each protein four times against once
+    {
+      vector<FASTAFile::FASTAEntry> repeated;
+      for (int copy = 0; copy < 4; ++copy)
+      {
+        for (FASTAFile::FASTAEntry entry : db) { entry.identifier += "_" + StringUtils::toStr(copy); repeated.push_back(entry); }
+      }
+      const auto parts = [&](const vector<FASTAFile::FASTAEntry>& targets)
+      {
+        VerSEAlgorithm_test algo;
+        configure(algo, {{"low_memory", "false"}});
+        size_t index_memory = 0;
+        std::string reason;
+        limit();
+        const Size part = algo.chooseChunkSize_(targets, true, {larger}, [&]() -> const PeakMap& { return many; }, index_memory, nullptr, reason);
+        TEST_NOT_EQUAL(part, 0) // (the whole database, also if no part fits)
+        return part == 0 ? Size(0) : (2 * targets.size() + part - 1) / part;
+      };
+      const Size once = parts(db), four = parts(repeated);
+      TEST_TRUE(once > 1)
+      TEST_TRUE(2 * four > 3 * once)
+    }
+
+    // The decoys that a database brings are not counted where new ones replace them
+    {
+      vector<FASTAFile::FASTAEntry> with_decoys = db;
+      for (FASTAFile::FASTAEntry entry : db)
+      {
+        entry.identifier = "DECOY_" + entry.identifier;
+        std::reverse(entry.sequence.begin(), entry.sequence.end());
+        with_decoys.push_back(entry);
+      }
+      const auto parts = [&](const vector<FASTAFile::FASTAEntry>& database)
+      {
+        VerSEAlgorithm_test algo;
+        configure(algo, {{"low_memory", "false"}, {"decoys", "generate"}});
+        std::ostringstream log;
+        getGlobalLogInfo().insert(log);
+        limit();
+        algo.searchWithModificationAnalysis({file}, database, vector<std::string>{}, "", false);
+        getGlobalLogInfo().remove(log);
+        const std::string text = log.str();
+        const Size at = text.find("Part 1/");
+        return at == std::string::npos ? 1 : std::atoi(text.c_str() + at + 7);
+      };
+      const int alone = parts(db), replaced = parts(with_decoys);
+      TEST_TRUE(alone > 1)
+      TEST_TRUE(std::abs(replaced - alone) <= 1) // (the memory left varies a little; with the old ones about twice as many)
+    }
 
     // A calibration on a sample changes the result: a warning, where the memory made the parts and not the user
     for (const int chunk_size : {0, 500})
@@ -5139,8 +5210,22 @@ START_SECTION(([EXTRA] a search that would take longer in parts of the database 
       configure(algo, {{"low_memory", "false"}});
       std::ostringstream warnings;
       getGlobalLogWarn().insert(warnings);
-      limit();
-      const Size beside_few = plan(algo, db, few, {file}), beside_huge = plan(algo, db, few, {huge}), beside_two = plan(algo, db, few, {huge, huge});
+      // (the limit anew for each. The system can take back 1 to 3 GiB that this process has freed between the limit and the plan, which has
+      // so much more then: planned again; and a database whose index needs 5.5 GiB, as the 1.8 GiB of that of db would fit)
+      const vector<FASTAFile::FASTAEntry> larger_index = proteins(3000);
+      const auto beside = [&](const vector<std::string>& files)
+      {
+        Size part = 0;
+        for (int time = 0; time < 10; ++time)
+        {
+          limit();
+          const size_t before = used();
+          part = plan(algo, larger_index, few, files);
+          if (used() + 200 > before) { break; }
+        }
+        return part;
+      };
+      const Size beside_few = beside({file}), beside_huge = beside({huge}), beside_two = beside({huge, huge});
       TEST_TRUE(beside_few > 0)
       TEST_TRUE(beside_huge > 0 && beside_huge < beside_few)
       TEST_TRUE(beside_two > 0 && beside_two < beside_few)
@@ -5176,6 +5261,42 @@ START_SECTION(([EXTRA] a search that would take longer in parts of the database 
     TEST_TRUE(in_parts.low_memory_.empty())
     TEST_EQUAL(reads, 0)
   }
+
+#ifndef OPENMS_WINDOWSPLATFORM
+  // With a calibration, few files pay for these parts only if they have many spectra, on CUDA (VerSEResources::indexedPartsPay()). The spectra are
+  // read for the plan only if their number decides. Never where the calibration, and so the result, would depend on the parts
+  struct Hooks : FragmentIndex
+  {
+    static void freePeptides(const size_t n) { gpuTestHooks_().free_peptides = n; }
+  };
+  constexpr bool metal = VerSEResources::GPU_SHARES_MEMORY; // (its GPU builds the index of up to 343 million peptides, if it has at most 16 performance cores)
+  if (FragmentIndex::numGPUs() == 0 || !VerSEResources::indexOnGPU() || VerSEResources::availableMemory() < size_t(metal ? 48 : 8) << 30)
+  {
+    STATUS("skipped: no GPU that builds the index of a part, or a main memory that does not hold that of all peptides")
+  }
+  else
+  {
+    if (!metal) { Hooks::freePeptides(47'000'000); } // (0.7 GiB beside what the batches need: a half or a third of the index)
+    std::string large;
+    NEW_TMP_FILE_EXT(large, ".mzML")
+    std::ofstream(large) << ' ';
+    std::filesystem::resize_file(large, uintmax_t(5) << 28); // (takes no space)
+    const vector<FASTAFile::FASTAEntry> db = proteins(metal ? 7000 : 1000);
+    struct Row { std::string recalibrate; vector<std::string> files; Size spectra; bool pays; Size reads; };
+    for (const Row& row : vector<Row>{{"offset", {file}, 100, false, 0}, {"offset", {file, file, file}, 100, true, 0},
+                                      {"offset", {large}, 150000, !metal, metal ? 0 : 1}, {"offset", {large}, 149999, false, metal ? 0 : 1},
+                                      {"offset", {large, large}, 75000, !metal, metal ? 0 : 1}, {"curve", {large}, 150000, false, 0}})
+    {
+      VerSEAlgorithm_test calibrated;
+      configure(calibrated, {{"gpu", "always"}, {"calibration:enabled", "true"}, {"calibration:recalibrate", row.recalibrate}});
+      if (metal) { configure(calibrated, {{"gpu", "always"}, {"ions:add_b_ions", "false"}, {"modifications:variable", modifications}, {"modifications:variable_max_per_peptide", 3},
+                                          {"calibration:enabled", "true"}, {"calibration:recalibrate", row.recalibrate}}); }
+      TEST_EQUAL(plan(calibrated, db, run(row.spectra), row.files) > 0, row.pays)
+      TEST_EQUAL(reads, row.reads)
+    }
+    Hooks::freePeptides(std::numeric_limits<size_t>::max());
+  }
+#endif
 }
 END_SECTION
 
@@ -14426,6 +14547,12 @@ START_SECTION(([EXTRA] several files searched against a database in parts get th
         Size kept = 0;
         for (Size at = 0; (at = debug.str().find(" parts stay in memory for the next files.", at)) != std::string::npos; ++at) ++kept;
         TEST_EQUAL(kept, group == 0 ? 0 : (files.size() + group - 1) / group - 1)
+        // all files of a group may be in flight in the last part, as the memory holds what they take then
+        if (threads > 1)
+        {
+          TEST_TRUE(debug.str().find(group == 0 ? ": 5 files, up to 5 in flight." : group == 2 ? ": 2 files, up to 2 in flight." : ": 1 files, up to 1 in flight.") != std::string::npos)
+          TEST_TRUE(debug.str().find(" waits for memory: ") == std::string::npos)
+        }
         if (threads == 1)
         {
           // three parts for each group of files, five with the calibration, but one less for the later groups, which find the last part
@@ -14506,18 +14633,81 @@ START_SECTION(([EXTRA] several files searched against a database in parts get th
       {
         gpuTestHooks_().small_auto = on;
         gpuTestHooks_().device_index = device_index;
+        gpuTestHooks_().batch_delay = on ? 100 : 0;
       }
+      static void devices(const int n) { gpuTestHooks_().devices = n; }
     };
     for (const int device_index : {0, 1})
     {
       Device::set(true, device_index);
       const VerSETest::DeviceLog log;
+      const VerSETest::LogText text({&getGlobalLogInfo(), &getGlobalLogDebug()});
       const VerSEAlgorithm::MultiFileSearchResult parts = search(5, calibration, 16, 3);
       Device::set(false);
       if (log.onDevice() == "none") SKIPPED_WITHOUT_GPU // (the search of the CPU once more)
-      else { TEST_STRING_EQUAL(log.onDevice(), "all") }
+      else
+      {
+        TEST_STRING_EQUAL(log.onDevice(), "all")
+        // in the last part, the second file starts only after the search of the first one (which takes 0.1 s here)
+        const std::string last_part = text.str().substr(std::min(text.str().size(), text.str().find("[1/5] Searching")));
+        TEST_TRUE(last_part.find(" spectra searched on the GPU in ") < last_part.find("[2/5] Searching"))
+        TEST_TRUE(last_part.find("The proteins of the first file are mapped, with 16 threads.") != std::string::npos) // (all)
+      }
       ABORT_IF(parts.per_file.size() != files.size())
       for (Size f = 0; f < files.size(); ++f) { TEST_TRUE(parts.per_file[f].peptide_ids == whole.per_file[f].peptide_ids) }
+      // All files of a search at once: the peptides of the second index are made next to the first searches, once the files are prepared
+      // (without the file with ETD spectra, for which the first index is built again). A consumer that takes several results at a time
+      // gets that of the last file as well
+      Device::set(true, device_index);
+      std::array<std::atomic<Size>, 3> given {};
+      algo.setFileResultConsumer([&given](Size file, const VerSEAlgorithm::SearchResult&) { ++given[file]; }, true);
+      VerSEAlgorithm::MultiFileSearchResult three;
+      {
+        const ScopedOpenMPThreads scoped(16);
+        const VerSETest::LogText text({&getGlobalLogInfo()});
+        three = algo.searchWithModificationAnalysis({files[0], files[1], files[2]}, fasta_db, vector<string> {}, "", false);
+        if (log.onDevice() != "none")
+        {
+          TEST_TRUE(text.str().find("Part 2/3 of the database (its peptides were made next to the search of the part before)") != std::string::npos)
+        }
+      }
+      algo.setFileResultConsumer([&consumed](Size file, const VerSEAlgorithm::SearchResult&) { consumed.push_back(file); });
+      Device::set(false);
+      ABORT_IF(three.per_file.size() != 3)
+      for (Size f = 0; f < 3; ++f)
+      {
+        for (auto& id : three.per_file[f].peptide_ids) id.setIdentifier("");
+        TEST_TRUE(three.per_file[f].peptide_ids == whole.per_file[f].peptide_ids)
+        TEST_EQUAL(given[f], f == 2 && log.onDevice() == "none" ? 0 : 1)
+      }
+    }
+    // Several devices wait for the files of the first part: each read then has more threads
+    for (const int devices : {1, 2})
+    {
+      Device::devices(devices);
+      p.setValue("gpu", "always"); // (the parts are planned for them)
+      algo.setParameters(p);
+      const VerSETest::LogText text({&getGlobalLogInfo(), &getGlobalLogDebug()});
+      VerSEAlgorithm::MultiFileSearchResult eight;
+      {
+        const ScopedOpenMPThreads scoped(16);
+        try { eight = algo.searchWithModificationAnalysis({files[0], files[1], files[2], files[0], files[1], files[2], files[0], files[1]}, fasta_db, vector<string> {}, "", false); }
+        catch (const Exception::InvalidParameter&) {} // (no device)
+      }
+      Device::devices(0);
+      p.setValue("gpu", "auto");
+      algo.setParameters(p);
+      if (eight.per_file.empty()) { SKIPPED_WITHOUT_GPU break; }
+      TEST_TRUE(text.str().find(devices == 1 ? "2 files are read at a time, with 2 threads each." : "2 files are read at a time, with 4 threads each.") != std::string::npos)
+      // in the last part, the first file has the GPU to itself also with so many files that two at a time may wait for it
+      const std::string last_part = text.str().substr(std::min(text.str().size(), text.str().find("[1/8] Searching")));
+      TEST_TRUE(last_part.find(" spectra searched on the GPU in ") < last_part.find("[2/8] Searching"))
+      ABORT_IF(eight.per_file.size() != 8)
+      for (Size f = 0; f < 8; ++f)
+      {
+        for (auto& id : eight.per_file[f].peptide_ids) id.setIdentifier("");
+        TEST_TRUE(eight.per_file[f].peptide_ids == whole.per_file[f % 3].peptide_ids)
+      }
     }
 #ifndef OPENMS_WINDOWSPLATFORM
     // The files wait for the last part without their evidence spectra only where the memory is needed (here: 1 MB, as in a SLURM job)
@@ -14534,8 +14724,25 @@ START_SECTION(([EXTRA] several files searched against a database in parts get th
       ABORT_IF(parts.per_file.size() != files.size())
       for (Size f = 0; f < files.size(); ++f) { TEST_TRUE(parts.per_file[f].peptide_ids == whole.per_file[f].peptide_ids) }
     }
+    // With that little memory, only the one file that is planned is in flight in the last part, though up to three are in memory: each makes
+    // its evidence spectra then
+    const auto most_in_flight = [&](const vector<string>& some)
+    {
+      std::atomic<int> now{0}, most{0};
+      algo.setFileResultConsumer(VerSETest::CountedConsumer(now, most));
+      const int none = now;
+      most = none;
+      const ScopedOpenMPThreads scoped(16);
+      TEST_EQUAL(algo.searchWithModificationAnalysis(some, fasta_db, vector<string> {}, "", false).per_file.size(), some.size())
+      algo.setFileResultConsumer([&consumed](Size file, const VerSEAlgorithm::SearchResult&) { consumed.push_back(file); });
+      return most - none;
+    };
+    TEST_EQUAL(most_in_flight(files), 1)
     if (before == nullptr) { unsetenv("SLURM_MEM_PER_NODE"); }
     else { setenv("SLURM_MEM_PER_NODE", saved.c_str(), 1); }
+    // With enough, the second of two files is as well, though one is planned
+    Hooks::filesPerGroup(0);
+    TEST_EQUAL(most_in_flight({files[0], files[1]}), 2)
     // For a single file, the memory of the index of a part is not estimated: also without them
     std::ostringstream debug;
     getThreadLocalLogDebug().insert(debug);
@@ -15590,6 +15797,99 @@ START_SECTION((static bool VerSEResources::peptidesKept(size_t peptides, size_t 
 }
 END_SECTION
 
+START_SECTION((static SearchSize VerSEResources::largestPart(const SearchSize& whole, const ProteinShares& shares, Size n)))
+{
+  using R = VerSEResources;
+  // Nothing is known of the peptides, or none is shared and all proteins are small: an even share
+  const R::SearchSize whole{1200000, 36000000, 6000000};
+  TEST_EQUAL(R::largestPart(whole, {}, 4).peptides, 300000)
+  TEST_EQUAL(R::largestPart(whole, {{0, 1200000}, 0, 0}, 4).fragments, 9000000)
+  // Half of the peptides in two proteins, a quarter in three: 4 (1 - (3/4)^m) = 1, 7/4 and 37/16 of the even share
+  const R::ProteinShares shares{{0, 300000, 600000, 300000}, 0, 0};
+  TEST_EQUAL(R::largestPart(whole, shares, 4).peptides, Size(300000 * (1.0 / 4 + 7.0 / 8 + 37.0 / 64)))
+  TEST_EQUAL(R::largestPart(whole, shares, 4).residues, 1500000)
+  TEST_EQUAL(R::largestPart(whole, shares, 1).peptides, 1200000)
+  // A protein with a tenth of the peptides
+  TEST_EQUAL(R::largestPart(whole, {{0, 1200000}, 120000, 0}, 4).peptides, 420000)
+  TEST_EQUAL(R::largestPart(whole, {{0, 1200000}, 120000, 0}, 4).residues, 2100000)
+  // What a build generates of these: 600,000 + 600,000 repeats, a quarter of all in each part
+  R::SearchSize repeated = whole;
+  repeated.repeats = 1200000;
+  const auto generated = [](const R::SearchSize& s) { return double(s.peptides + s.repeats); };
+  TOLERANCE_ABSOLUTE(2.0)
+  TEST_REAL_SIMILAR(generated(R::largestPart(repeated, shares, 4)), 600000.0)
+  TEST_REAL_SIMILAR(generated(R::largestPart(repeated, {}, 4)), 600000.0)
+  // or not the repeats of a quarter of the peptides, which it collapses before: these are shared like all, 1.703125 times
+  R::ProteinShares collapsed = shares;
+  collapsed.collapsed = 300000;
+  repeated.repeats = 900000;
+  TEST_REAL_SIMILAR(generated(R::largestPart(repeated, collapsed, 4)), (1800000 + 300000 * 1.703125) / 4.0)
+  TEST_EQUAL(R::indexMemory({100, 1000, 0, 0.0, 20}, false, R::ELSEWHERE), 48 * 120 + 8500)
+  TEST_EQUAL(R::indexMemory({100, 1000, 0, 0.0, 20}, true, R::ELSEWHERE), 40 * 120)
+
+  // A GPU holds the index of every part that is planned for it, whose decoys are generated: random proteins of 50 to 891 residues of which a tenth
+  // or half are there twice, so that parts have about 1.08 and 1.4 times the even share. An even share and a tenth more is not enough for either.
+  const std::string residues = "ACDEFGHIKLMNPQRSTVWY";
+  for (const Size every : {10, 2})
+  {
+    vector<FASTAFile::FASTAEntry> db;
+    std::mt19937 random(1);
+    for (Size p = 0; p < 800; ++p)
+    {
+      std::string sequence;
+      const int root = int(random() % 30);
+      for (int i = 0; i < 50 + root * root; ++i) { sequence += residues[random() % 20]; }
+      db.push_back({"P" + StringUtils::toStr(p), "", sequence});
+      if (p % every == 0) { db.push_back({"Q" + StringUtils::toStr(p), "", sequence}); }
+    }
+    VerSEAlgorithm_test algo;
+    Param param = algo.getParameters();
+    param.setValue("decoys", "generate");
+    param.setValue("gpu", "off");
+    algo.setParameters(param);
+    const vector<FASTAFile::FASTAEntry> all = algo.buildDecoyAugmentedDB_(db, algo.resolveDecoyStrategy_(db));
+    FragmentIndex index;
+    index.setParameters(algo.fragmentIndexParameters_(false));
+    R::ProteinShares spread;
+    const R::SearchSize size = index.estimateSize(all, 0, all.size(), nullptr, &spread);
+    std::map<Size, size_t> needed; // by the largest of n parts
+    const auto needs = [&](const Size n)
+    {
+      const auto [most, is_new] = needed.try_emplace(n, 0);
+      const Size length = (all.size() + n - 1) / n;
+      for (Size first = 0; is_new && first < all.size(); first += length)
+      {
+        const vector<FASTAFile::FASTAEntry> part(all.begin() + first, all.begin() + std::min(first + length, all.size()));
+        index.build(part);
+        const Size residues_of_part = std::accumulate(part.begin(), part.end(), Size(0), [](const Size sum, const auto& entry) { return sum + entry.sequence.size(); });
+        most->second = std::max(most->second, R::deviceIndexBuildMemory({index.getPeptides().size(), index.getNumFragments(), residues_of_part}));
+      }
+      return most->second;
+    };
+    const auto plan = [&](const std::function<R::SearchSize(Size)>& part, const size_t memory)
+    {
+      return R::databaseParts(part, size_t(1) << 50, size_t(1) << 50, true, [](const R::SearchSize&) { return true; }, true, false, 0,
+                              [memory](const R::SearchSize& s) { return R::deviceIndexBuildMemory(s) <= memory; }, R::ELSEWHERE);
+    };
+    Size planned = 0, too_large = 0, too_many = 0, even_too_large = 0;
+    for (size_t memory = R::deviceIndexBuildMemory(size) * 2 / 3; memory > R::deviceIndexBuildMemory(size) / 6; memory -= memory / 50)
+    {
+      const Size n = plan([&](const Size parts) { return R::largestPart(size, spread, parts); }, memory);
+      const Size even = plan([&](const Size parts) { return R::largestPart(size, {}, parts); }, memory);
+      if (n == 1) { continue; } // (without the index)
+      ++planned;
+      too_large += needs(n) > memory;
+      too_many += n > 2 && needs(n - 1) * 5 / 4 <= memory;
+      even_too_large += needs(even) > memory;
+    }
+    TEST_TRUE(planned > 60)
+    TEST_EQUAL(too_large, 0)
+    TEST_EQUAL(too_many, 0)
+    TEST_TRUE(even_too_large > 0)
+  }
+}
+END_SECTION
+
 START_SECTION((static Size VerSEResources::databaseParts(const std::function<SearchSize(Size)>& largest_part, size_t memory_whole, size_t memory_parts, bool without_fragments, const std::function<bool(const SearchSize&)>& fits_gpu, bool gpu_only = false, bool gpu_index_in_memory = false, size_t reserve = 0, const std::function<bool(const SearchSize&)>& fits_gpu_index = {})))
 {
   using R = VerSEResources;
@@ -15618,6 +15918,9 @@ START_SECTION((static Size VerSEResources::databaseParts(const std::function<Sea
   // Proteins of different parts share most peptides: of n parts, each has 1 / sqrt(n) of the whole
   const auto shared = [&](const Size n) { return R::SearchSize{size_t(human_size.peptides / std::sqrt(n)), size_t(human_size.fragments / std::sqrt(n)), 1}; };
   TEST_EQUAL(R::databaseParts(shared, 230 * GiB, 230 * GiB, true, cpu), 6)
+  // Neither the GPU nor the CPU holds one of 256 such parts: the most parts nevertheless, if an even share fits the GPU
+  TEST_EQUAL(R::databaseParts(shared, 2 * GiB, 2 * GiB, true, gpu(4)), 256)
+  TEST_EQUAL(R::databaseParts(shared, 2 * GiB, 2 * GiB, true, gpu(3)), 0)
 
   // A GPU too small for up to 8 parts: the whole database on the CPU if the memory holds it, else as many parts as the GPU needs
   TEST_EQUAL(R::databaseParts(human, 700 * GiB, 700 * GiB, true, gpu(5)), 1)
@@ -15630,6 +15933,9 @@ START_SECTION((static Size VerSEResources::databaseParts(const std::function<Sea
   TEST_EQUAL(R::databaseParts(human, 700 * GiB, 700 * GiB, true, gpu(3)), 1)
   // More peptides than 32 bits number are split in any memory
   TEST_EQUAL(R::databaseParts(parts_of({size_t(5) << 30, 1, 1}), 9999 * GiB, 9999 * GiB, true, cpu), 2)
+  // also if they are as many only before the repeats are removed
+  const auto repeats = [](const Size n) { return R::SearchSize{(size_t(1) << 30) / n, 1, 1, 0.0, (size_t(4) << 30) / n}; };
+  TEST_EQUAL(R::databaseParts(repeats, 9999 * GiB, 9999 * GiB, true, cpu), 2)
 
   // A GPU that takes its memory from the host's (Metal) keeps its fragment index there as well (gpu_index_in_memory): 4 bytes
   // per fragment and 16 per peptide, measured as 87.37 GiB below, and for parts the 8 GiB (macOS) that the index leaves free.
@@ -15662,9 +15968,9 @@ START_SECTION((static Size VerSEResources::databaseParts(const std::function<Sea
   // (b) The whole database, 2.625e9 peptides (647 GiB with their 66.9e9 fragments on the CPU) and 13.3e9 residues: four
   // parts, the fewest whose residues 32 bits number. The device then found no room for the index of a part (0.88e9
   // peptides: 39 GiB on the host, 97 GiB on the device) and searched each part without it, in 211 s. The parts share
-  // peptides: the largest of the four had 878,882,106 and not a quarter of all. Ten parts of 0.43e9 peptides (19.1 +
-  // 46.9 GiB, 193.3 GiB with the spectra) keep their index on the device; with 215 GiB available nine of 0.46e9 do
-  // (20.7 + 50.9 GiB, 199.0 GiB with the spectra), which took 13 s each when they were set by hand.
+  // peptides: the largest of the four had 878,882,106 and not a quarter of all. Nine parts of 0.46e9 peptides (20.7 +
+  // 50.9 GiB, 199.0 GiB with the spectra) keep their index on the device, which took 13 s each when they were set by hand
+  // (with 215 GiB available).
   const R::SearchSize ocean_size{2625000000, 66930000000, 13300000000};
   const double sharing = std::log(4.0 * 878882106 / double(ocean_size.peptides)) / std::log(4.0);
   const auto ocean = [&](const Size n)
@@ -15675,7 +15981,7 @@ START_SECTION((static Size VerSEResources::databaseParts(const std::function<Sea
   TEST_EQUAL(R::indexMemory(ocean_size, false) / GiB, 647) // (8.5 bytes per fragment, as above)
   // (elsewhere a peptide of the GPU search takes 40 bytes of main memory, not 48, and the index leaves 2 GiB free, not 8:
   // eight parts with these)
-  const Size ocean_parts = R::GPU_SHARES_MEMORY ? 10 : 8;
+  const Size ocean_parts = R::GPU_SHARES_MEMORY ? 9 : 8;
   TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, true), 4)
   TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, true, true), ocean_parts)
   TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, false, true), ocean_parts) // ('auto': the CPU does not hold the whole)
@@ -15690,11 +15996,11 @@ START_SECTION((static Size VerSEResources::databaseParts(const std::function<Sea
   // Parts leave a reserve unused. Measured with 224 GiB reported as available: the eight parts planned without it took
   // 215.8 GiB, of which macOS compressed 34 GiB (a search in parts keeps more next to its index than the bound of the
   // spectra counts); ten parts set by hand 200.5 GiB (3.4 GiB compressed), twelve 190.2 GiB (none). With a tenth of the
-  // available memory as the reserve (chooseChunkSize_()): twelve parts, and three of a quarter of the database
+  // available memory as the reserve (chooseChunkSize_()): eleven parts, and three of a quarter of the database
   memory = next_to_spectra(224);
   const size_t tenth = 224 * GiB / 10;
   TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, true, true), R::GPU_SHARES_MEMORY ? 8 : 7)
-  TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, true, true, tenth), R::GPU_SHARES_MEMORY ? 12 : 10)
+  TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, true, true, tenth), R::GPU_SHARES_MEMORY ? 11 : 9)
   TEST_EQUAL(R::databaseParts(quarter, memory, memory, true, studio, true, true, tenth), R::GPU_SHARES_MEMORY ? 3 : 2)
   // A database that fits is not split: neither the reserve nor the 8 GiB are asked of it (an eighth of the database,
   // planned at 67.7 GiB in 96.6 GiB next to a bound of the spectra of 127.4 GiB, ended at 166.5 GiB)
@@ -15712,17 +16018,21 @@ START_SECTION((static Size VerSEResources::databaseParts(const std::function<Sea
   TEST_EQUAL(R::gpuMinFragments(1), 350000000)
   TEST_EQUAL(R::gpuMinFragments(8), 43750000)
   TEST_EQUAL(R::gpuMinFragments(1000), 43750000)
-  // An index on the device is worth up to GPU_INDEX_GAIN times the parts: with 40 GiB next to the spectra 22 to 29 instead
+  // An index on the device is worth up to GPU_INDEX_GAIN times the parts: with 40 GiB next to the spectra 21 or 27 instead
   // of 4 or 5. With 20 GiB it would take more (12 GiB next to the 8 that stay free on macOS; 5 GiB with 2 elsewhere): then
-  // GPU_INDEX_GAIN times the parts of the peptides (11, or 73) are taken, at most 256, as the device builds the index of a
+  // GPU_INDEX_GAIN times the parts of the peptides (11, or 47) are taken, at most 256, as the device builds the index of a
   // part by the memory of the machine in any case. (Laptop, 16.4 GiB available, HLA class II against human SwissProt:
   // the two parts of the peptides took 28.4 and 29.1 GiB on the device, 35.7 to 44.1 GiB in all.)
   const Size without_index = R::databaseParts(ocean, 40 * GiB, 40 * GiB, true, studio, true);
   const Size with_index = R::databaseParts(ocean, 40 * GiB, 40 * GiB, true, studio, true, true);
   TEST_TRUE(with_index > 5 * without_index && with_index <= R::GPU_INDEX_GAIN * without_index)
   memory = 5 * R::GPU_INDEX_KEEP_FREE / 2;
-  TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, true), R::GPU_SHARES_MEMORY ? 11 : 73)
+  TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, true), R::GPU_SHARES_MEMORY ? 11 : 47)
   TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, studio, true, true), R::GPU_SHARES_MEMORY ? 88 : 256)
+  // If the device does not search parts so small (gpuMinFragments(), here 2e9), the most that it searches: the largest of 85 parts has
+  // 66.93e9 / 85^0.789 = 2.008e9 fragments, that of 86 1.989e9
+  const auto large_parts = [&](const R::SearchSize& s) { return studio(s) && s.fragments >= 2'000'000'000; };
+  TEST_EQUAL(R::databaseParts(ocean, memory, memory, true, large_parts, true, true), 85)
   // An unknown memory is no limit; an open search keeps its fragments on the host; the CPU has no index on a device
   const size_t unknown = std::numeric_limits<size_t>::max();
   TEST_EQUAL(R::databaseParts(ocean, unknown, unknown, true, studio, true, true), 4)
@@ -15741,7 +16051,7 @@ START_SECTION((static Size VerSEResources::databaseParts(const std::function<Sea
   TEST_EQUAL(R::databaseParts(hla, 60 * GiB, 60 * GiB, true, device(800), true, true), 2)
   // Asked whether it holds the index as well, the fewest parts whose index it holds: three on the A30 (measured with 90 files:
   // 123 s; four parts 128 s, the whole database without an index on the device 264 s), one on the other two. A
-  // device of 8 GiB needs twelve; one of 5 GiB would need 23, more than GPU_MAX_INDEXED_PARTS: the ones that hold the peptides.
+  // device of 8 GiB needs twelve; one of 5 GiB would need 30, more than gpuMaxIndexedParts(): the ones that hold the peptides.
   const auto holds_index = [GiB](const size_t tenths) { return [=](const R::SearchSize& s) { return R::deviceIndexBuildMemory(s) + 2 * GiB <= tenths * GiB / 10; }; };
   for (const bool always : {false, true})
   {

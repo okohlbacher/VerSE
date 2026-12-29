@@ -11,6 +11,7 @@
 #pragma once
 
 #include <OpenMS/CONCEPT/LogStream.h>
+#include <OpenMS/SYSTEM/SysInfo.h>
 
 #include <algorithm>
 #include <condition_variable>
@@ -32,6 +33,16 @@ namespace OpenMS
 {
   namespace Internal::VerSEAlgorithmHelpers
   {
+    /// The OpenMP threads of the calling helper thread. Not on a runtime that keeps one number of threads for the process
+    /// (SysInfo::ompThreadCountIsGlobal(), MSVC's vcomp): there it would change the teams of all threads, and every team
+    /// keeps the number of the process.
+    inline void setThreadsOfHelper([[maybe_unused]] int threads)
+    {
+#ifdef _OPENMP
+      if (!SysInfo::ompThreadCountIsGlobal()) { omp_set_num_threads(threads); }
+#endif
+    }
+
     // A thread for a job that runs OpenMP tasks (a file in flight: the FragmentIndex search, Percolator's cross-validation),
     // with the part of std::thread's interface used here. With LLVM's OpenMP runtime (libomp: Clang, macOS; its omp.h
     // defines KMP_VERSION_MAJOR) a thread that starts a parallel region is an OpenMP root, and when it ends libomp reaps it
@@ -135,16 +146,18 @@ namespace OpenMS
           }
           job->run(); // (an exception ends the process, as one that leaves the function of a std::thread)
           job->run = nullptr; // (the captures go here, before join() returns)
-          // the next job logs a line that this one repeated, and the counts of repeated lines are written, as if the thread ended
-          for (Logger::LogStream* log : {&getThreadLocalLogFatal(), &getThreadLocalLogError(), &getThreadLocalLogWarn(), &getThreadLocalLogInfo(), &getThreadLocalLogDebug()})
+          try
           {
-            log->rdbuf()->clearCache();
-          }
-          {
+            // the next job logs a line that this one repeated, and the counts of repeated lines are written, as if the thread ended
+            for (Logger::LogStream* log : {&getThreadLocalLogFatal(), &getThreadLocalLogError(), &getThreadLocalLogWarn(), &getThreadLocalLogInfo(), &getThreadLocalLogDebug()})
+            {
+              log->rdbuf()->clearCache();
+            }
             Pool_& pool = pool_();
             std::lock_guard<std::mutex> lock(pool.mutex);
             pool.idle.push_back(worker); // (before done: a thread started after join() takes this one)
           }
+          catch (...) {} // (no memory for a log line or for the list: no job takes this thread any more)
           {
             std::lock_guard<std::mutex> lock(job->mutex);
             job->done = true;

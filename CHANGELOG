@@ -16,6 +16,58 @@ PR - Pull Request (on GitHub), i.e. integration of a new feature or bugfix
 ----                                OpenMS 3.7.0     (under development)              ----
 ------------------------------------------------------------------------------------------
 
+VerSE 1.0.2, changes since VerSE 1.0.1:
+
+ The hits, scores and q-values are those of VerSE 1.0.1, but for some searches with a calibration whose database is searched in
+ another number of parts now: those that need more than 8 parts, or needed them before (about 1 % of the PSMs change), and, with
+ '-Search:calibration:recalibrate curve', those in any number of parts.
+
+ Large databases, which are searched in parts (the times are those of searches without a calibration):
+  - On an NVIDIA GPU that cannot hold the fragment index of the whole database, one or two large files (150,000 MS2
+    spectra or more in total, such as a timsTOF or an Astral run) are searched in parts whose index it holds, as three and more
+    files are (227,000 MS2 spectra and 9.7 million proteins, NVIDIA A30, 64 cores: 22 instead of 47 s)
+  - A large metagenome (from a billion residues on, decoys included) is searched in up to 32 parts, not 16, so that an NVIDIA GPU
+    holds the index of each. This needs '-Search:calibration:enabled false' (with a calibration, such parts are at most 8, as
+    before) and at least a third as many files as parts, where a large file counts for several. Before, an A30 searched 38.8
+    million proteins of the ocean in 4 parts without an index (one ocean run: 189 instead of 797 s)
+  - The number of parts takes into account that parts share peptides, many in a metagenome or with the isoforms of all
+    proteins, also where VerSE generates the decoys. Before, the GPU could lack a little memory for the index of a part, and
+    searched all parts without one (one ocean run and 38.8 million proteins, NVIDIA A100 with 80 GB: 109 instead of 460 s)
+  - It also counts the peptides that a build generates again for each protein, before it removes the repeats. Before, a GPU
+    without a fragment index refused parts of databases with many isoforms or strains, which were then searched on the
+    CPU or, with 'gpu' 'always', ended the search. And a single file could need several times the planned memory with such a
+    database, which now stays whole only if the memory holds the repeats as well
+  - On a Mac with little free memory, a database is split into up to 8 times the parts for the sake of a small index on the GPU,
+    but no longer into parts so small that the GPU does not search them. Before, the CPU searched these
+  - Decoys of the database that VerSE replaces ('decoys' 'generate') or ignores no longer count for the number of parts
+  - Several files on a GPU wait less for each other. In the last part of the database, the first file, for whose result all others
+    wait, has the GPU to itself and all threads, and then as many files are in work as the memory left holds, not only as many as
+    leave room for further ones. The peptides of the second part are made during the search of the first one, as those of the
+    later parts are. With several GPUs, the files are read with more threads
+  - Several files: the proteins of the peptides found are looked up by their first 12 residues, not 7. In a metagenome, most
+    proteins looked at agreed in no more than 7
+  - Several files on a GPU, idXML or idparquet output: the result of the last file is written beside those of the files before
+
+ GPUs:
+  - An open search uses all NVIDIA GPUs that CUDA_VISIBLE_DEVICES names and nobody else uses, as a closed search does. They share
+    the spectra of each file, so that a single file is searched on all of them as well; a short search takes fewer GPUs, and
+    another one if one of them fails. Before, it used one GPU (two NVIDIA A30: ten timsTOF runs 131 instead of 252 s, one run
+    17 instead of 30 s)
+  - A search chooses its NVIDIA GPUs once and keeps their CUDA contexts to its end. Before, it made and destroyed contexts for
+    its plan and again for each part of the database, most of them with several GPUs. A GPU that fails, whose driver does not
+    answer, or that another program uses when the search asks for it, is left alone as long as the others have the memory. But if
+    the set-up of the first GPU of a closed search (the one with the most free memory) fails, the search continues on the CPU, or
+    ends with an error with '-Search:gpu always'. With 'always', any search also ends with an error if a GPU fails twice for the
+    same spectra, e.g. because another program fills its memory. The search waits up to 5 minutes for the driver when it chooses
+    its GPUs, and for the work of a GPU. Other calls of the driver, such as those that reserve memory, have no time limit
+  - A non-specific search of ten or more files is done by the CPU alone if it has 48 or more cores and other programs hold so much
+    of an NVIDIA GPU of up to 24 GB that this has no room for the fragment index of each part of the database, and if the main
+    memory holds the index of the whole database. 90 HLA class II runs without a calibration, with 64 cores and 5 GiB free on an
+    A30: 116 instead of 286 s. '-Search:gpu always' searches on the GPU as before
+  - If the machine has several NVIDIA GPUs and CUDA_VISIBLE_DEVICES is not set, the log says that the search uses only one
+
+ Running out of memory where a helper thread writes its last log lines no longer ends the program.
+
 VerSE 1.0.1, changes since VerSE 1.0.0:
 
  Results that differ from those of VerSE 1.0.0:

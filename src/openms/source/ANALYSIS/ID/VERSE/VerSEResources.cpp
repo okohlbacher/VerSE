@@ -215,7 +215,8 @@ namespace OpenMS
   size_t VerSEResources::indexMemory(const SearchSize& size, const bool without_fragments, const Platform& platform)
   {
     // (with the bucket directories of the query: 4 bytes per 8 to 16 fragments, FragmentIndex::buildDirectories_())
-    return without_fragments ? platform.gpu_peptide_bytes * size.peptides : 48 * size.peptides + 8 * size.fragments + size.fragments / 2;
+    const size_t generated = size.peptides + size.repeats;
+    return without_fragments ? platform.gpu_peptide_bytes * generated : 48 * generated + 8 * size.fragments + size.fragments / 2;
   }
 
   size_t VerSEResources::deviceIndexMemory(const SearchSize& size) { return 4 * size.fragments + 16 * size.peptides; }
@@ -231,6 +232,41 @@ namespace OpenMS
     return size.candidates < (calibrated ? LOW_MEMORY_CANDIDATES_CALIBRATED : LOW_MEMORY_CANDIDATES) * double(size.peptides);
   }
 
+  bool VerSEResources::coresPay(const SearchSize& part, const size_t free, const size_t total, const Size cores, const Size files, const Platform& platform)
+  {
+    return !platform.gpu_shares_memory && cores >= CORES_FIRST && files >= CORES_FIRST_FILES && total <= CORES_FIRST_GPU && free < total / 2
+           && deviceIndexBuildMemory(part) + platform.gpu_index_keep_free > free;
+  }
+
+  bool VerSEResources::indexedPartsPay(const Size files, const Size spectra, const Size builds)
+  {
+    const Size count = std::max<Size>(files, spectra / 50'000);
+    return count > 2 && 3 * count >= builds;
+  }
+
+  VerSEResources::SearchSize VerSEResources::largestPart(const SearchSize& whole, const ProteinShares& shares, const Size n)
+  {
+    if (n == 1) { return whole; }
+    // Relative to an even share. The k-th protein that holds a peptide is the first one of its part with the probability (1 - 1/n)^(k - 1)
+    const double parts = double(n);
+    double all = 0.0, sharing = 0.0, in_parts = 0.0, first = 1.0;
+    for (Size m = 1; m < shares.holders.size(); ++m, first *= 1.0 - 1.0 / parts)
+    {
+      in_parts += first;
+      all += double(shares.holders[m]);
+      sharing += double(shares.holders[m]) * in_parts;
+    }
+    if (all == 0.0) { return {whole.peptides / n, whole.fragments / n, whole.residues / n, 0.0, whole.repeats / n}; }
+    sharing /= all;
+    const double above = parts * double(shares.most) / all + std::sqrt(parts * sharing * double(shares.squares)) / all;
+    // (the fragments like the peptides: short peptides, with fewer of them, are shared more often)
+    const auto part = [parts](const size_t of, const double share) { return size_t(double(of) * share / parts); };
+    // The repeats spread like the residues, but those in other parts than the first are among the peptides of these
+    const double in_others = double(whole.peptides) * (1.0 - double(shares.collapsed) / all) * (sharing - 1.0);
+    const double repeats = std::max(0.0, double(whole.repeats) * (1.0 + above) - in_others);
+    return {part(whole.peptides, sharing + above), part(whole.fragments, sharing + above), part(whole.residues, 1.0 + above), 0.0, size_t(repeats / parts)};
+  }
+
   Size VerSEResources::databaseParts(const std::function<SearchSize(Size)>& largest_part, const size_t memory_whole, const size_t memory_parts,
                                      const bool without_fragments, const std::function<bool(const SearchSize&)>& fits_gpu, const bool gpu_only,
                                      const bool gpu_index_in_memory, const size_t reserve, const std::function<bool(const SearchSize&)>& fits_gpu_index,
@@ -240,6 +276,11 @@ namespace OpenMS
     const SearchSize whole = largest_part(1);
     SearchSize estimated = whole; // the largest of estimated_parts parts, as estimated last
     Size estimated_parts = 1;
+    bool gpu_last = gpu_only; // the GPU is the last resort
+    const auto share = [](const SearchSize& s, const Size of, const Size parts)
+    {
+      return SearchSize{s.peptides * of / parts, s.fragments * of / parts, s.residues * of / parts, 0.0, s.repeats * of / parts};
+    };
     // (device_index: the GPU holds a fragment index as well, in the main memory if gpu_index_in_memory. Parts leave memory
     // unused then; the whole database does not: it is not split if it fits next to the bound of the spectra)
     const auto fits = [&](const Size parts, const bool gpu, const bool device_index)
@@ -248,27 +289,28 @@ namespace OpenMS
       const size_t unused = parts > 1 ? platform.gpu_index_keep_free + reserve : 0;
       const auto holds = [&](const SearchSize& part)
       {
-        return part.peptides < std::numeric_limits<uint32_t>::max() // (the index numbers them with 32 bits)
+        return part.peptides + part.repeats < std::numeric_limits<uint32_t>::max() // (the build numbers them with 32 bits)
                && indexMemory(part, gpu && without_fragments, platform) + (in_memory ? deviceIndexMemory(part) + unused : 0)
                     <= (parts == 1 ? memory_whole : memory_parts)
                && (!gpu || fits_gpu(part)) && (!device_index || !fits_gpu_index || fits_gpu_index(part));
       };
-      // It is an estimate, and the more parts, the more the largest one has above an even share: of the human proteins (unspecific, with three
-      // phosphorylations) 7 % of 8 parts, 23 % of 28 and 34 % of 40. The most parts are taken with a tenth: else the database would stay whole
-      const auto more = [percent = parts == 1 ? 0 : parts == max_parts ? 10 : std::min<Size>(50, std::max<Size>(10, parts))](const SearchSize& s)
+      const auto more = [](const SearchSize& s, const Size percent)
       {
-        return SearchSize{s.peptides + s.peptides * percent / 100, s.fragments + s.fragments * percent / 100, s.residues + s.residues * percent / 100};
+        return SearchSize{s.peptides + s.peptides * percent / 100, s.fragments + s.fragments * percent / 100, s.residues + s.residues * percent / 100, 0.0,
+                          s.repeats + s.repeats * percent / 100};
       };
-      // Asked first of an even share of the whole, which costs no estimate. With the index of the device, where the parts
-      // are many: of the share of the parts estimated last, as more parts share more peptides
-      const bool of_last = device_index && parts > estimated_parts;
-      const SearchSize& all = of_last ? estimated : whole;
-      const Size shares = of_last ? estimated_parts : 1;
-      if (!holds(more({all.peptides * shares / parts, all.fragments * shares / parts, all.residues * shares / parts}))) { return false; }
-      if (parts == 1) { return true; }
+      // Asked first of an even share of the whole, which costs no estimate. The more parts, the more the largest one has above it: of the human
+      // proteins (unspecific, with three phosphorylations) 7 % of 8 parts, 23 % of 28 and 34 % of 40
+      if (!holds(more(share(whole, 1, parts), parts == 1 ? 0 : parts == max_parts ? 10 : std::min<Size>(50, std::max<Size>(10, parts))))) { return false; }
+      // The last resort: the most parts, as the database would stay whole otherwise
+      if (parts == 1 || (parts == max_parts && (!gpu || gpu_last))) { return true; }
+      // The estimate of the largest part has what that is above an even share: a margin for its error only. With the index of the device,
+      // where the parts are many, asked before of the share of the parts estimated last, as more parts share more peptides
+      constexpr Size error = 5;
+      if (device_index && parts > estimated_parts && !holds(more(share(estimated, estimated_parts, parts), error))) { return false; }
       estimated = largest_part(parts);
       estimated_parts = parts;
-      return holds(more(estimated));
+      return holds(more(estimated, error));
     };
     const auto fewest = [&](const bool gpu, const Size first, const Size last, const bool device_index)
     {
@@ -281,12 +323,29 @@ namespace OpenMS
       if (gpu_only || (parts > 0 && (parts <= GPU_MAX_PARTS || !fits(1, false, false))))
       {
         const bool with_index = (gpu_index_in_memory || fits_gpu_index) && without_fragments && parts > 0;
-        const Size most = gpu_index_in_memory ? std::min(max_parts, GPU_INDEX_GAIN * parts) : GPU_MAX_INDEXED_PARTS;
+        const Size most = gpu_index_in_memory ? std::min(max_parts, GPU_INDEX_GAIN * parts) : gpuMaxIndexedParts(whole.residues, platform);
         const Size indexed = with_index ? fewest(true, parts, most, true) : 0;
-        // (no fewer fit: in the main memory, the smallest index that is worth its parts)
-        return indexed > 0 ? indexed : with_index && gpu_index_in_memory ? most : parts;
+        if (indexed > 0) { return indexed; }
+        if (!with_index || !gpu_index_in_memory) { return parts; }
+        // No fewer fit: in the main memory, the smallest index that is worth its parts, of those that the GPU still searches. That may take a least number
+        // of fragments (gpuMinFragments()), so the largest part itself is asked, without a margin. As more parts share more peptides, the largest of n
+        // parts has at least its share of the largest of fewer: each estimate leads to more parts, up to about the most
+        Size searched = parts;
+        SearchSize part = largest_part(parts);
+        for (Size n = most; n > searched; --n)
+        {
+          if (!fits_gpu(share(part, searched, n))) { continue; }
+          const SearchSize largest = largest_part(n);
+          if (!fits_gpu(largest)) { break; }
+          part = largest;
+          searched = n;
+          n = most + 1;
+        }
+        return searched;
       }
     }
-    return fewest(false, 1, max_parts, false);
+    const Size on_host = fewest(false, 1, max_parts, false);
+    gpu_last = on_host == 0 && fits_gpu;
+    return gpu_last && fits(max_parts, true, false) ? max_parts : on_host;
   }
 }

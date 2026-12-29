@@ -9,6 +9,7 @@
 #include <OpenMS/CONCEPT/ClassTest.h>
 #include <OpenMS/test_config.h>
 #include <OpenMS/AllocationFaults.h>
+#include <OpenMS/VerSEFakeCards.h>
 #include <OpenMS/VerSETestHelpers.h>
 
 ///////////////////////////////
@@ -103,6 +104,9 @@ static int contextGivenUp(const Param& params, const std::vector<FASTAFile::FAST
 }
 
 START_TEST(FragmentIndex, "$Id$")
+#ifndef OPENMS_WINDOWSPLATFORM
+const VerSETest::FirstDevice one_device;
+#endif
 FragmentIndex_test::resetHooks();
 
 START_SECTION(([EXTRA] there is a device))
@@ -865,11 +869,47 @@ START_SECTION(([EXTRA] with a device: Size databaseParts(const std::function<Ver
     // by the free memory (no by_total, as a search asks after GPUMemoryTaken): three parts on the device (more, or those
     // of the CPU, should the device of the test have less free memory than the hook leaves)
     TEST_EQUAL(taken.databaseParts(part, 20 * GiB, 20 * GiB, index_memory) > 1, true)
-    // room for the estimate of the whole and no more: parts for several files, as the build counts the repeated peptides, too
+    // room for the peptides of the whole and no more: parts if the build generates some of them again
     FragmentIndex_test::hooks().free_peptides = whole.peptides + whole.residues / 16 + 1;
-    taken.setNumFiles(2);
-    TEST_EQUAL(taken.databaseParts(part, 20 * GiB, 20 * GiB, index_memory) > 1, true)
-    taken.setNumFiles(1);
+    const auto repeated = [&](const Size n) { R::SearchSize size = part(n); size.repeats = whole.peptides / 100 / n; return size; };
+    TEST_EQUAL(taken.databaseParts(repeated, 20 * GiB, 20 * GiB, index_memory) > 1, true)
+    // The device holds each part that is planned for it: proteins of which some are there up to 20 times
+    {
+      std::mt19937 random(3);
+      std::vector<FASTAFile::FASTAEntry> families;
+      for (Size protein = 0; protein < 60; ++protein)
+      {
+        std::string sequence;
+        for (int i = 0; i < 300; ++i) { sequence += "ACDEFGHIKLMNPQRSTVWY"[random() % 20]; }
+        for (Size copy = 0; copy < 1 + protein % 20; ++copy) { families.push_back({"P" + std::to_string(protein) + "_" + std::to_string(copy), "", sequence}); }
+      }
+      for (Size i = families.size(); i > 1; --i) { std::swap(families[i - 1], families[random() % i]); }
+      p.setValue("gpu", "always");
+      p.setValue("peptide:deduplicate", "true");
+      FragmentIndex planned;
+      planned.setParameters(p);
+      R::ProteinShares shares;
+      const R::SearchSize size = planned.estimateSize(families, 0, families.size(), nullptr, &shares);
+      Size planned_parts = 0, refused = 0;
+      for (const Size percent : {300, 150, 80, 50})
+      {
+        FragmentIndex_test::hooks().free_peptides = size.peptides * percent / 100;
+        const Size parts = planned.databaseParts([&](const Size n) { return R::largestPart(size, shares, n); }, 20 * GiB, 20 * GiB, index_memory);
+        TEST_TRUE(parts > 1)
+        const Size length = (families.size() + parts - 1) / parts;
+        for (Size first = 0; first < families.size(); first += length, ++planned_parts)
+        {
+          FragmentIndex index;
+          index.setParameters(p);
+          try { index.build(std::span(families).subspan(first, std::min(length, families.size() - first))); }
+          catch (const Exception::InvalidParameter&) { ++refused; }
+        }
+      }
+      TEST_TRUE(planned_parts > 10)
+      TEST_EQUAL(refused, 0)
+      p.setValue("peptide:deduplicate", "false");
+      p.setValue("gpu", "auto");
+    }
     FragmentIndex_test::hooks().free_peptides = 80000000;
     // A database that the memory of the host splits is split by the free memory of the device at once: a quarter of
     // the 64 GiB would hold two parts, the free memory does not
@@ -998,7 +1038,7 @@ START_SECTION(([EXTRA] with a device: Size databaseParts(const std::function<Ver
 
       // The Mac Studio on 26 Dec (the numbers: VerSEAlgorithm_test, VerSEResources::databaseParts()): 84.6 GiB next to
       // the spectra, 'gpu' 'always'. (a) a quarter of the ocean database, one part, killed at 222 GiB: two parts.
-      // (b) the whole database, four parts, each searched without the index: ten that keep it.
+      // (b) the whole database, four parts, each searched without the index: nine that keep it.
       // On a device that holds the peptides of these parts (20.8 GiB free).
       p.setValue("gpu", "always");
       planned.setParameters(p);
@@ -1022,17 +1062,17 @@ START_SECTION(([EXTRA] with a device: Size databaseParts(const std::function<Ver
         {
           // (a GPU that builds the index builds it for up to 344 million peptides)
           TEST_EQUAL(quarter_parts, R::indexOnGPU() ? 3 : 2)
-          TEST_EQUAL(ocean_parts, R::indexOnGPU() ? 16 : 10)
-          TEST_EQUAL(planned.databaseParts(ocean_part, memory, memory, index_memory, nullptr, 212 * GiB / 10), R::indexOnGPU() ? 16 : 15) // (the reserve of parts)
+          TEST_EQUAL(ocean_parts, R::indexOnGPU() ? 14 : 9)
+          TEST_EQUAL(planned.databaseParts(ocean_part, memory, memory, index_memory, nullptr, 212 * GiB / 10), 14) // (the reserve of parts)
         }
-        else // 88 and 317 GiB of index on a device with at least 20.8 GiB free (an A30 would need more parts for the second)
+        else // 88 and 317 GiB of index on a device with at least 20.8 GiB free (an A30 needs more than 16 parts for the second)
         {
-          TEST_TRUE(quarter_parts >= 1 && quarter_parts <= R::GPU_MAX_INDEXED_PARTS)
-          TEST_TRUE(ocean_parts >= 4 && ocean_parts <= R::GPU_MAX_INDEXED_PARTS)
+          TEST_TRUE(quarter_parts >= 1 && quarter_parts <= R::gpuMaxIndexedParts(quarter.residues))
+          TEST_TRUE(ocean_parts >= 4 && ocean_parts <= R::gpuMaxIndexedParts(ocean.residues))
         }
         // No more parts for the sake of the index of the device: as without it, but where it takes the main memory
         TEST_EQUAL(planned.databaseParts(quarter_part, memory, memory, index_memory, nullptr, 0, false), shared ? 2 : 1)
-        TEST_EQUAL(planned.databaseParts(ocean_part, memory, memory, index_memory, nullptr, 0, false), shared ? 10 : 4)
+        TEST_EQUAL(planned.databaseParts(ocean_part, memory, memory, index_memory, nullptr, 0, false), shared ? 9 : 4)
       }
     }
     FragmentIndex_test::resetHooks();
@@ -1089,7 +1129,7 @@ START_SECTION(([EXTRA] const std::string& plan() const: where a search stays on 
   for (const auto& row : rows) { cases.check(row.name, row.planned.substr(0, row.expected.size()), row.expected); }
   // (the message names the device, what it has and what the search needs)
   const std::string& message = std::end(rows)[-1].planned;
-  for (const std::string part : {" of free memory the GPU search needs (device 0: ", " free", ", but 'gpu' is 'always'. Set it to 'auto' to search on the CPU then."})
+  for (const std::string part : {" of free memory the GPU search needs (device 0: ", " MiB free at most)", ", but 'gpu' is 'always'. Set it to 'auto' to search on the CPU then."})
   {
     cases.check("always, no memory: '" + part + "' in '" + message + "'", message.find(part) != std::string::npos, true);
   }
@@ -1682,6 +1722,56 @@ START_SECTION(([EXTRA] databaseParts() asks the GPU for its memory without choos
 }
 END_SECTION
 #endif
+
+START_SECTION(([EXTRA] a search that stays on the CPU gives back the devices that its plan or its context thread claimed))
+{
+  const std::vector<FASTAFile::FASTAEntry> db{{"P1", "", "MKACDEFMGNRHILNPQSTVWYAKMLDENQRT"}, {"P2", "", "GSAMTNPEDLRKVEACDEFMGNRHYSQLKDWM"}};
+  const auto cards = std::make_shared<VerSETest::FakeCards>(std::vector<VerSETest::FakeCards::Card>(2, {140, 1.5}));
+  const auto contexts = [&cards]()
+  {
+    int left = 0;
+    for (const auto& card : cards->cards) { left += card.made - card.destroyed; }
+    return left;
+  };
+  Internal::GPU::Devices devices(cards);
+  FragmentIndex_test::hooks().gpus = &devices;
+  FragmentIndex_test::hooks().total_memory = 0; // (the plan asks for the free memory)
+  Param p = FragmentIndex().getParameters();
+  p.setValue("gpu", "auto");
+  for (const bool small_auto : {false, true}) // (too few fragments for a device, or devices without the memory)
+  {
+    FragmentIndex_test::hooks().small_auto = small_auto;
+    FragmentIndex index, with_thread;
+    index.setParameters(p);
+    size_t index_memory = 0;
+    index.databaseParts([](const Size n) { return VerSEResources::SearchSize{20000000 / n, 2000000000 / n, 100000000 / n}; }, size_t(1) << 42, size_t(1) << 42, index_memory);
+    TEST_EQUAL(contexts() > 0, true)
+    index.build(db);
+    TEST_EQUAL(index.isWithoutFragments(), false)
+    TEST_EQUAL(contexts(), 0)
+    const int asked = cards->cards[0].asked;
+    with_thread.startGPUContext(p);
+    for (int ms = 0; ms < 60000 && contexts() == 0; ++ms) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    with_thread.build(db);
+    for (int ms = 0; ms < 60000 && contexts() > 0; ++ms) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); } // (nothing waits for the thread)
+    TEST_EQUAL(cards->cards[0].asked > asked, true)
+    TEST_EQUAL(contexts(), 0)
+    if (!small_auto) { continue; }
+    // The next build finds the memory
+    cards->cards[0].free = 139;
+    index.build(db);
+    TEST_EQUAL(index.isWithoutFragments(), true)
+  }
+  devices.releaseAll();
+  // A device with the memory for the search, but not with that which the plan counted on
+  FragmentIndex planned;
+  planned.startGPUContext(p, size_t(1) << 50);
+  TEST_EXCEPTION(FragmentIndex::GPUMemoryTaken, planned.build(db))
+  TEST_EQUAL(contexts(), 0)
+  FragmentIndex_test::resetHooks();
+  ++sections_on_device;
+}
+END_SECTION
 
 START_SECTION(([EXTRA] querySpectraOnGPU() without fragments, with the fragment index on the device: the hits of querySpectrum(), also after failed batches and at a tolerance the index does not suit))
 {
@@ -2606,8 +2696,10 @@ START_SECTION(([EXTRA] a GPU driver that does not answer: build() does not wait 
   const std::vector<FASTAFile::FASTAEntry> db{{"P1", "", "MKACDEFMGNRHILNPQSTVWYAKMLDENQRT"}, {"P2", "", "GSAMTNPEDLRKVEACDEFMGNRHYSQLKDWM"}};
   if (FragmentIndex::hasGPUBackend())
   {
+    const auto cards = std::make_shared<VerSETest::FakeCards>(std::vector<VerSETest::FakeCards::Card>{{140, 139, false, true}});
+    Internal::GPU::Devices devices(cards, 1); // (the build waits for 1 s)
     FragmentIndex_test::hooks().small_auto = true;
-    FragmentIndex_test::hooks().context_hangs = 1; // (the thread comes back after 2 s, the build waits for 1 s)
+    FragmentIndex_test::hooks().gpus = &devices;
     for (const std::string gpu : {"auto", "always"})
     {
       for (const size_t one_part_by_total : {0, 1}) // (1: the caller, who decided the parts for the device, plans again)
@@ -2636,7 +2728,6 @@ START_SECTION(([EXTRA] a GPU driver that does not answer: build() does not wait 
     }
     // Until the driver answers, no other index of the process asks it: neither one without a context thread, nor one that the host cannot hold,
     // for which the caller plans again
-    FragmentIndex_test::hooks().context_hangs = 2;
     FragmentIndex waits, other;
     Param p = other.getParameters();
     p.setValue("gpu", "auto");
@@ -2653,9 +2744,10 @@ START_SECTION(([EXTRA] a GPU driver that does not answer: build() does not wait 
     catch (const FragmentIndex::GPUMemoryTaken& taken) { lost = taken.lost; }
     TEST_EQUAL(lost, true)
     FragmentIndex_test::hooks().no_host_index = false;
+    TEST_EQUAL(cards->cards[0].asked, 1)
     // It has answered: the device is taken as before
-    std::this_thread::sleep_for(std::chrono::seconds(3));
-    FragmentIndex_test::hooks().context_hangs = 0;
+    cards->answer();
+    std::this_thread::sleep_for(std::chrono::seconds(1));
     FragmentIndex later;
     later.setParameters(p);
     later.build(db);
@@ -2757,7 +2849,7 @@ END_SECTION
 
 START_SECTION(([EXTRA] every section above has searched on the device))
 {
-  Size sections = 16;
+  Size sections = 17;
 #if defined(_OPENMP) && !defined(_WIN32)
   ++sections; // (the allocations that fail)
 #endif

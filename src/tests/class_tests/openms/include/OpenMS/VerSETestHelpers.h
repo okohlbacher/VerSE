@@ -250,6 +250,25 @@ namespace OpenMS::VerSETest
     bool set_ = false;
   };
 
+  /// A search may take all devices (CUDA_VISIBLE_DEVICES, which keeps its value if it has one: the driver reads it)
+  struct AllDevices : ScopedVariable
+  {
+    AllDevices() : ScopedVariable("CUDA_VISIBLE_DEVICES", std::getenv("CUDA_VISIBLE_DEVICES") != nullptr ? std::getenv("CUDA_VISIBLE_DEVICES") : "0") {}
+  };
+
+  /// Only the first device of CUDA_VISIBLE_DEVICES, for tests that count what one device does. Before the first call of the driver
+  struct FirstDevice : ScopedVariable
+  {
+    FirstDevice() : ScopedVariable("CUDA_VISIBLE_DEVICES", first()) {}
+
+    static std::string first()
+    {
+      const char* names = std::getenv("CUDA_VISIBLE_DEVICES");
+      const std::string all = names != nullptr ? names : "0";
+      return all.substr(0, all.find(','));
+    }
+  };
+
   /// The memory request (MB) of a SLURM job that leaves this process about @p left_mb MB
   inline std::string jobMemory(size_t left_mb)
   {

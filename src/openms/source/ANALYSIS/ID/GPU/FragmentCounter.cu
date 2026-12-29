@@ -1,6 +1,7 @@
 // Copyright (c) 2002-present, OpenMS Inc. -- EKU Tuebingen, ETH Zurich, and FU Berlin
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "DeviceClaim.h"
 #include "DeviceLayouts.h"
 #include "DevicePlan.h"
 #include "FragmentCounter.h"
@@ -1828,13 +1829,6 @@ namespace OpenMS::Internal::GPU
 
   namespace
   {
-    std::mutex contexts_mutex;
-    /// by device: chooseDevice() created its CUDA context and kept it (for releaseDevices()); 1: one call chose the device
-    /// (releaseDevice()), 2: more calls did. ASKED: a call that only asked for the memory made it; the next call that
-    /// chooses takes it for one it made itself. A context that was there before is not ours: 0.
-    std::vector<char> kept_contexts;
-    constexpr char ASKED = 3;
-
     /// A function of the driver library that the runtime has loaded (linked, the library would stop the program on a
     /// machine without a driver); nullptr if it has none of this name. These calls need no CUDA context and create none.
     void* driverEntry(const char* symbol)
@@ -1847,17 +1841,48 @@ namespace OpenMS::Internal::GPU
 #endif
     }
 
-    /// Whether the process has the primary CUDA context of device @p d, made by any part of it. In doubt: yes.
-    bool hasContext(int d)
+    struct CudaDriver : DeviceDriver
     {
-      static const auto get = reinterpret_cast<PFN_cuDeviceGet_v2000>(driverEntry("cuDeviceGet"));
-      static const auto get_state = reinterpret_cast<PFN_cuDevicePrimaryCtxGetState_v7000>(driverEntry("cuDevicePrimaryCtxGetState"));
-      CUdevice device = 0;
-      unsigned int flags = 0;
-      int active = 1;
-      return get == nullptr || get_state == nullptr || get(&device, d) != CUDA_SUCCESS || get_state(device, &flags, &active) != CUDA_SUCCESS
-             || active != 0;
-    }
+      std::vector<size_t> totalMemory() override
+      {
+        int devices = 0; // (this starts the driver, without a context)
+        if (cudaGetDeviceCount(&devices) != cudaSuccess) devices = 0;
+        static const auto get = reinterpret_cast<PFN_cuDeviceGet_v2000>(driverEntry("cuDeviceGet"));
+        static const auto get_total = reinterpret_cast<PFN_cuDeviceTotalMem_v3020>(driverEntry("cuDeviceTotalMem"));
+        std::vector<size_t> bytes(size_t(devices), 0);
+        for (int d = 0; d < devices && get != nullptr && get_total != nullptr; ++d)
+        {
+          CUdevice device = 0;
+          if (get(&device, d) != CUDA_SUCCESS || get_total(&bytes[d], device) != CUDA_SUCCESS) bytes[d] = 0;
+        }
+        return bytes;
+      }
+
+      bool hasContext(const int d) override
+      {
+        static const auto get = reinterpret_cast<PFN_cuDeviceGet_v2000>(driverEntry("cuDeviceGet"));
+        static const auto get_state = reinterpret_cast<PFN_cuDevicePrimaryCtxGetState_v7000>(driverEntry("cuDevicePrimaryCtxGetState"));
+        CUdevice device = 0;
+        unsigned int flags = 0;
+        int active = 1;
+        return get == nullptr || get_state == nullptr || get(&device, d) != CUDA_SUCCESS || get_state(device, &flags, &active) != CUDA_SUCCESS
+               || active != 0;
+      }
+
+      size_t freeMemory(const int device, size_t& total) override { return FragmentCounter::freeMemory(device, &total); }
+
+      void destroyContext(const int device) override
+      {
+        // (after a cudaSetDevice() that failed, the reset would be that of another device: the current one of this thread)
+        if (!stuck(device) && cudaSetDevice(device) == cudaSuccess) cudaDeviceReset();
+      }
+    };
+  }
+
+  Devices& FragmentCounter::devices()
+  {
+    static Devices* const devices = new Devices(std::make_shared<CudaDriver>()); // (never destroyed: other threads may still use it at the end)
+    return *devices;
   }
 
   bool FragmentCounter::countsOn(const int device)
@@ -1868,119 +1893,16 @@ namespace OpenMS::Internal::GPU
     return true; // (unknown: its set-up tells)
   }
 
-  int FragmentCounter::numDevices()
+  size_t FragmentCounter::freeMemory(const int device, size_t* const total)
   {
-    int n = 0;
-    return cudaGetDeviceCount(&n) == cudaSuccess ? n : 0;
-  }
-
-  int FragmentCounter::chooseDevice(const size_t required, std::vector<size_t>& free, const bool claim)
-  {
-    free.clear();
-    if (driver_hangs > 0) return -1;
-    free.assign(size_t(numDevices()), 0);
-    // (held throughout: no other call destroys a context while this one asks the devices)
-    const std::lock_guard<std::mutex> lock(contexts_mutex);
-    kept_contexts.resize(std::max(kept_contexts.size(), free.size()), 0);
-    std::vector<char> had(free.size()); // a context before this call
-    for (int d = 0; d < int(free.size()); ++d)
+    size_t free = 0, all = 0;
+    if (stuck(device) || cudaSetDevice(device) != cudaSuccess || cudaMemGetInfo(&free, &all) != cudaSuccess)
     {
-      had[d] = hasContext(d);
-      if (stuck(d)) continue;
-      size_t total = 0;
-      if (cudaSetDevice(d) != cudaSuccess || cudaMemGetInfo(&free[d], &total) != cudaSuccess)
-      {
-        free[d] = 0;
-        cudaGetLastError(); // (not to be reported by a later check of this thread)
-      }
-    }
-    const int chosen = mostFree(free, required);
-    // The contexts on the other devices hold some of their memory, and the end of the process would wait for them. Only
-    // those created just now, or by a call that only asked (no counter is on them): a device chosen before may still
-    // hold a counter, and another part of the program may use a context that was there (a reset would free its memory).
-    for (int d = 0; d < int(free.size()); ++d)
-    {
-      if (d == chosen || (had[d] && kept_contexts[d] != ASKED) || stuck(d)) continue;
-      if (cudaSetDevice(d) == cudaSuccess) cudaDeviceReset();
-      cudaGetLastError();
-      kept_contexts[d] = 0;
-    }
-    if (chosen >= 0 && (kept_contexts[chosen] != 0 || !had[chosen]))
-    {
-      const bool first = kept_contexts[chosen] == 0 || kept_contexts[chosen] == ASKED;
-      // (a question does not count as a choice: releaseDevice() of the one call that chooses still gives the context up)
-      if (claim) kept_contexts[chosen] = first ? 1 : 2;
-      else if (first) kept_contexts[chosen] = ASKED;
-    }
-    return chosen;
-  }
-
-  bool FragmentCounter::keepIfIdle(const int device, const size_t required)
-  {
-    if (stuck(device) || driver_hangs > 0) return false;
-    const std::lock_guard<std::mutex> lock(contexts_mutex);
-    kept_contexts.resize(std::max<size_t>(kept_contexts.size(), size_t(device) + 1), 0);
-    const bool had = hasContext(device);
-    size_t free = 0, total = 0;
-    const bool takes = cudaSetDevice(device) == cudaSuccess && cudaMemGetInfo(&free, &total) == cudaSuccess && idle(free, total, required);
-    // (as chooseDevice(): kept for this call alone, releaseDevice() gives it up if the device then does not search)
-    if (takes && (!had || kept_contexts[device] != 0)) kept_contexts[device] = kept_contexts[device] == 0 || kept_contexts[device] == ASKED ? 1 : 2;
-    else if (!had && cudaSetDevice(device) == cudaSuccess) cudaDeviceReset();
-    cudaGetLastError(); // (not to be reported by a later check of this thread)
-    return takes;
-  }
-
-  size_t FragmentCounter::freeMemory(const int device)
-  {
-    if (driver_hangs > 0) return 0;
-    const std::lock_guard<std::mutex> lock(contexts_mutex);
-    size_t free = 0, total = 0;
-    if (stuck(device) || cudaSetDevice(device) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess)
-    {
-      free = 0;
       cudaGetLastError(); // (not to be reported by a later check of this thread)
+      return 0;
     }
+    if (total != nullptr) *total = all;
     return free;
-  }
-
-  size_t FragmentCounter::totalMemory()
-  {
-    if (driver_hangs > 0) return 0;
-    const int devices = numDevices(); // (starts the driver, without a context)
-    static const auto get = reinterpret_cast<PFN_cuDeviceGet_v2000>(driverEntry("cuDeviceGet"));
-    static const auto get_total = reinterpret_cast<PFN_cuDeviceTotalMem_v3020>(driverEntry("cuDeviceTotalMem"));
-    if (get == nullptr || get_total == nullptr) return 0;
-    size_t most = 0;
-    for (int d = 0; d < devices; ++d)
-    {
-      CUdevice device = 0;
-      size_t total = 0;
-      if (get(&device, d) == CUDA_SUCCESS && get_total(&total, device) == CUDA_SUCCESS) most = std::max(most, total);
-    }
-    return most;
-  }
-
-  void FragmentCounter::releaseDevices()
-  {
-    // (not while a thread asks the devices: it may hang in the driver, e.g. the context thread of a search on the CPU)
-    const std::unique_lock<std::mutex> lock(contexts_mutex, std::try_to_lock);
-    if (!lock.owns_lock()) return;
-    for (int d = 0; d < int(kept_contexts.size()); ++d) // (no CUDA call without one: it would start the runtime)
-    {
-      if (kept_contexts[d] && !stuck(d) && cudaSetDevice(d) == cudaSuccess) cudaDeviceReset();
-    }
-    kept_contexts.clear();
-  }
-
-  bool FragmentCounter::releaseDevice(const int device)
-  {
-    if (driver_hangs > 0) return false;
-    const std::lock_guard<std::mutex> lock(contexts_mutex);
-    if (device < 0 || device >= int(kept_contexts.size()) || kept_contexts[device] != 1 || stuck(device)) return false;
-    if (cudaSetDevice(device) == cudaSuccess) cudaDeviceReset();
-    cudaGetLastError();
-    kept_contexts[device] = 0;
-    return true;
   }
 
   FragmentCounter::FragmentCounter(int device, const Fragment* fragments, size_t num_fragments, const float* bucket_min_mz,

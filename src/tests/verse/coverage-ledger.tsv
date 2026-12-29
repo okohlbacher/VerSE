@@ -18,8 +18,7 @@ src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	PeptideCounter::Impl::
 src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	PeptideCounter::Impl::giveUpIndex	1	K-INDEX-11 K-INDEX-12	
 src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	Buffer::release	1	K-INDEX-12	
 src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	copyIn [block]	1	K-HOST-24	the copy of a large buffer by several threads
-src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	FragmentCounter::numDevices	1	other platform	of the search on several CUDA devices; Metal has one
-src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	FragmentCounter::keepIfIdle	1	other platform	of the search on several CUDA devices; Metal has one
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	GPU::MetalDriver::destroyContext	1	other platform	Metal has no contexts
 src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	describe	1	driver	the text of an error that only the Metal driver reports
 src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::buildImpl_::PackedBinWriter::emplace_back	1	U-DIGEST-11	
 src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::buildImpl_::[lambda]	1	U-INDEX-04	
@@ -27,6 +26,8 @@ src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h	FragmentIndex::Flag_::Flag
 src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h	FragmentIndex::Flag_::operator=	1	trivial	copies a flag
 src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h	FragmentIndex::GPUMemoryTaken::GPUMemoryTaken	1	R-GPU-01	this and the lines below: only with a device
 src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h	FragmentIndex::hostBegun	1	C-SEARCH-10	
+src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h	FragmentIndex::openSearchGPUs	1	R-GPU-01	FragmentIndex_gpu_faults_test
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::numSearchGPUs	1	R-GPU-01	VerSESearch_gpu_test
 src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::Shared::Shared	1	C-SEARCH-10	
 src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::Shared::block	1	C-SEARCH-10	
 src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::Shared::claim	1	C-SEARCH-10	
@@ -38,6 +39,7 @@ src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::buildHostIndex_::
 src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::buildHostIndex_::[lambda] [OpenMP region]	1	U-INDEX-10 C-SEARCH-10	
 src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::hostBuildEnded_	1	trivial	empty without a back end
 src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::releaseGPUs	1	trivial	empty without a back end
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::coresPay	1	trivial	false without a back end
 src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::setUpDeviceInBuild_	1	trivial	empty without a back end
 src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	ZeroedAllocator::operator==	1	trivial	every allocator of this kind is the same
 src/openms/source/ANALYSIS/ID/GPU/DevicePlan.h	GPU::MetalPlan::builder	1	R-PLAN-12	

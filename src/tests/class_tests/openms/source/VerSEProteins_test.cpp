@@ -19,9 +19,11 @@
 #include <OpenMS/FORMAT/FASTAFile.h>
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace OpenMS;
@@ -87,6 +89,19 @@ struct Mapping : VerSEAlgorithm
   using VerSEAlgorithm::newProteinMappingCache_;
   using VerSEAlgorithm::proteinMappingCacheSummary_;
 };
+
+// PeptideIndexing as a tryptic search sets it
+static Param trypticIndexer()
+{
+  Param p = PeptideIndexing().getParameters();
+  p.setValue("decoy_string", "DECOY_");
+  p.setValue("enzyme:name", "Trypsin");
+  p.setValue("enzyme:specificity", "full");
+  return p;
+}
+
+// What the summary of a cache says about the table of the places where a peptide may start
+static std::string tableOf(const Size places) { return "the site-start table (" + std::to_string(places) + " positions)"; }
 
 START_TEST(VerSEProteins, "$Id$")
 
@@ -177,11 +192,7 @@ START_SECTION(([EXTRA] without the memory for the table of the places where a pe
   }
   db.push_back({"AGAIN", "", db[7].sequence});
   for (int i = 0; i < 1000; ++i) { db.push_back({"K" + std::to_string(i), "", std::string(8000, 'K')}); }
-  PeptideIndexing indexer;
-  Param p = indexer.getParameters();
-  p.setValue("decoy_string", "DECOY_");
-  p.setValue("enzyme:name", "Trypsin");
-  p.setValue("enzyme:specificity", "full");
+  const Param p = trypticIndexer();
   const auto expected = Mapping::buildProteinMapping_(wanted, db, p); // (a single search: always by the pass)
   TEST_STRING_EQUAL(expected.fallback_reason, "")
   TEST_TRUE(expected.sequences.size() > 1000)
@@ -203,6 +214,132 @@ START_SECTION(([EXTRA] without the memory for the table of the places where a pe
   }
   TEST_STRING_EQUAL(cases.failed, "")
 #endif
+}
+END_SECTION
+
+START_SECTION(([EXTRA] the table of the places where a peptide may start: peptides shorter and longer than its key, at the ends of proteins and of the database))
+{
+  const Param p = trypticIndexer();
+  Cases cases;
+  for (const Size length : {7, 8, 11, 12, 13, 30})
+  {
+    const std::string body = std::string("WYFHDENQSTAGVLIWYFHDENQSTAGVLIW").substr(0, length - 1);
+    const std::string peptide = body + "K", other_end = body + "R", longer = peptide + "GGGK";
+    const Entries db{{"START", "", longer},
+                     {"MIDDLE", "", "AAK" + longer + "AA"},
+                     {"END", "", "AAK" + peptide},
+                     {"ALONE", "", peptide},
+                     {"MET", "", "M" + peptide + "AAR"},
+                     {"TWICE", "", "AAR" + peptide + peptide + "AAK"},
+                     {"OTHER_END", "", "AAK" + other_end + "AAK"},
+                     {"NO_SITE", "", "AAG" + peptide}, // (not behind K or R)
+                     {"BEFORE_P", "", "AAK" + peptide + "PAAK"}, // (not a site)
+                     {"SHORTER", "", "AAK" + body}, // (one residue less, at the end of its protein)
+                     {"LAST", "", "AAAK" + peptide}};
+    const vector<pair<std::string, std::string>> expected{{peptide, "0:0 1:3 2:3 3:0 4:1 5:3 5:" + std::to_string(3 + length) + " 10:4 "},
+                                                          {longer, "0:0 1:3 "}, {other_end, "6:3 "}, {body, "9:3 "}};
+    for (const bool with_shorter : {false, true}) // (of 6 residues for one of 7: below the shortest of the search, found without the table)
+    {
+      vector<std::string> wanted;
+      for (const auto& [sequence, at] : expected) { if (with_shorter || sequence != body) { wanted.push_back(sequence); } }
+      const auto cache = Mapping::newProteinMappingCache_(7);
+      const auto mapping = Mapping::buildProteinMapping_(wanted, db, p, cache.get());
+      const std::string name = std::to_string(length) + " residues" + (with_shorter ? " and one less" : "");
+      cases.check(name + ", table", Mapping::proteinMappingCacheSummary_(*cache).find("the site-start table") != std::string::npos, length > 7 || !with_shorter);
+      cases.check(name + ", as by the pass", mapping.occurrences == Mapping::buildProteinMapping_(wanted, db, p).occurrences, true);
+      for (const auto& [sequence, at] : expected)
+      {
+        const Size entry = mapping.find(sequence);
+        std::string found;
+        if (entry < mapping.occurrences.size())
+        {
+          for (const auto& [protein, position] : mapping.occurrences[entry]) { found += std::to_string(protein) + ":" + std::to_string(position) + " "; }
+        }
+        cases.check(name + ", " + sequence, found, with_shorter || sequence != body ? at : "");
+      }
+    }
+  }
+  TEST_STRING_EQUAL(cases.failed, "")
+}
+END_SECTION
+
+START_SECTION(([EXTRA] one table of the places where a peptide may start serves files whose shortest peptides differ, with what a pass over the database finds))
+{
+  // Random proteins with many sites, with ambiguous residues and U, and with their own sequence or that of another one again
+  Random random(3);
+  Entries db;
+  for (Size i = 0; i < 1500; ++i)
+  {
+    std::string sequence;
+    const Size length = 1 + random.below(150);
+    for (Size r = 0; r < length; ++r) { sequence += random.below(100) == 0 ? "BZXU"[random.below(4)] : "ACDEFGHIKLMNPQRSTVWYKRKR"[random.below(24)]; }
+    if (i % 3 == 0) { sequence[0] = 'M'; }
+    if (i % 5 == 0) { sequence += sequence.substr(sequence.size() / 2) + sequence; }
+    if (i % 7 == 6) { sequence = sequence.substr(0, length / 2) + db[random.below(i)].sequence; }
+    db.push_back({(i % 2 == 0 ? "P" : "DECOY_P") + std::to_string(i), "", sequence});
+  }
+  ProteaseDigestion trypsin;
+  trypsin.setMissedCleavages(3);
+  vector<std::string> all;
+  Size places = 0, places_7 = 0;
+  for (const auto& protein : db)
+  {
+    vector<std::string_view> digest;
+    trypsin.digestUnmodified(protein.sequence, digest, 1, 60);
+    all.insert(all.end(), digest.begin(), digest.end());
+    for (Size i = 0; i < protein.sequence.size(); ++i)
+    {
+      const bool start = i == 0 || (i < 3 && protein.sequence[0] == 'M') || (std::string("KRX").find(protein.sequence[i - 1]) != std::string::npos && protein.sequence[i] != 'P');
+      places += start ? 1 : 0;
+      places_7 += start && i + 7 <= protein.sequence.size() ? 1 : 0;
+    }
+  }
+  const Param p = trypticIndexer();
+  Cases cases;
+  Size several = 0;
+  for (const Size shortest_of_search : {1, 7})
+  {
+    const auto cache = Mapping::newProteinMappingCache_(shortest_of_search);
+    for (const int threads : {1, 4})
+    {
+      const ScopedThreads scoped(threads);
+      for (const Size shortest : {13, 7, 12, 1, 8, 5, 31}) // (of a file)
+      {
+        vector<std::string> wanted;
+        std::copy_if(all.begin(), all.end(), std::back_inserter(wanted), [shortest](const std::string& sequence) { return sequence.size() >= shortest; });
+        const auto expected = Mapping::buildProteinMapping_(wanted, db, p), mapping = Mapping::buildProteinMapping_(wanted, db, p, cache.get());
+        const std::string name = "from " + std::to_string(shortest_of_search) + " residues on, a file from " + std::to_string(shortest) + " on, " + std::to_string(threads) + " threads";
+        cases.check(name + ", reason", expected.fallback_reason + mapping.fallback_reason, "");
+        cases.check(name + ", sequences", mapping.sequences == expected.sequences && mapping.sequences.size() > 100, true);
+        cases.check(name + ", places", mapping.occurrences == expected.occurrences, true);
+        cases.check(name + ", one table", Mapping::proteinMappingCacheSummary_(*cache).find(tableOf(shortest_of_search == 1 ? places : places_7)) != std::string::npos, true);
+        several += std::count_if(mapping.occurrences.begin(), mapping.occurrences.end(), [](const auto& found) { return found.size() > 1; });
+      }
+    }
+  }
+  TEST_STRING_EQUAL(cases.failed, "")
+  TEST_TRUE(several > 1000)
+}
+END_SECTION
+
+START_SECTION(([EXTRA] a peptide is compared only with the places that begin with its first 12 residues, or with all of a shorter one))
+{
+  const std::string peptide = "WYFHDENQSTAGVK";
+  Entries db{{"SAME", "", "AAK" + peptide}};
+  for (Size i = 0; i + 1 < peptide.size(); ++i) // (one other residue each)
+  {
+    db.push_back({"OTHER" + std::to_string(i), "", "AAK" + peptide});
+    db.back().sequence[3 + i] = 'L';
+  }
+  Cases cases;
+  for (const auto& [length, compared] : vector<pair<Size, Size>>{{14, 2}, {12, 2}, {11, 3}, {7, 7}})
+  {
+    const auto cache = Mapping::newProteinMappingCache_(7);
+    Mapping::buildProteinMapping_({peptide.substr(0, length)}, db, trypticIndexer(), cache.get());
+    const std::string summary = Mapping::proteinMappingCacheSummary_(*cache);
+    cases.check(std::to_string(length) + " residues", summary.substr(summary.rfind("; ") + 2), std::to_string(compared) + " positions compared with a sequence");
+  }
+  TEST_STRING_EQUAL(cases.failed, "")
 }
 END_SECTION
 

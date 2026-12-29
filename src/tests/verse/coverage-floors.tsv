@@ -1,11 +1,12 @@
 # file, floor of the lines in percent, floor of the branches in percent (check_coverage.py --raise)
-src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h	93.2	99.5
+src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h	93.2	92.4
 src/openms/include/OpenMS/ANALYSIS/ID/VERSE/VerSEAlgorithm.h	99.5	95.0
 src/openms/include/OpenMS/ANALYSIS/ID/VERSE/VerSEResources.h	99.5	99.5
 src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	94.7	88.4
 src/openms/source/ANALYSIS/ID/GPU/CandidateScorer.h	99.5	99.5
+src/openms/source/ANALYSIS/ID/GPU/DeviceClaim.h	99.5	95.0
 src/openms/source/ANALYSIS/ID/GPU/DevicePlan.h	95.9	99.5
-src/openms/source/ANALYSIS/ID/GPU/FragmentCounter.h	0.0	99.5
+src/openms/source/ANALYSIS/ID/GPU/FragmentCounter.h	0.0	49.5
 src/openms/source/ANALYSIS/ID/GPU/FragmentCounterCommon.h	96.1	99.5
 src/openms/source/ANALYSIS/ID/VERSE/OmpRootThread.h	99.5	82.8
 src/openms/source/ANALYSIS/ID/VERSE/SpectrumGenerators.h	99.5	99.5

@@ -6822,7 +6822,7 @@ START_SECTION(([EXTRA] an open search without a GPU is one on the CPU from the s
 }
 END_SECTION
 
-START_SECTION((VerSEResources::SearchSize estimateSize(const std::vector<FASTAFile::FASTAEntry>& db, Size first, Size last, const MSExperiment* spectra)))
+START_SECTION((VerSEResources::SearchSize estimateSize(std::span<const FASTAFile::FASTAEntry> db, Size first, Size last, const MSExperiment* spectra, VerSEResources::ProteinShares* shares)))
 {
   // 30,000 different proteins of 200 residues, each twice: estimated from about every 48th sequence
   std::vector<FASTAFile::FASTAEntry> db;
@@ -6876,6 +6876,110 @@ START_SECTION((VerSEResources::SearchSize estimateSize(const std::vector<FASTAFi
   TEST_REAL_SIMILAR(double(size.peptides), peptides)
   TEST_REAL_SIMILAR(double(size.fragments), double(index.getNumFragments()))
   TEST_REAL_SIMILAR(size.candidates, double(candidates))
+  // How the peptides spread over the proteins: nothing is shared if repeats are kept
+  using R = VerSEResources;
+  R::ProteinShares shares;
+  TEST_EQUAL(index.estimateSize(db, 0, db.size(), nullptr, &shares).peptides, size.peptides)
+  TEST_EQUAL(shares.holders.size(), 2)
+  // Without repeats, one of two parts holds 3/4 of the sequences, each of which is there twice, whether the copies are next to each other or not
+  param.setValue("peptide:deduplicate", "true");
+  index.setParameters(param);
+  std::vector<FASTAFile::FASTAEntry> whole;
+  for (const Size copy : {0, 1}) { for (Size p = copy; p < db.size(); p += 2) { whole.push_back(db[p]); } }
+  TOLERANCE_RELATIVE(1.02)
+  for (const auto& proteins : {db, whole})
+  {
+    const R::SearchSize distinct = index.estimateSize(proteins, 0, proteins.size(), nullptr, &shares);
+    TEST_EQUAL(index.estimateSize(proteins).peptides, distinct.peptides)
+    TEST_TRUE(50 * shares.holders[1] < shares.holders[2]) // (few short peptides by chance)
+    shares.most = shares.squares = 0; // the mean part
+    TEST_EQUAL(R::largestPart(distinct, shares, 1).peptides, distinct.peptides)
+    TEST_REAL_SIMILAR(double(R::largestPart(distinct, shares, 2).peptides), double(distinct.peptides) * 3.0 / 4.0)
+    TEST_REAL_SIMILAR(double(R::largestPart(distinct, shares, 3).peptides), double(distinct.peptides) * 5.0 / 9.0)
+    TEST_REAL_SIMILAR(double(R::largestPart(distinct, shares, 4).peptides), double(distinct.peptides) * 7.0 / 16.0)
+    TEST_EQUAL(R::largestPart(distinct, shares, 4).residues, distinct.residues / 4)
+  }
+  // A protein that repeats its peptides holds them once; a build generates them for each place
+  {
+    std::string repeat;
+    for (int i = 0; i < 9; ++i) { repeat += "SAMPLEDPEPTIDEK"; }
+    const R::SearchSize once = index.estimateSize(std::vector<FASTAFile::FASTAEntry>{{"P", "", repeat}}, 0, 1, nullptr, &shares);
+    TEST_TRUE(shares.holders == std::vector<size_t>({0, once.peptides}))
+    const R::SearchSize twice = index.estimateSize(std::vector<FASTAFile::FASTAEntry>{{"P", "", repeat}, {"Q", "", repeat}}, 0, 2, nullptr, &shares);
+    TEST_EQUAL(twice.peptides, once.peptides)
+    TEST_TRUE(shares.holders == std::vector<size_t>({0, 0, once.peptides}))
+    param.setValue("modifications:variable", std::vector<std::string>{});
+    index.setParameters(param);
+    const R::SearchSize plain = index.estimateSize(std::vector<FASTAFile::FASTAEntry>{{"P", "", repeat}, {"Q", "", repeat}});
+    FragmentIndex_test generated;
+    generated.setParameters(param);
+    generated.generatePeptides(std::vector<FASTAFile::FASTAEntry>{{"P", "", repeat}, {"Q", "", repeat}});
+    TEST_TRUE(plain.repeats > plain.peptides)
+    TEST_EQUAL(plain.peptides + plain.repeats, generated.getPeptides().size())
+  }
+  // Families of 1 to 40 proteins that share a domain, or are the same: the parts of a random order, digested
+  {
+    std::vector<FASTAFile::FASTAEntry> families;
+    for (Size p = 0; families.size() < 2000; p += 2)
+    {
+      const Size members = p % 5 == 0 ? 1 + p / 2 % 40 : 1;
+      for (Size m = 0; m < members; ++m)
+      {
+        const std::string own = m % 3 == 0 ? "" : db[db.size() - 2 - 2 * families.size()].sequence.substr(0, 60 * (m % 3));
+        families.emplace_back("F" + StringUtils::toStr(families.size()), "", own + db[p].sequence);
+      }
+    }
+    std::mt19937 generator(7);
+    for (Size i = families.size(); i > 1; --i) { std::swap(families[i - 1], families[generator() % i]); }
+    // (with the phosphorylation, a build collapses the repeats of most peptides before it generates them)
+    for (const std::vector<std::string>& modifications : {std::vector<std::string>{"Oxidation (M)"}, std::vector<std::string>{"Oxidation (M)", "Phospho (S)"}})
+    {
+      param.setValue("modifications:variable", modifications);
+      index.setParameters(param);
+      const R::SearchSize all = index.estimateSize(families, 0, families.size(), nullptr, &shares);
+      TEST_TRUE(shares.holders.size() > 20)
+#ifdef _OPENMP
+      const int max_threads = omp_get_max_threads();
+      for (const int threads : {1, 5})
+      {
+        omp_set_num_threads(threads);
+        R::ProteinShares same;
+        index.estimateSize(families, 0, families.size(), nullptr, &same);
+        TEST_TRUE(same.holders == shares.holders)
+        TEST_EQUAL(same.most, shares.most)
+        TEST_EQUAL(same.squares, shares.squares)
+        TEST_EQUAL(same.collapsed, shares.collapsed)
+      }
+      omp_set_num_threads(max_threads);
+#endif
+      R::ProteinShares mean = shares;
+      mean.most = mean.squares = 0;
+      for (const Size n : {2, 5, 16, 24, 32})
+      {
+        Size sum = 0, largest = 0, sum_generated = 0, most_generated = 0; // (generated: with the repeats)
+        for (Size part = 0; part < n; ++part)
+        {
+          const std::span<const FASTAFile::FASTAEntry> proteins{families.begin() + part * families.size() / n, families.begin() + (part + 1) * families.size() / n};
+          index.build(proteins);
+          sum += index.getPeptides().size();
+          largest = std::max(largest, index.getPeptides().size());
+          FragmentIndex_test generated;
+          generated.setParameters(param);
+          generated.generatePeptides(proteins);
+          sum_generated += generated.getPeptides().size();
+          most_generated = std::max(most_generated, generated.getPeptides().size());
+        }
+        const R::SearchSize even = R::largestPart(all, mean, n), most = R::largestPart(all, shares, n);
+        TEST_REAL_SIMILAR(double(even.peptides * n), double(sum))
+        TEST_TRUE(20 * largest <= 21 * most.peptides) // (databaseParts() adds 5 %)
+        TEST_TRUE(most.peptides * 4 < largest * 5)
+        TEST_REAL_SIMILAR(double((even.peptides + even.repeats) * n), double(sum_generated))
+        TEST_TRUE(20 * most_generated <= 21 * (most.peptides + most.repeats))
+        TEST_TRUE((most.peptides + most.repeats) * 4 < most_generated * 5)
+      }
+    }
+  }
+  param.setValue("peptide:deduplicate", "false");
   // the estimate leaves nothing behind: a database without peptides
   TEST_EQUAL(index.estimateSize({}).peptides, 0)
   // The sample is the same with every standard library: of 5,000 of the proteins, each twice, the 2,076,341 sequences of 8 to 25

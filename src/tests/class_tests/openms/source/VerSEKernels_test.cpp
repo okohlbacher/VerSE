@@ -230,6 +230,9 @@ static std::string search(const std::string& part)
 }
 
 START_TEST(VerSEKernels, "$Id$")
+#if defined(VERSE_GPU_TESTS) && !defined(OPENMS_WINDOWSPLATFORM)
+const VerSETest::FirstDevice one_device; // (K-OPEN-09: without another device the CPU goes on)
+#endif
 
 START_SECTION(([EXTRA] K-WIN: the windows of a query))
 {

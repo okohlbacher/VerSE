@@ -207,6 +207,7 @@ namespace OpenMS
     std::future<FragmentIndex::KeptPeptides> made_; ///< the peptides of part made_part_, for its next index (not valid: none)
     Size made_part_ = 0;
     bool reading_ = false; ///< files are read and prepared next to the build of the index (pass_())
+    std::optional<std::pair<Size, size_t>> after_reading_; ///< the arguments of makePeptides_() for the end of that
     bool again_ = true;      ///< the part whose index ctx_ holds is indexed again
     bool more_files_ = true; ///< further files come after this group (before its first pass has ended: perhaps)
     std::unique_ptr<TempDir> temporary_; ///< (mass bins)
@@ -224,16 +225,6 @@ namespace OpenMS
 
   namespace Internal::VerSEAlgorithmHelpers
   {
-    /// The OpenMP threads of the calling helper thread. Not on a runtime that keeps one number of threads for the process
-    /// (SysInfo::ompThreadCountIsGlobal(), MSVC's vcomp): there it would change the teams of all threads, and every team
-    /// keeps the number of the process.
-    inline void setThreadsOfHelper([[maybe_unused]] int threads)
-    {
-#ifdef _OPENMP
-      if (!SysInfo::ompThreadCountIsGlobal()) { omp_set_num_threads(threads); }
-#endif
-    }
-
     /// The FragmentIndex parameters that VerSEAlgorithm does not share with it: it sets them itself when it passes its
     /// parameters on (fragmentIndexParameters_()). 'decoys' is VerSE's own enum (auto/generate/ignore), the FragmentIndex
     /// gets 'false'; 'ions:electron_ions' follows from the spectra of the index; 'fragment:min_matched_ions' is VerSE's

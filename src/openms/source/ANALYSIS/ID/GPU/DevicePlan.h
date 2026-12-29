@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace OpenMS::Internal::GPU
@@ -45,8 +46,20 @@ namespace OpenMS::Internal::GPU
     return most != free.end() && *most >= required ? int(most - free.begin()) : -1;
   }
 
-  /// FragmentCounter::keepIfIdle(): nobody else uses the device (nine tenths of its memory are free), and it has @p required bytes
+  /// Nobody else uses the device (nine tenths of its memory are free), and it has @p required bytes
   inline bool idle(size_t free, size_t total, size_t required) { return free >= required && free >= total / 10 * 9; }
+
+  /// For the log of a search that takes @p device alone: that there are others (@p devices with it). Empty: there are none
+  inline std::string devicesNotUsed(size_t devices, int device)
+  {
+    if (devices < 2) return {};
+    return "The search uses GPU device " + std::to_string(device) + " only, one of " + std::to_string(devices)
+           + ". To use several, name them in the environment variable CUDA_VISIBLE_DEVICES (e.g. 0,1).";
+  }
+
+  /// How many of @p devices an open search of @p batches batches is worth: one per five. An estimate, not measured: to set one up, context and
+  /// index, takes as long as it counts 20 batches, and each is to search for a quarter of that time (the claim has made the contexts of all before)
+  inline size_t openSearchDevices(size_t batches, size_t devices) { return std::clamp<size_t>(batches / 5, 1, std::max<size_t>(devices, 1)); }
 
   /// Whether the 16 bits of the device hold the match counts of a spectrum with @p overlap windows over one m/z, for peptides
   /// of @p max_fragments fragments, and its @p windows (@p max_windows: PeptideCounter::maxWindows()); else it is left to the CPU

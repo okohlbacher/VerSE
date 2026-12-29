@@ -8,6 +8,7 @@
 
 #include <OpenMS/ANALYSIS/ID/FragmentIndex.h>
 #include <OpenMS/ANALYSIS/ID/VERSE/VerSEResources.h>
+#include "VERSE/OmpRootThread.h"
 #include "../../DATASTRUCTURES/RegularExpressionInternal.h"
 #include <OpenMS/CHEMISTRY/AAIndex.h>
 #include <OpenMS/CHEMISTRY/AASequence.h>
@@ -69,6 +70,7 @@
 #include <future>
 #include <shared_mutex>
 #if defined(WITH_CUDA) || defined(WITH_METAL)
+  #include "GPU/DeviceClaim.h"
   #include "GPU/DeviceLayouts.h"
   #include "GPU/DevicePlan.h"
   #include "GPU/FragmentCounter.h"
@@ -1096,6 +1098,7 @@ namespace OpenMS
     host_begun_.on = false;
     abandon_host_.on = false;
     open_search_on_cpu_.on = false;
+    open_search_gpus_.on = 0;
     entry_sites_ = false;
     packed_entries_ = false;
     mod_tables_initialized_ = false;
@@ -1993,7 +1996,8 @@ namespace OpenMS
     }
   }
 
-  VerSEResources::SearchSize FragmentIndex::estimateSize(std::span<const FASTAFile::FASTAEntry> db, const Size first, Size last, const MSExperiment* const spectra)
+  VerSEResources::SearchSize FragmentIndex::estimateSize(std::span<const FASTAFile::FASTAEntry> db, const Size first, Size last, const MSExperiment* const spectra,
+                                                         VerSEResources::ProteinShares* const shares)
   {
     constexpr size_t SAMPLED_RESIDUES = 250'000; // the peptides of about so many are generated
     constexpr size_t SAMPLED_PEPTIDES = 100'000; // the fragments of about so many of these are counted
@@ -2001,11 +2005,28 @@ namespace OpenMS
     VerSEResources::SearchSize size;
     last = std::min(last, db.size());
     size.residues = countResidues(db, first, last);
+    if (shares != nullptr) { *shares = {}; }
     estimate_stride_ = std::max<size_t>(1, size.residues / SAMPLED_RESIDUES);
     {
-      struct Reset { size_t& stride; ~Reset() { stride = 0; } } reset{estimate_stride_}; // (also if it throws)
+      struct Reset { size_t& stride; VerSEResources::ProteinShares*& shares; ~Reset() { stride = 0; shares = nullptr; } } reset{estimate_stride_, estimate_shares_}; // (also if it throws)
+      estimate_shares_ = shares;
       enumerate_(db, first, last, nullptr);
       size.peptides = fi_peptides_.size() * estimate_stride_;
+      size.repeats = span_repeat_entries_ * estimate_stride_;
+      if (shares != nullptr)
+      {
+        shares->holders.resize(std::max<size_t>(2, shares->holders.size()));
+        shares->holders[1] += fi_peptides_.size(); // (enumerate_() took those of several proteins from it)
+        // A repeated sequence counts for the first of its proteins. (Of a large database, proteins 2^20 apart are counted together,
+        // which hardly matters for a sample.)
+        std::vector<uint32_t> of_protein(std::bit_ceil(std::min(last - first, size_t(1) << 20)));
+        for (const Peptide& peptide : fi_peptides_)
+        {
+          const size_t count = ++of_protein[peptide.protein_idx & (of_protein.size() - 1)];
+          shares->most = std::max(shares->most, count);
+          shares->squares += 2 * count - 1;
+        }
+      }
       std::vector<std::pair<float, float>> windows;
       if (spectra != nullptr && !precursorWindows_(*spectra, false, windows, getTolerances())) { size.candidates = std::numeric_limits<double>::infinity(); }
       for (const auto& [lo, hi] : windows)
@@ -2057,7 +2078,7 @@ namespace OpenMS
     const bool always = param_.getValue("gpu") == "always";
     const size_t host_memory = VerSEResources::indexMemory(size, false);
     index_memory = host_memory;
-    if (!always && index_memory <= std::min(memory_whole, size_t(8) << 30)) return 1;
+    if (!always && gpuTestHooks_().card_cores == 0 && index_memory <= std::min(memory_whole, size_t(8) << 30)) return 1;
     const auto parts = [&](size_t* const total)
     {
       const bool device_index = !isOpenSearchMode_() && gpuTestHooks_().device_index != 0 && unsuitedForGPUIndex_().empty();
@@ -2428,7 +2449,8 @@ namespace OpenMS
           vector<Span>().swap(thread_spans[t]);
         }
         vector<vector<SpanRepeat_>> chunk_repeats(num_chunks);
-        size_t num_repeats = 0;
+        vector<vector<size_t>> thread_holders(num_threads); // estimateSize(): [m]: the entries of the spans that m proteins hold
+        size_t num_repeats = 0, num_collapsed = 0;
         RegionError span_error;
         #pragma omp parallel
         {
@@ -2437,9 +2459,16 @@ namespace OpenMS
 #else
           const int tid = 0;
 #endif
-          vector<size_t> kept; // the distinct spans of the current key (positions in spans)
-          vector<size_t> kept_entries; // and their numbers of entries
-          size_t suppressed = 0; // entries the repeated spans would have had
+          struct Kept
+          {
+            size_t position, entries; // in spans; the number of its entries
+            UInt32 protein;           // the last one that holds it, of so many
+            size_t holders;
+          };
+          vector<Kept> kept; // the distinct spans of the current key
+          vector<size_t> holders; // of the thread
+          size_t suppressed = 0; // entries the repeated spans would have had (estimateSize(): those that a build generates)
+          size_t collapsed = 0;  // entries of the spans whose repeats get none in a build
           size_t repeats = 0;
           #pragma omp for schedule(dynamic)
           for (SignedSize c = 0; c < static_cast<SignedSize>(num_chunks); ++c)
@@ -2451,43 +2480,59 @@ namespace OpenMS
             for (size_t i = chunk_start[c]; i < chunk_start[c + 1]; ++i)
             {
               const Span& span = spans[i];
-              if (i == chunk_start[c] || span.key != spans[i - 1].key) { kept.clear(); kept_entries.clear(); }
+              if (i == chunk_start[c] || span.key != spans[i - 1].key) { kept.clear(); }
               const std::string& protein = fasta_entries[span.protein].sequence;
               const bool nterm = isProteinNTerminal_(protein, span.start);
               const bool cterm = span.start + span.length == protein.size();
               bool repeated = false;
-              for (size_t j = 0; j < kept.size(); ++j)
+              for (Kept& same : kept)
               {
-                const Span& first = spans[kept[j]];
+                const Span& first = spans[same.position];
                 const std::string& first_protein = fasta_entries[first.protein].sequence;
                 if (first.length == span.length && std::memcmp(first_protein.data() + first.start, protein.data() + span.start, span.length) == 0
                     && isProteinNTerminal_(first_protein, first.start) == nterm && (first.start + first.length == first_protein.size()) == cterm)
                 {
                   if (!occurrences_lost_) chunk_repeats[c].push_back({first.protein, span.protein, first.start, span.start, span.length});
                   ++repeats;
-                  suppressed += kept_entries[j];
+                  if (estimate_stride_ == 0 || same.entries < span_collapse_min_subsets_) { suppressed += same.entries; }
+                  if (estimate_shares_ != nullptr && span.protein != same.protein)
+                  {
+                    if (holders.size() < same.holders + 2) { holders.resize(same.holders + 2); }
+                    holders[same.holders] -= same.entries; // (not counted as those of one protein: modulo 2^64)
+                    holders[++same.holders] += same.entries;
+                    same.protein = span.protein;
+                  }
                   repeated = true;
                   break;
                 }
               }
               if (repeated) continue;
-              kept.push_back(i);
               const size_t before = thread_peptides[tid].size();
               emit_entries(tid, span.protein, span.start, span.length, false);
-              kept_entries.push_back(thread_peptides[tid].size() - before);
+              kept.push_back({i, thread_peptides[tid].size() - before, span.protein, 1});
+              if (kept.back().entries >= span_collapse_min_subsets_) { collapsed += kept.back().entries; }
             }
           }
           catch (...)
           {
             span_error.keep();
           }
+          thread_holders[tid].swap(holders);
           #pragma omp atomic
           span_repeat_entries_ += suppressed;
           #pragma omp atomic
           num_repeats += repeats;
+          #pragma omp atomic
+          num_collapsed += collapsed;
         }
         span_error.rethrow();
         spans.reset();
+        for (const vector<size_t>& part : thread_holders) // (empty in a build)
+        {
+          if (!part.empty()) { estimate_shares_->holders.resize(std::max(estimate_shares_->holders.size(), part.size())); }
+          for (size_t m = 0; m < part.size(); ++m) { estimate_shares_->holders[m] += part[m]; }
+        }
+        if (estimate_shares_ != nullptr) { estimate_shares_->collapsed = num_collapsed; }
         if (!occurrences_lost_) span_repeats_.reserve(num_repeats);
         for (vector<SpanRepeat_>& part : chunk_repeats)
         {
@@ -6057,6 +6102,12 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     trimHits(sms);
   }
 
+  int FragmentIndex::numSearchGPUs()
+  {
+    const int by_test = gpuTestHooks_().devices;
+    return by_test > 0 ? by_test : std::getenv("CUDA_VISIBLE_DEVICES") != nullptr ? numGPUs() : 0;
+  }
+
   FragmentIndex::GPUTestHooks_& FragmentIndex::gpuTestHooks_()
   {
     static GPUTestHooks_ hooks;
@@ -6110,17 +6161,16 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
 
   struct FragmentIndex::GPUIndex_
   {
-    std::unique_ptr<Internal::GPU::FragmentCounter> counter; ///< nullptr: the device failed, do not try again
     size_t max_fragments = 0; ///< upper bound of the fragments of a peptide
-    std::mutex mutex; ///< FragmentCounter::count() is not reentrant
-    Size failed_batches = 0; ///< of counter, in a row
     // A batch a device fails twice is searched on the CPU; after this many in a row, the device is given up
     static constexpr Size MAX_FAILED_BATCHES = 3;
 
-    /// Without fragments: a device with the peptides (and their fragment index)
+    /// Without fragments: a device with the peptides (and their fragment index); in an open search: with the fragment index of the host
     struct Device
     {
+      std::shared_ptr<void> use; ///< DeviceClaim::use(), longer than the counters
       std::unique_ptr<Internal::GPU::PeptideCounter> counter;
+      std::unique_ptr<Internal::GPU::FragmentCounter> open; ///< of an open search, instead of counter
       int number = 0;
       std::shared_mutex mutex; ///< shared: an upload() or a launch(); alone: the second attempt of a batch, which needs an idle device
       std::atomic<Size> failed_batches {0}; ///< in a row
@@ -6128,9 +6178,9 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
       uint32_t busy = 0;       ///< a bit per slot that holds a batch
       Size batches = 0;        ///< given to it
       bool given_up = false;   ///< takes no more batches; counter goes with the last one
-      uint32_t slots() const { return given_up ? 0 : 2 * std::min(counter->lanes(), gpuTestHooks_().lanes); }
+      uint32_t slots() const { return given_up ? 0 : open ? 1 : 2 * std::min(counter->lanes(), gpuTestHooks_().lanes); }
     };
-    std::vector<std::unique_ptr<Device>> devices; ///< (unchanged after the setup)
+    std::vector<std::unique_ptr<Device>> devices; ///< (unchanged after the setup; an open search adds further ones: Slots::m)
     size_t max_windows = 0;        ///< PeptideCounter::maxWindows() of all devices
     std::atomic<Size> batches {0}; ///< of all queries (GPUTestHooks_::batch_fault_every)
 
@@ -6149,7 +6199,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
       /// A query enters before its first batch and leaves when its last one is unpacked: at most one per two slots at a
       /// time, in the order they ask. A search of several files starts its next file when a query has its first slot:
       /// without this bound a query got one as soon as any was free, and twice as many files waited for the device with
-      /// their spectra (90 files: 9.6 instead of 8.0 on average, 18 instead of 11 at most).
+      /// their spectra (90 files: 9.6 instead of 8.0 on average, 18 instead of 11 at most). An open search: one at a time.
       /// False, without entering, if it is not the turn of the query once @p other holds (the host index is ready: its
       /// cores search meanwhile, and it asks again)
       bool enter(const std::function<bool()>& other = {})
@@ -6160,7 +6210,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
         changed.wait(lock, [&]()
         {
           Size slots = 0;
-          for (const auto& d : devices) slots += d->slots();
+          for (const auto& d : devices) slots += d->open ? 0 : d->slots();
           turn = entered == ticket && (queries == 0 || 2 * queries < slots);
           return turn || (other && other());
         });
@@ -6183,7 +6233,8 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
         changed.notify_all();
       }
 
-      /// A slot for a batch of a query that holds @p held slots, on the device with the smallest share of busy ones.
+      /// A slot for a batch of a query that holds @p held slots, on the device with the smallest share of busy ones (in an
+      /// open search, whose devices have one slot each: on the free one that had the fewest batches).
       /// @p wait: waits until one is free; else none if none is free now, or if the query holds two and another one
       /// waits. A batch for another use than that of the devices waits until no slot is busy: then @p set_up prepares
       /// each device for it (false: it cannot, and the device is given up). None as well if every device is given up, or
@@ -6204,7 +6255,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
             if (d->given_up) continue;
             any = true;
             const double load = double(std::popcount(d->busy)) / d->slots();
-            if (load < least)
+            if (load < least || (d->open && load < 1 && d->batches < lease.device->batches))
             {
               least = load;
               lease.device = d.get();
@@ -6242,7 +6293,11 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
         {
           const std::lock_guard<std::mutex> lock(m);
           lease.device->busy &= ~(1u << lease.number);
-          if (lease.device->given_up && lease.device->busy == 0) lease.device->counter.reset();
+          if (lease.device->given_up && lease.device->busy == 0)
+          {
+            lease.device->counter.reset();
+            lease.device->open.reset();
+          }
         }
         changed.notify_all();
       }
@@ -6257,11 +6312,12 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
       Use used_for;
     } slots {devices};
 
-    bool anyDevice() ///< a device that is not given up
+    int numDevices() ///< that are not given up
     {
       const std::lock_guard<std::mutex> lock(slots.m);
-      return std::any_of(devices.begin(), devices.end(), [](const auto& d) { return !d->given_up; });
+      return static_cast<int>(std::count_if(devices.begin(), devices.end(), [](const auto& d) { return !d->given_up; }));
     }
+    bool anyDevice() { return numDevices() > 0; }
 
     /// @p device takes no more batches (true the first time); @p others: devices are left
     bool giveUp(Device& device, bool& others)
@@ -6280,7 +6336,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
       for (const auto& d : devices)
       try
       {
-        const std::string index = d->counter ? d->counter->indexSummary() : "given up";
+        const std::string index = d->counter ? d->counter->indexSummary() : d->given_up ? "given up" : "";
         OPENMS_LOG_DEBUG << "[FragmentIndex] GPU device " << d->number << ": " << d->batches << " batches. " << index << std::endl;
       }
       catch (...) {} // (only log lines)
@@ -6300,13 +6356,16 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
       {
         OPENMS_LOG_DEBUG << "[FragmentIndex] GPU search on " << GPU_BACKEND << " device " << device << " of " << free.size() << ": " << mib(free[device])
                          << " free, " << mib(required) << " needed." << std::endl;
+        static std::atomic<bool> told{false}; // (once per run)
+        const std::string not_used = FragmentIndex::numSearchGPUs() > 0 ? std::string() : Internal::GPU::devicesNotUsed(free.size(), device);
+        if (!not_used.empty() && !told.exchange(true)) OPENMS_LOG_INFO << "[FragmentIndex] " << not_used << std::endl;
         return device;
       }
       std::string message = std::string("No ") + GPU_BACKEND + " device";
       if (!free.empty())
       {
         message += " has the " + mib(required) + " of free memory the GPU search needs (";
-        for (size_t d = 0; d < free.size(); ++d) message += std::string(d == 0 ? "" : ", ") + "device " + std::to_string(d) + ": " + mib(free[d]) + " free";
+        for (size_t d = 0; d < free.size(); ++d) message += std::string(d == 0 ? "" : ", ") + "device " + std::to_string(d) + ": " + mib(free[d]) + " free at most"; // (its total memory, if that is too small: then it is not asked)
         message += ")";
       }
       if (gpu == "always")
@@ -6319,13 +6378,13 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
       return -1;
     }
 
-    /// The GPU device with the most free memory (with CUDA, CUDA_VISIBLE_DEVICES restricts the choice), if it has the
-    /// @p required bytes; else -1 (takeGPU()). Free memory only: the runtime does not tell how busy a device is.
-    int chooseGPU(const std::string& gpu, const size_t required)
+    /// The search stays on the CPU: the contexts of its devices go
+    void giveBack(Internal::GPU::DeviceClaim& gpus)
     {
-      std::vector<size_t> free;
-      const int device = Internal::GPU::FragmentCounter::chooseDevice(required, free);
-      return takeGPU(gpu, required, device, free);
+      for (const int device : gpus.giveBack())
+      {
+        OPENMS_LOG_DEBUG << "[FragmentIndex] The search stays on the CPU: GPU context of device " << device << " released." << std::endl;
+      }
     }
 
     /// Where 'auto' goes on on the CPU after the device failed, 'always' is an error
@@ -6352,7 +6411,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
 
   struct FragmentIndex::EarlyContext_
   {
-    /// What the thread writes, and build()'s decision (leaveOutFragments_()): the thread may outlive the index
+    /// build()'s decision (leaveOutFragments_()): the thread may outlive the index
     struct Shared
     {
       enum Use { OPEN, NEEDED, NOT_NEEDED };
@@ -6360,103 +6419,49 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
       std::condition_variable changed;
       Use use = OPEN;
       bool finished = false; ///< the thread is about to end
-      bool left = false;     ///< nobody waits for it any more: one of FragmentCounter::driver_hangs until it ends
-      bool asked = false;
-      int device = -1;
-      std::vector<size_t> free;
     };
     std::shared_ptr<Shared> shared = std::make_shared<Shared>();
-    std::thread thread;       ///< chooses the device, then waits for build(): gives the context up if the search stays on the CPU
-    bool asked = false;       ///< FragmentCounter::chooseDevice() returned, or not in time (else the device is chosen as without the thread)
-    int device = -1;          ///< the device it chose (-1: none)
-    std::vector<size_t> free; ///< the free memory of every device then
+    std::thread thread;       ///< claims the devices, then waits for build(): gives them back if the search stays on the CPU
 
-    /// From OPEN to @p use (false if decided before)
+    /// From OPEN to @p use (false if decided otherwise before)
     bool decide(const Shared::Use use)
     {
       {
         const std::lock_guard<std::mutex> lock(shared->mutex);
-        if (shared->use != Shared::OPEN) return false;
+        if (shared->use != Shared::OPEN) return shared->use == use;
         shared->use = use;
       }
       shared->changed.notify_all();
       return true;
     }
 
-    /// Joins the thread if it ends within @p seconds, else it is left to the end of the process (false)
-    bool joinWithin(const int seconds)
+    /// The build needs the devices: waits for the thread (the first time), which waits for the driver up to a time limit (Internal::GPU::Devices)
+    void need()
     {
-      std::unique_lock<std::mutex> lock(shared->mutex);
-      bool ended = false; // (second by second: the clock goes on while the process is stopped)
-      for (int s = 0; s < seconds && !ended; ++s) ended = shared->changed.wait_for(lock, std::chrono::seconds(1), [this]() { return shared->finished; });
-      if (!ended)
-      {
-        shared->left = true;
-        ++Internal::GPU::FragmentCounter::driver_hangs;
-      }
-      lock.unlock();
-      if (ended) thread.join();
-      else thread.detach();
-      return ended;
+      decide(Shared::NEEDED);
+      if (!thread.joinable()) return;
+      const auto begin = std::chrono::steady_clock::now();
+      thread.join();
+      OPENMS_LOG_DEBUG << "[FragmentIndex] The build needs the GPU: waited " << secondsSince(begin) << " s for the context thread." << std::endl;
     }
 
-    /// The build needs the device: waits for the thread (the first time) and returns whether it chose (asked); false
-    /// after giveUp()
-    bool need()
-    {
-      if (decide(Shared::NEEDED) && thread.joinable())
-      {
-        const auto begin = std::chrono::steady_clock::now();
-        const int fault = gpuTestHooks_().context_hangs;
-        if (!joinWithin(fault > 0 ? fault : static_cast<int>(Internal::GPU::TIMEOUT_S)))
-        {
-          OPENMS_LOG_WARN << "[FragmentIndex] The GPU driver did not answer within " << secondsSince(begin) << " s: the GPU is not used." << std::endl;
-          asked = true; // (no device: a rebuild does not wait for the driver either)
-          return true;
-        }
-        OPENMS_LOG_DEBUG << "[FragmentIndex] The build needs the GPU: waited " << secondsSince(begin) << " s for the context thread." << std::endl;
-        asked = shared->asked;
-        device = shared->device;
-        free = shared->free;
-      }
-      return asked;
-    }
-
-    /// The search stays on the CPU: not waited for, the thread gives the context up (true the first time)
-    bool giveUp() { return decide(Shared::NOT_NEEDED); }
-
-    /// After need(), the search stays on the CPU all the same (no device has the memory, or its setup failed): gives up the
-    /// context of the device chosen, as chooseGPU() does (FragmentCounter::releaseDevice()). Still asked, without a device:
-    /// the decisions after it (the count after the bound, a rebuild) stay on the CPU without a GPU call (a full chooseGPU()
-    /// on the main thread would make a context on every device and could choose another one).
-    void release()
-    {
-      if (asked && device >= 0 && Internal::GPU::FragmentCounter::releaseDevice(device))
-      {
-        OPENMS_LOG_DEBUG << "[FragmentIndex] The search stays on the CPU: GPU context of device " << device << " released." << std::endl;
-      }
-      device = -1;
-    }
-
-    /// After need(), the setup of the device failed and the search goes on without a fragment index (the host cannot hold
-    /// one): gives up the context like release(), but a rebuild is to try a device again, not to index the fragments on
-    /// the CPU. If the context went, the choice of the thread is forgotten: the next build chooses as without the thread
-    /// (chooseGPU()). If it stays (more calls chose it, it was there before, or Metal, which has none), so does the choice.
-    void releaseForRetry()
-    {
-      if (!asked || device < 0 || !Internal::GPU::FragmentCounter::releaseDevice(device)) return;
-      OPENMS_LOG_DEBUG << "[FragmentIndex] The search stays on the CPU: GPU context of device " << device << " released." << std::endl;
-      asked = false;
-      device = -1;
-      free.clear();
-    }
+    /// The search stays on the CPU: the thread gives the devices back, and is not waited for. False after need(): there is no thread then
+    bool giveUp() { return thread.joinable() && decide(Shared::NOT_NEEDED); }
 
     ~EarlyContext_()
     {
       if (!thread.joinable()) return;
       giveUp(); // (no build decided)
-      // The thread ends at once unless it hangs in the GPU driver: left to the end of the process then
-      if (joinWithin(10)) return;
+      // The thread ends at once unless it waits for the GPU driver: left to the end of the process then
+      std::unique_lock<std::mutex> lock(shared->mutex);
+      const bool ended = shared->changed.wait_for(lock, std::chrono::seconds(10), [this]() { return shared->finished; });
+      lock.unlock();
+      if (ended)
+      {
+        thread.join();
+        return;
+      }
+      thread.detach();
       try { OPENMS_LOG_WARN << "[FragmentIndex] The GPU context thread did not end within 10 s (a hung driver?): left to the end of the process." << std::endl; }
       catch (...) {} // (a log line)
     }
@@ -6471,7 +6476,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     auto early = std::make_shared<EarlyContext_>();
     try
     {
-      early->thread = std::thread([shared = early->shared]()
+      early->thread = std::thread([shared = early->shared, gpus = gpus_]()
       {
         using Shared_ = EarlyContext_::Shared;
         Shared_& e = *shared;
@@ -6490,35 +6495,27 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
           {
             try
             {
-              if (gpuTestHooks_().context_hangs > 0) std::this_thread::sleep_for(std::chrono::seconds(2 * gpuTestHooks_().context_hangs)); // (test)
-              e.device = Internal::GPU::FragmentCounter::chooseDevice(0, e.free);
-              e.asked = true;
+              std::vector<size_t> free;
+              const int device = gpus->choose(0, free, numSearchGPUs() > 1);
+              OPENMS_LOG_DEBUG << "[FragmentIndex] GPU context thread done in " << secondsSince(begin) << " s: "
+                              << (device >= 0 ? "device " + std::to_string(device) : std::string("no device")) << " of " << free.size() << "." << std::endl;
             }
             catch (const std::exception& error)
             {
               OPENMS_LOG_DEBUG << "[FragmentIndex] GPU context thread failed (the device is chosen where it is needed): " << error.what() << std::endl;
             }
-            if (e.asked)
-            {
-              OPENMS_LOG_DEBUG << "[FragmentIndex] GPU context thread done in " << secondsSince(begin) << " s: "
-                              << (e.device >= 0 ? "device " + std::to_string(e.device) : std::string("no device")) << " of " << e.free.size() << "." << std::endl;
-            }
             // build() decides whether the search needs the device (leaveOutFragments_()): if not, the context goes
             lock.lock();
             e.changed.wait(lock, [&e]() { return e.use != Shared_::OPEN; });
-            const bool release = e.use == Shared_::NOT_NEEDED && e.device >= 0;
+            const bool release = e.use == Shared_::NOT_NEEDED;
             lock.unlock();
-            if (release && Internal::GPU::FragmentCounter::releaseDevice(e.device))
-            {
-              OPENMS_LOG_DEBUG << "[FragmentIndex] The search stays on the CPU: GPU context of device " << e.device << " released." << std::endl;
-            }
+            if (release) giveBack(*gpus);
           }
         }
         catch (...) {} // (a log line)
         {
           const std::lock_guard<std::mutex> lock(e.mutex);
           e.finished = true;
-          if (e.left) --Internal::GPU::FragmentCounter::driver_hangs; // (it has answered after all)
         }
         e.changed.notify_all();
       });
@@ -6536,15 +6533,16 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     using SearchSize = VerSEResources::SearchSize;
     const std::string gpu = param_.getValue("gpu").toString();
     const bool open = isOpenSearchMode_();
-    const size_t least = gpu == "auto" && !open ? VerSEResources::gpuMinFragments(num_files_) : 0; // (a smaller part is searched on the CPU)
+    const size_t least = gpu == "auto" && !open && gpuTestHooks_().card_cores == 0 ? VerSEResources::gpuMinFragments(num_files_) : 0; // (a smaller part is searched on the CPU)
     if (gpu == "off" || is_peptide_mass_mode_ || size.fragments < least) return {};
     const auto holds = [open, least, bucketsize = size_t(4096)](const size_t memory)
     {
       return std::function<bool(const SearchSize&)>([=](const SearchSize& s)
       {
+        // (as leaveOutFragments_(), which is asked before the repeats of the peptides are removed)
         const size_t required = open ? Internal::GPU::FragmentCounter::requiredMemory(s.fragments, s.fragments / bucketsize + 1, s.peptides)
-                                     : Internal::GPU::PeptideCounter::requiredMemory(s.peptides, s.residues);
-        return s.fragments >= least && required <= memory && s.residues < std::numeric_limits<uint32_t>::max() - 16; // (as leaveOutFragments_())
+                                     : Internal::GPU::PeptideCounter::requiredMemory(s.peptides + s.repeats, s.residues);
+        return s.fragments >= least && required <= memory && s.residues < std::numeric_limits<uint32_t>::max() - 16;
       });
     };
     const GPUTestHooks_& hooks = gpuTestHooks_();
@@ -6566,7 +6564,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
       // leaveOutFragments_() checks the free memory then. If other processes hold so much of the device that this
       // does not fit, it throws GPUMemoryTaken, and the caller asks again without by_total. With its fragment index, if the
       // parts are to have one, it needs at most three quarters.
-      const size_t total = hooks.total_memory != std::numeric_limits<size_t>::max() ? hooks.total_memory : Internal::GPU::FragmentCounter::totalMemory();
+      const size_t total = hooks.total_memory != std::numeric_limits<size_t>::max() ? hooks.total_memory : gpuDevices_().mostMemory();
       const std::function<bool(const SearchSize&)> quarter_holds = holds(total / 4);
       if (quarter_holds(size) && (index_fits == nullptr || holds_index(total / 4 * 3)(size)))
       {
@@ -6574,23 +6572,34 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
         OPENMS_LOG_DEBUG << "[FragmentIndex] The search fits a quarter of the GPU's " << (total >> 20) << " MiB: its parts are decided without a GPU context." << std::endl;
         // (what this counts on, for leaveOutFragments_())
         *by_total = index_fits != nullptr && !VerSEResources::GPU_SHARES_MEMORY ? VerSEResources::deviceIndexBuildMemory(size) + VerSEResources::GPU_INDEX_KEEP_FREE
-                                                                                : Internal::GPU::PeptideCounter::requiredMemory(size.peptides, size.residues);
+                                                                                : Internal::GPU::PeptideCounter::requiredMemory(size.peptides + size.repeats, size.residues);
         return quarter_holds;
       }
     }
     std::vector<size_t> free;
-    const int device = Internal::GPU::FragmentCounter::chooseDevice(0, free, false); // (only asked: the context thread, or the build that chooses the device, still gives the context up)
+    const int device = gpus_->choose(0, free, numSearchGPUs() > 1);
     if (device < 0 || (open && !Internal::GPU::FragmentCounter::countsOn(device))) return {};
     const size_t memory = std::min(free[device], testFreeMemory(hooks.free_peptides));
     if (index_fits != nullptr) *index_fits = holds_index(memory);
     if (open || num_files_ < 2) return holds(memory);
-    // leaveOutFragments_() counts the peptides before their repeats are collapsed, the estimate after it: up to 7 % fewer (HLA peptides), for
-    // which a whole database would find too little memory in the build. (databaseParts() adds more to the parts, and a single file reaches fewer.)
-    return [fits = holds(memory), all = size.peptides](SearchSize s)
+    // The estimate of a whole database can be 3 % too small, for which the build would find too little memory. (databaseParts() adds more to
+    // the parts, and a single file reaches fewer peptides.)
+    return [fits = holds(memory), whole = size](SearchSize s)
     {
-      if (s.peptides == all) s.peptides += all / 12;
+      if (s.peptides == whole.peptides) s.repeats += (whole.peptides + whole.repeats) / 32;
       return fits(s);
     };
+  }
+
+  bool FragmentIndex::coresPay(const VerSEResources::SearchSize& part, const Size threads) const
+  {
+    VerSEResources::Platform platform = VerSEResources::HERE;
+    const Size card_cores = gpuTestHooks_().card_cores;
+    if (card_cores > 0) platform.gpu_shares_memory = false;
+    const Size cores = std::min<Size>(threads, card_cores > 0 ? card_cores : SysInfo::getAvailablePhysicalCores());
+    std::vector<size_t> free;
+    const int device = gpus_->choose(0, free, numSearchGPUs() > 1);
+    return device >= 0 && VerSEResources::coresPay(part, free[device], gpuDevices_().totalMemory(device), cores, num_files_, platform);
   }
 
   std::string FragmentIndex::unsuitedForGPUIndex_() const
@@ -6628,32 +6637,23 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
         || fi_peptides_.size() >= std::numeric_limits<uint32_t>::max() || num_residues >= std::numeric_limits<uint32_t>::max() - 16)
     {
       if (num_fragments > 0 && !isOpenSearchMode_()) failIfAlways(param_, "more peptides or residues than the device can index");
-      if (gpu != "off" && isOpenSearchMode_()) plan_ = "on the GPU, if its free memory holds the index (an open search).";
+      const bool open = gpu != "off" && isOpenSearchMode_(); // (planOpenSearch_() or the first query takes the device)
+      if (open) plan_ = "on the GPU, if its free memory holds the index (an open search).";
       else on_cpu(cpu_index_ ? "the GPU failed" : gpu == "off" ? "'gpu' is 'off'" : num_fragments == 0 ? "no fragments"
                   : too_few ? "at most " + std::to_string(num_fragments) + " fragments: 'gpu' 'auto' takes a GPU from " + std::to_string(least) + " on for " + std::to_string(num_files_) + " file(s)"
                   : "more peptides or residues than a GPU can index");
-      if (early_context_) early_context_->giveUp(); // (the thread gives its context up, if it made one)
+      if (!(early_context_ && early_context_->giveUp()) && (gpu == "off" || !(open || keep_gpus_))) giveBack(*gpus_);
       return false;
     }
     const size_t required = Internal::GPU::PeptideCounter::requiredMemory(fi_peptides_.size(), num_residues);
-    // the device of the context thread, with its free memory now; without the thread, the one with the most free memory
-    const bool early = early_context_ && early_context_->need();
+    if (early_context_) early_context_->need(); // (the devices that it claimed)
     std::vector<size_t> free;
-    int device = -1;
-    if (early)
-    {
-      free = early_context_->free;
-      device = early_context_->device;
-      if (device >= 0) free[device] = Internal::GPU::FragmentCounter::freeMemory(device);
-    }
-    else device = Internal::GPU::FragmentCounter::chooseDevice(required, free);
+    const int device = gpus_->choose(required, free, numSearchGPUs() > 1);
     if (device >= 0) free[device] = std::min(free[device], testFreeMemory(gpuTestHooks_().free_peptides));
     const bool fits = device >= 0 && free[device] >= std::max(required, one_part_by_total);
-    // (no device has the memory: the context of the one asked goes)
-    const bool hangs = device < 0 && Internal::GPU::FragmentCounter::driver_hangs > 0;
+    const bool hangs = device < 0 && gpuDevices_().allHang();
     if (hangs) failIfAlways(param_, "its driver does not answer");
-    if (!fits && early) early_context_->release();
-    else if (!fits && device >= 0) Internal::GPU::FragmentCounter::releaseDevice(device);
+    if (!fits) giveBack(*gpus_);
     if (!fits && (one_part_by_total > 0 || (replan_ && gpu == "auto" && (!free.empty() || hangs) && !hostHolds_(num_fragments))))
     {
       // The one part was decided from the total memory of the device (databaseParts()), with its fragment index if the search is
@@ -6701,12 +6701,13 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     using Internal::GPU::FragmentCounter;
     const size_t required = FragmentCounter::requiredMemory(fi_fragments_.size(), bucket_min_mz_.size(), fi_peptides_.size());
     std::vector<size_t> free;
-    const int device = takeGPU("auto", required, FragmentCounter::chooseDevice(required, free, false), free);
+    const int device = takeGPU("auto", required, gpus_->choose(required, free, numSearchGPUs() > 1), free);
     // (Metal: the main memory holds the index a second time, beside that of the CPU)
     const size_t memory = VerSEResources::GPU_SHARES_MEMORY ? VerSEResources::availableMemory() : 0;
     const bool held = memory == 0 || required <= memory - VerSEResources::reserve(memory);
     if (device >= 0 && held && FragmentCounter::countsOn(device)) return;
     open_search_on_cpu_.on = true;
+    giveBack(*gpus_);
     const std::string needs = " the " + std::to_string(required >> 20) + " MiB of free memory that the index of the open search needs";
     plan_ = "on the CPU (" + (free.empty() ? std::string("no ") + GPU_BACKEND + " device" : device < 0 ? "no GPU has" + needs
                               : !held ? "the main memory does not have" + needs + " on the GPU" : "the GPU has too little shared memory for open searches") + ").";
@@ -6868,70 +6869,43 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
         request.fault = hooks.index_fault;
         request.streamed = hooks.index_streamed;
         // The device with the most free memory now: since build() found one with enough (leaveOutFragments_()), another
-        // process may have taken some of it. Or the one of the context thread (startGPUContext()), which build() took.
+        // process may have taken some of it
         std::vector<size_t> free;
-        const bool early = early_context_ && early_context_->asked;
-        const int device = early ? early_context_->device : FragmentCounter::chooseDevice(0, free);
+        const int num_devices = numSearchGPUs();
+        const int device = gpus_->choose(0, free, num_devices > 1);
         if (device < 0) throw std::runtime_error(std::string("no ") + GPU_BACKEND + " device");
-        if (early) free = early_context_->free;
         OPENMS_LOG_DEBUG << "[FragmentIndex] GPU search without fragments on " << GPU_BACKEND << " device " << device << " ("
-                         << (device < (int)free.size() ? std::to_string(free[device] >> 20) + " MiB free" : std::string("free memory unknown"))
-                         << "), fragment index " << (request.build == IndexRequest::NONE ? "none" : !request.unsuited.empty() ? "unsuited (" + request.unsuited + ")"
+                         << (free[device] >> 20) << " MiB free), fragment index " << (request.build == IndexRequest::NONE ? "none" : !request.unsuited.empty() ? "unsuited (" + request.unsuited + ")"
                                                      : request.build == IndexRequest::DEVICE ? "built on the GPU" : "built on the CPU") << "." << std::endl;
-        if (hooks.setup_fault) throw std::runtime_error("failure injected (test)");
         if (metal_limits != hooks.metal_limits) metal_limits = hooks.metal_limits;
         const auto set_up = [&](const int number)
         {
+          if (hooks.setup_fault) throw std::runtime_error("failure injected (test)");
           auto d = std::make_unique<GPUIndex_::Device>();
           d->number = number;
-          d->counter = std::make_unique<PeptideCounter>(number, reinterpret_cast<const Internal::GPU::Peptide*>(fi_peptides_.data()),
+          d->use = gpus_->use(number);
+          d->counter = std::make_unique<PeptideCounter>(hooks.gpus == nullptr ? number : 0, reinterpret_cast<const Internal::GPU::Peptide*>(fi_peptides_.data()),
                                                         fi_peptides_.size(), residues, protein_start, m, weights, request);
           return d;
         };
-        // The other devices meanwhile, those that nobody else uses, but only if CUDA_VISIBLE_DEVICES is set, by the user or a
-        // scheduler, which gives them to this process: on a shared machine an idle device may be needed by others at any time
-        std::vector<std::future<std::unique_ptr<GPUIndex_::Device>>> others;
+        // The other devices meanwhile, those that nobody else uses
+        std::vector<std::pair<int, std::future<std::unique_ptr<GPUIndex_::Device>>>> others; // (its end waits for them)
         const size_t required = PeptideCounter::requiredMemory(fi_peptides_.size(), residues.size());
-        const int num_devices = hooks.devices > 0 ? hooks.devices : std::getenv("CUDA_VISIBLE_DEVICES") != nullptr ? FragmentCounter::numDevices() : 0;
         const int share = std::max(1, max_threads / std::max(1, num_devices)); // (the threads of each set-up: together those of the search)
-        for (int i = 0; i < num_devices; ++i)
+        for (const int i : hooks.devices > 0 ? std::vector<int>(hooks.devices - 1, device) /* (test: more counters on one device) */ : gpus_->others(device, required))
         {
-          if (i == device) continue;
-          others.push_back(std::async(std::launch::async, [&, i, required, share]() -> std::unique_ptr<GPUIndex_::Device> // (required ends before others)
+          others.emplace_back(i, std::async(std::launch::async, [&, i, share]()
           {
 #ifdef _OPENMP
             if (!SysInfo::ompThreadCountIsGlobal()) omp_set_num_threads(share); // (a new thread has all cores otherwise)
 #endif
-            if (hooks.devices > 0) return set_up(device); // (test: more counters on one device)
-            if (!FragmentCounter::keepIfIdle(i, required)) return nullptr;
-            try { return set_up(i); }
-            catch (...)
-            {
-              FragmentCounter::releaseDevice(i); // (no counter is on it: the context that keepIfIdle() kept goes again)
-              throw;
-            }
+            return set_up(i);
           }));
         }
-        // Another device that does not search after all gives up the context that keepIfIdle() kept for it, once its
-        // counter is gone (the device chosen: setUpDeviceInBuild_())
-        const auto give_back = [device](std::unique_ptr<GPUIndex_::Device> d)
-        {
-          if (!d || d->number == device) return; // (test: more counters on the device chosen)
-          const int number = d->number;
-          d.reset();
-          if (FragmentCounter::releaseDevice(number))
-          {
-            OPENMS_LOG_DEBUG << "[FragmentIndex] GPU device " << number << " does not search: its GPU context is released." << std::endl;
-          }
-        };
         try { gpu_index_->devices.push_back(set_up(device)); }
         catch (...)
         {
-          for (auto& other : others)
-          {
-            try { give_back(other.get()); }
-            catch (...) {} // (its setup failed as well: given back there)
-          }
+          gpus_->lose(device);
           throw;
         }
         const PeptideCounter& counter = *gpu_index_->devices[0]->counter;
@@ -6941,22 +6915,19 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
                 + (indexed > 0 ? ", with a fragment index of " + std::to_string(indexed) + " fragments there." : state.empty() ? ". It builds no fragment index." : ". " + state);
         if (indexed > 0) { OPENMS_LOG_DEBUG << "[FragmentIndex] " << state << std::endl; }
         gpu_index_->max_windows = counter.maxWindows();
-        for (auto& other : others)
+        for (auto& [number, other] : others)
         try
         {
           std::unique_ptr<GPUIndex_::Device> d = other.get();
           // (one with a much smaller part of the index would hold up the batches of the others)
-          if (!d || d->counter->indexedFragments() < counter.indexedFragments() / 10 * 9)
-          {
-            give_back(std::move(d));
-            continue;
-          }
+          if (d->counter->indexedFragments() < counter.indexedFragments() / 10 * 9) continue;
           gpu_index_->max_windows = std::min(gpu_index_->max_windows, d->counter->maxWindows());
           plan_ += " Device " + std::to_string(d->number) + " searches as well.";
           gpu_index_->devices.push_back(std::move(d));
         }
         catch (const std::exception& e)
         {
+          gpus_->lose(number);
           OPENMS_LOG_WARN << "[FragmentIndex] Another GPU device is not used: " << e.what() << std::endl;
         }
       }
@@ -6965,6 +6936,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
         if (param_.getValue("gpu") == "always")
         {
           gpu_index_.reset();
+          giveBack(*gpus_);
           throw Exception::InvalidParameter(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, std::string("The GPU search is not available, "
                                             "but 'gpu' is 'always'. Set it to 'auto' to search on the CPU then: ") + e.what());
         }
@@ -6985,9 +6957,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     const bool held = hostHolds_(num_fragments);
     if (!held || replan_parts_)
     {
-      // No query uses the device any more (gpu_index_ has none): its context goes here too, not only after a long search.
-      // A rebuild tries a device again (not release(): it would index the fragments on the CPU, which does not hold them).
-      if (early_context_ && gpu_index_->devices.empty()) early_context_->releaseForRetry();
+      giveBack(*gpus_); // (no query uses them any more: gpu_index_ has none. A rebuild tries a device again)
       if (replan_)
       {
         throw GPUMemoryTaken(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, std::string("GPU search not available")
@@ -7001,7 +6971,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     }
     OPENMS_LOG_WARN << "[FragmentIndex] GPU search not available, indexing the fragments on the CPU: " << error << std::endl;
     gpu_index_.reset();
-    if (early_context_) early_context_->release();
+    giveBack(*gpus_);
     return false;
   }
 
@@ -7015,8 +6985,9 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     // count those before, of this query and of others. Each batch goes to the device that has the most room.
     GPUIndex_& gpu = *gpu_index_;
     if (gpu.devices.empty()) return 0;
-    const auto given_up = [](const int device, const std::string& why, const bool others)
+    const auto given_up = [this](const int device, const std::string& why, const bool others)
     {
+      gpus_->lose(device); // (the next part of the database leaves it out as well)
       OPENMS_LOG_WARN << "[FragmentIndex] GPU device " << device << " failed" << why << ", searching "
                       << "on the " << (others ? "others" : "CPU") << " from here on." << std::endl;
     };
@@ -7530,6 +7501,8 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
                                         Shared* shared)
   {
     using namespace Internal::GPU;
+    using Internal::VerSEAlgorithmHelpers::OmpRootThread;
+    using Internal::VerSEAlgorithmHelpers::setThreadsOfHelper;
     static_assert(sizeof(FragmentIndex::Fragment) == 8 && offsetof(FragmentIndex::Fragment, peptide_idx_) == 0 && offsetof(FragmentIndex::Fragment, fragment_mz_) == 4);
     const Size num_spectra = spectra.size();
     sms.assign(num_spectra, SpectrumMatchesTopN());
@@ -7556,58 +7529,142 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     {
       return 0;
     }
-    static std::mutex set_up; // two queries may be the first at once (gpu_index_->mutex does not exist yet)
+    const GPUTestHooks_& hooks = gpuTestHooks_();
+    const Size batch_size = hooks.open_batch, num_batches = chunksOf(num_spectra, batch_size);
+    static std::mutex set_up; // two queries may be the first at once, or both want another device
     std::unique_lock<std::mutex> set_up_lock(set_up);
+    const size_t required = FragmentCounter::requiredMemory(fi_fragments_.size(), bucket_min_mz_.size(), fi_peptides_.size());
+    std::vector<int> numbers; // of the devices to set up
     if (!gpu_index_)
     {
       // (an error with 'always' before gpu_index_ is set: a later query asks again)
-      const int device = chooseGPU(param_.getValue("gpu").toString(),
-                                   FragmentCounter::requiredMemory(fi_fragments_.size(), bucket_min_mz_.size(), fi_peptides_.size()));
-      gpu_index_ = std::make_shared<GPUIndex_>(); // (without a counter if there is no device for it: not asked again)
+      std::vector<size_t> free;
+      const int device = takeGPU(param_.getValue("gpu").toString(), required, gpus_->choose(required, free, numSearchGPUs() > 1), free);
+      gpu_index_ = std::make_shared<GPUIndex_>(); // (without a device if there is none for it: not asked again)
       if (device < 0)
       {
         open_search_on_cpu_.on = true;
         return 0;
       }
-      try
-      {
-        size_t longest = 0;
-        for (const Peptide& peptide : fi_peptides_) longest = std::max<size_t>(longest, peptide.sequence_.second);
-        gpu_index_->max_fragments = longest * 7; // at most the seven ion series a, b, c, x, y, z, z+1
-        if (metal_limits != gpuTestHooks_().metal_limits) metal_limits = gpuTestHooks_().metal_limits;
-        gpu_index_->counter = std::make_unique<FragmentCounter>(device,
-          reinterpret_cast<const Internal::GPU::Fragment*>(fi_fragments_.data()), fi_fragments_.size(),
-          bucket_min_mz_.data(), bucket_min_mz_.size(), bucketsize_, fi_peptides_.size());
-      }
-      catch (const std::exception& e)
-      {
-        if (param_.getValue("gpu") == "always") gpu_index_.reset();
-        failIfAlways(param_, e.what());
-        OPENMS_LOG_WARN << "[FragmentIndex] GPU search not available, searching on the CPU: " << e.what() << std::endl;
-        open_search_on_cpu_.on = true;
-      }
+      size_t longest = 0;
+      for (const Peptide& peptide : fi_peptides_) longest = std::max<size_t>(longest, peptide.sequence_.second);
+      gpu_index_->max_fragments = longest * 7; // at most the seven ion series a, b, c, x, y, z, z+1
+      if (metal_limits != hooks.metal_limits) metal_limits = hooks.metal_limits;
+      numbers.push_back(device);
     }
+    GPUIndex_& gpu = *gpu_index_;
+    if (numbers.empty() && !gpu.anyDevice()) return 0;
+    int threads = 1;
+#ifdef _OPENMP
+    threads = omp_get_max_threads();
+#endif
+    // Sets up the claimed devices that nobody else uses until @p most search: @p to_add, then others, also in place of one whose set-up
+    // fails. Returns the last error. (set_up is locked)
+    const auto add_devices = [&](std::vector<int> to_add, const Size most)
+    {
+      std::string failed;
+      for (bool more = true; more; to_add.clear())
+      {
+        const Size there = gpu.numDevices();
+        if (there + to_add.size() < most)
+        {
+          for (const int device : gpus_->others(to_add.empty() ? -1 : to_add[0], required))
+          {
+            const bool taken = std::any_of(gpu.devices.begin(), gpu.devices.end(), [device](const auto& d) { return d->number == device; });
+            if (!taken && there + to_add.size() < most) to_add.push_back(device);
+          }
+        }
+        std::vector<std::pair<int, std::future<std::unique_ptr<GPUIndex_::Device>>>> to_come; // (its end waits for them)
+        try
+        {
+          for (const int number : to_add)
+          {
+            const bool here = to_come.empty(); // (the first one on this thread, the others meanwhile)
+            to_come.emplace_back(number, std::async(here ? std::launch::deferred : std::launch::async, [&, number, here]()
+            {
+              if (!here) setThreadsOfHelper(std::max(1, threads / static_cast<int>(to_add.size())));
+              if (hooks.setup_fault && number == 0) throw std::runtime_error("failure injected (test)");
+              auto d = std::make_unique<GPUIndex_::Device>();
+              d->number = number;
+              d->use = gpus_->use(number);
+              d->open = std::make_unique<FragmentCounter>(hooks.gpus == nullptr ? number : 0,
+                reinterpret_cast<const Internal::GPU::Fragment*>(fi_fragments_.data()), fi_fragments_.size(),
+                bucket_min_mz_.data(), bucket_min_mz_.size(), bucketsize_, fi_peptides_.size());
+              return d;
+            }));
+          }
+        }
+        catch (const std::exception& e) { failed = e.what(); } // (no more threads: fewer devices)
+        more = false;
+        for (auto& [number, device] : to_come)
+        try
+        {
+          std::unique_ptr<GPUIndex_::Device> d = device.get();
+          const std::lock_guard<std::mutex> lock(gpu.slots.m); // (other queries search on those before)
+          gpu.devices.push_back(std::move(d));
+        }
+        catch (const std::exception& e)
+        {
+          gpus_->lose(number);
+          failed = e.what();
+          more = true;
+        }
+      }
+      open_search_gpus_.on = gpu.numDevices();
+      return failed;
+    };
+    // As many as a search of files like this one is worth (a small file may be the first)
+    const std::string failed = add_devices(numbers, openSearchDevices(chunksOf(num_spectra * num_files_, batch_size), numSearchGPUs()));
+    if (gpu.devices.empty())
+    {
+      if (param_.getValue("gpu") == "always") gpu_index_.reset();
+      failIfAlways(param_, failed);
+      OPENMS_LOG_WARN << "[FragmentIndex] GPU search not available, searching on the CPU: " << failed << std::endl;
+      open_search_on_cpu_.on = true;
+      return 0;
+    }
+    if (!failed.empty()) { OPENMS_LOG_WARN << "[FragmentIndex] Another GPU device is not used: " << failed << std::endl; }
+    const GPUIndex_::Device* const faulty = hooks.device_fault >= 0 && hooks.device_fault < int(gpu.devices.size()) ? gpu.devices[hooks.device_fault].get() : nullptr;
     set_up_lock.unlock();
-    const std::lock_guard lock(gpu_index_->mutex);
-    if (!gpu_index_->counter) return 0; // (under the lock: the query of another thread may have given it up)
+
+    // The queries hand out their batches one after the other, each batch to a free device: the next query begins once the last
+    // batch of this one has a device. A thread per device prepares batches, waits while they are counted and unpacks them: this
+    // thread, and helpers for the other devices.
+    struct Turn
+    {
+      explicit Turn(GPUIndex_::Slots& of) : slots(of) { slots.enter(); }
+      ~Turn() { end(); }
+      void end() { if (!ended.exchange(true)) slots.leave(); }
+      GPUIndex_::Slots& slots;
+      std::atomic<bool> ended {false};
+    } turn(gpu.slots);
+    const int devices = gpu.numDevices();
+    if (batch_done && devices > 1) batch_done(0, 0); // this query has the devices now (see the header)
+#ifdef _OPENMP
+    threads = omp_get_max_threads();
+#endif
+    const int drivers = std::max(1, static_cast<int>(std::min<Size>(devices, num_batches)));
+    const int share = std::max(1, threads / drivers); // the OpenMP threads of each
 
     struct QueryOrigin { Size scan; uint16_t charge; };
     struct Prepared { std::vector<Query> queries; std::vector<uint16_t> charges; std::vector<MzWindow> windows; };
     const uint32_t top_n = static_cast<uint32_t>(max_processed_hits_);
-    constexpr Size batch_size = 2048;
+    std::atomic<Size> next {0}, handled {0};
+    const auto drive = [&]()
+    {
+    [[maybe_unused]] const int team = share; // (MSVC does not capture what only a directive names)
     std::vector<Query> queries;
     std::vector<QueryOrigin> origins;
     std::vector<MzWindow> windows;
     std::vector<Candidate> candidates;
     std::vector<Prepared> prepared(batch_size);
-    Size handled = 0;
-    for (Size batch = 0; batch < num_spectra; batch += batch_size)
+    for (Size batch; (batch = next.fetch_add(batch_size)) < num_spectra;)
     {
       const Size batch_end = std::min(num_spectra, batch + batch_size);
       // The windows and queries of every spectrum: the values querySpectrum(), searchDifferentPrecursorRanges() and
       // queryPeaks() compute. (An open search has no isotope errors.)
       RegionError error;
-#pragma omp parallel for schedule(dynamic, 16)
+#pragma omp parallel for schedule(dynamic, 16) num_threads(team)
       for (SignedSize scan = batch; scan < (SignedSize)batch_end; ++scan)
       try
       {
@@ -7678,18 +7735,27 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
         }
         windows.insert(windows.end(), p.windows.begin(), p.windows.end());
       }
-      // A failed batch is counted once more; if that fails too, its spectra are left to the CPU (not done), and after
-      // MAX_FAILED_BATCHES such batches in a row the rest of the run is
-      const GPUTestHooks_& hooks = gpuTestHooks_();
+      struct Held
+      {
+        GPUIndex_::Slots& slots;
+        GPUIndex_::Slots::Lease lease;
+        void free() { if (lease) slots.free(std::exchange(lease, {})); }
+        ~Held() { free(); }
+      } held {gpu.slots, gpu.slots.take(0, {}, {}, true)};
+      if (!held.lease || batch_end == num_spectra) turn.end();
+      if (!held.lease) return; // (no device is left: these spectra and the rest stay with the CPU)
+      GPUIndex_::Device& device = *held.lease.device;
+      // A failed batch is counted once more; if that fails too, its spectra are left to the CPU (not done). After
+      // MAX_FAILED_BATCHES such batches in a row the device is given up, and with the last device the rest of the run is
       const Size number = batch / batch_size + 1, every = hooks.batch_fault_every, fault = every > 0 && number % every == 0 ? number / every : 0;
       bool counted = false;
       for (int attempt = 0; attempt < 2 && !counted; ++attempt)
       {
         try
         {
-          if (fault > 0 && (attempt == 0 || every == 1 || fault % 2 == 0)) throw std::runtime_error("failure injected (test)");
-          gpu_index_->counter->count(queries, windows, top_n, static_cast<uint32_t>(std::max<size_t>(min_matched_peaks_, 1)), candidates,
-                                     attempt == 0 ? hooks.open_buffer_fault : 0);
+          if ((fault > 0 && (attempt == 0 || every == 1 || fault % 2 == 0)) || &device == faulty) throw std::runtime_error("failure injected (test)");
+          device.open->count(queries, windows, top_n, static_cast<uint32_t>(std::max<size_t>(min_matched_peaks_, 1)), candidates,
+                             attempt == 0 ? hooks.open_buffer_fault : 0);
           counted = true;
         }
         catch (const std::exception& e)
@@ -7699,15 +7765,22 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
                           << (attempt == 0 ? "trying once more: " : "searching them on the CPU: ") << e.what() << std::endl;
         }
       }
-      gpu_index_->failed_batches = counted ? 0 : gpu_index_->failed_batches + 1;
-      if (gpu_index_->failed_batches >= GPUIndex_::MAX_FAILED_BATCHES)
+      device.failed_batches = counted ? 0 : device.failed_batches + 1;
+      if (device.failed_batches >= GPUIndex_::MAX_FAILED_BATCHES)
       {
+        gpus_->lose(device.number); // (the next part of the database leaves it out as well)
+        const std::lock_guard<std::mutex> lock(set_up);
+        // Another one takes its place, if one is left: before it goes, so that no query finds none meanwhile
+        const std::string why = add_devices({}, gpu.numDevices() + 1);
+        if (!why.empty()) { OPENMS_LOG_WARN << "[FragmentIndex] Another GPU device is not used: " << why << std::endl; }
+        bool others = false;
+        gpu.giveUp(device, others);
+        open_search_gpus_.on = gpu.numDevices();
         OPENMS_LOG_WARN << "[FragmentIndex] GPU search failed on " << GPUIndex_::MAX_FAILED_BATCHES << " batches in a row, continuing on "
-                           "the CPU." << std::endl;
-        gpu_index_->counter.reset();
-        open_search_on_cpu_.on = true;
-        return handled;
+                        << (others ? "the devices other than " + std::to_string(device.number) : std::string("the CPU")) << "." << std::endl;
+        if (!others) open_search_on_cpu_.on = true;
       }
+      held.free();
       if (!counted) continue;
       for (Size q = 0; q < queries.size(); ++q)
       {
@@ -7720,20 +7793,60 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
           match.peptide_idx_ = candidates[k].peptide;
         }
       }
-#pragma omp parallel for schedule(static) reduction(+ : handled)
+      Size of_batch = 0;
+#pragma omp parallel for schedule(static) reduction(+ : of_batch) num_threads(team)
       for (SignedSize scan = batch; scan < (SignedSize)batch_end; ++scan)
       {
         if (!done[scan]) continue;
         trimHits(sms[scan]);
-        ++handled;
+        ++of_batch;
+      }
+      handled += of_batch;
+    }
+    };
+    RegionError stopped; // the first exception of a thread: the others end with the batches they have
+    const auto run = [&]()
+    {
+      try { drive(); }
+      catch (...)
+      {
+        stopped.keep();
+        next = num_spectra;
+      }
+    };
+    std::vector<OmpRootThread> helpers;
+    helpers.reserve(drivers);
+    try
+    {
+      for (int d = 1; d < drivers; ++d)
+      {
+        helpers.emplace_back([&]()
+        {
+          setThreadsOfHelper(share);
+          run();
+        }, share);
       }
     }
+    catch (const std::exception&) {} // (no more threads: fewer devices at a time)
+    run();
+    for (OmpRootThread& helper : helpers) helper.join();
+    stopped.rethrow();
     return handled;
   }
 
-  void FragmentIndex::releaseGPUs() { Internal::GPU::FragmentCounter::releaseDevices(); }
+  void FragmentIndex::releaseGPUs() { gpuDevices_().releaseAll(); }
 
-  int FragmentIndex::numGPUs() { return Internal::GPU::FragmentCounter::numDevices(); }
+  int FragmentIndex::numGPUs() { return gpuDevices_().number(); }
+
+  Internal::GPU::Devices& FragmentIndex::gpuDevices_()
+  {
+    Internal::GPU::Devices* const by_test = gpuTestHooks_().gpus;
+    return by_test != nullptr ? *by_test : Internal::GPU::FragmentCounter::devices();
+  }
+
+  std::shared_ptr<Internal::GPU::DeviceClaim> FragmentIndex::claimGPUs() { return std::make_shared<Internal::GPU::DeviceClaim>(gpuDevices_()); }
+
+  void FragmentIndex::giveBackGPUs() { giveBack(*gpus_); }
 
   Size FragmentIndex::getNumGPUFragments() const
   {
@@ -7754,9 +7867,15 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
 
   int FragmentIndex::numGPUs() { return 0; }
 
+  std::shared_ptr<Internal::GPU::DeviceClaim> FragmentIndex::claimGPUs() { return nullptr; }
+
+  void FragmentIndex::giveBackGPUs() {}
+
   Size FragmentIndex::getNumGPUFragments() const { return 0; }
 
   void FragmentIndex::startGPUContext(const Param& /*params*/, size_t /*one_part_by_total*/) {}
+
+  bool FragmentIndex::coresPay(const VerSEResources::SearchSize& /*part*/, Size /*threads*/) const { return false; }
 
   std::string FragmentIndex::unsuitedForGPUIndex_() const { return ""; }
 
@@ -7792,7 +7911,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
 
   bool FragmentIndex::hasGPUBackend() noexcept { return sizeof(OPENMS_GPU_BACKEND) > 1; }
 
-  FragmentIndex::FragmentIndex() : DefaultParamHandler("FragmentIndex")
+  FragmentIndex::FragmentIndex() : DefaultParamHandler("FragmentIndex"), gpus_(claimGPUs())
   {
     defaults_.setValue("ions:add_y_ions", "true", "Add peaks of y-ions to the spectrum");
     defaults_.setValidStrings("ions:add_y_ions", {"true","false"});
@@ -7922,7 +8041,7 @@ init_hits.hits_.erase(it_zero, init_hits.hits_.end());
     defaults_.setValidStrings("low_memory", {"true", "false"});
 
     defaults_.setValue("gpu", "off", "Find the candidates on the GPU, if built with a GPU backend (CUDA: the NVIDIA device with the most "
-                                      "free memory; if CUDA_VISIBLE_DEVICES is set, among those it names, in a closed search with the others of them "
+                                      "free memory; if CUDA_VISIBLE_DEVICES is set, among those it names, with the others of them "
                                       "that nobody else uses; Metal: the GPU of an Apple silicon Mac), with the results of the CPU. 'auto': open searches, and closed searches from 3.5*10^8 fragments by an "
                                       "upper bound (build() then indexes no fragments on the host); on the CPU if no device has the memory. "
                                       "'always': every closed search, on the device alone; an error if no device has the memory. 'off': never. "

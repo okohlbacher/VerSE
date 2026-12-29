@@ -33,6 +33,8 @@
 
 namespace OpenMS::Internal::GPU
 {
+  class DeviceClaim;
+  class Devices;
   struct ScoreModel;
 }
 
@@ -729,7 +731,7 @@ namespace OpenMS
      *                                 for the spectra after the device is given up, nor by every path. Called first, on
      *                                 this thread, with the empty range [0, 0) once the query has its first batch on a
      *                                 device, which the queries of other threads may hold until then (a caller may start
-     *                                 other work then).
+     *                                 other work then). An open search makes that call alone, and only with several devices.
      * @param[in,out] scoring          If set: the candidates are scored on the device where it can
      * @param[in]  tolerances          Those of this query (nullptr: getTolerances()); not used in an open search
      * @param[in,out] shared           If set (without fragments only): the cores search spectra of the query as well. The
@@ -775,17 +777,40 @@ namespace OpenMS
     /// The GPU devices of this machine that the backend sees, whether they can search or not (0 without a backend)
     static int numGPUs();
 
+    /// Those that an open search has now (0 before its first query, and once none is left)
+    int openSearchGPUs() const noexcept { return open_search_gpus_.on; }
+
+    /// Those that a search may take together: several only if CUDA_VISIBLE_DEVICES is set, by the user
+    /// or a scheduler, which gives them to this process (on a shared machine, others may need an idle device at any time); else 0
+    static int numSearchGPUs();
+
     /// Destroys the GPU contexts of this process (nothing if it did not use the GPU). Only after the last use of the GPU, at
     /// the end of a program: a context left to the end of the process is released by the driver in the last thread of the
     /// process as that ends, together with the process's memory, which can take seconds.
     static void releaseGPUs();
 
+    /// The GPU devices for one search, which its indexes use together (shareGPUs()): chosen once, with their contexts kept to its end.
+    /// nullptr without a backend
+    static std::shared_ptr<Internal::GPU::DeviceClaim> claimGPUs();
+
+    /// Uses the devices of @p claim, before the first use of the GPU (nullptr, or without this call: a claim of its own)
+    void shareGPUs(std::shared_ptr<Internal::GPU::DeviceClaim> claim)
+    {
+      if (claim) gpus_ = std::move(claim);
+    }
+
+    /// The search builds an index of each part of a database: one with too few fragments for a device leaves the claimed devices to the others
+    void keepGPUs() { keep_gpus_ = true; }
+
+    /// The search stays on the CPU: destroys the GPU contexts made for it that no other search uses
+    void giveBackGPUs();
+
     /**
-      @brief Sets the parameters @p params and chooses the GPU device of the GPU search on a
-      thread of its own, which creates its GPU context (about 1 s on some nodes) while the caller prepares the database for
-      build(). build() waits for the thread where it needs the device; build() and querySpectraOnGPU() then take the device
-      chosen there, also after clear(). A build that stays on the CPU does not wait for the thread, which then gives its
-      context up; the thread makes its first GPU call only 50 ms after it starts, and none if build() decided for the CPU
+      @brief Sets the parameters @p params and claims the GPU devices of the GPU search on a
+      thread of its own, which creates their GPU contexts (about 1 s on some nodes) while the caller prepares the database for
+      build(). build() waits for the thread where it needs a device; build() and querySpectraOnGPU() then take those
+      claimed there, also after clear(). A build that stays on the CPU does not wait for the thread, which then gives the
+      contexts up; the thread makes its first GPU call only 50 ms after it starts, and none if build() decided for the CPU
       by then. Does nothing with parameter gpu 'off', without a GPU backend, in peptide-mass mode or for an open search.
 
       @p one_part_by_total: databaseParts() decided from the total memory of the GPU that the database is searched in
@@ -829,9 +854,10 @@ namespace OpenMS
     /// Estimates the size of the search of the proteins [@p first, @p last) of @p db with the parameters set: digests them all, but
     /// generates the peptidoforms of a sample of the sequences only (every n-th by its hash, so that repeats count once). Not in
     /// peptide-mass mode. Replaces the index. With @p spectra, counts the candidates of a closed search of them as well (infinitely
-    /// many if a precursor window is not known, or no spectrum is searched).
+    /// many if a precursor window is not known, or no spectrum is searched). With @p shares, how the peptides of the sample
+    /// spread over the proteins (VerSEResources::largestPart()).
     VerSEResources::SearchSize estimateSize(std::span<const FASTAFile::FASTAEntry> db, Size first = 0, Size last = std::numeric_limits<Size>::max(),
-                                            const MSExperiment* spectra = nullptr);
+                                            const MSExperiment* spectra = nullptr, VerSEResources::ProteinShares* shares = nullptr);
 
     /// VerSEResources::databaseParts() with the parameters set and the GPU with the most free memory (Metal, whose memory is
     /// that of the host: with the fragment index that the device builds)
@@ -850,6 +876,9 @@ namespace OpenMS
     /// @param[out] on_gpu If given: whether a GPU would search several parts (else the CPU, or the database is not split)
     Size databaseParts(const std::function<VerSEResources::SearchSize(Size)>& largest_part, size_t memory_whole, size_t memory_parts, size_t& index_memory,
                        size_t* by_total = nullptr, size_t reserve = 0, bool parts_for_index = true, bool* on_gpu = nullptr) const;
+
+    /// VerSEResources::coresPay() for @p threads threads, at most one per physical core, beside the GPU with the most free memory (false without a GPU)
+    bool coresPay(const VerSEResources::SearchSize& part, Size threads) const;
 
     /// Whether an index of peptide masses (low_memory) finds the candidates of a fragment index with these parameters: not with modifications
     /// that render alike, e.g. Acetyl (N-term) and Acetyl (Protein N-term), of which peptide:deduplicate keeps other ones there
@@ -1349,6 +1378,7 @@ protected:
       bool add_zp1) const;
 
     size_t estimate_stride_ = 0; ///< estimateSize() generates the peptides: of every n-th sequence, without the log lines of a build
+    VerSEResources::ProteinShares* estimate_shares_ = nullptr; ///< estimateSize(): enumerate_() counts the holders and collapsed of it
     bool unique_keys_ = false; ///< The digest and per-site options uniquely encode each modified peptide.
     std::vector<Peptide> fi_peptides_;   ///< vector of all (digested) peptides
     /// Bins of precursor_mz_ per Da in mass_bins_ (a power of two: a bin border is exact as float)
@@ -1657,13 +1687,13 @@ private:
 
     /// Whether build() should leave out an index of @p num_fragments fragments for the device (parameter gpu). Decided
     /// before it waits for the context thread of startGPUContext(): a search that stays on the CPU leaves it to give the
-    /// context up. With @p one_part_by_total (startGPUContext()), it throws GPUMemoryTaken where it would stay on the CPU
+    /// contexts up. With @p one_part_by_total (startGPUContext()), it throws GPUMemoryTaken where it would stay on the CPU
     /// for the free memory of the device; after replanIfGPULost(), only if the host does not hold the fragments.
     bool leaveOutFragments_(size_t num_fragments, size_t one_part_by_total);
 
     /// Whether the GPU with the most free memory holds a search, by its size; empty if the search of size @p size stays on the CPU.
     /// With @p by_total, a closed search of size @p size that needs at most a quarter of the total memory of the largest GPU
-    /// is measured against that quarter instead, which is known without a GPU context (FragmentCounter::totalMemory());
+    /// is measured against that quarter instead, which is known without a GPU context (Devices::mostMemory());
     /// @p by_total is set to the memory that this counts on (unchanged if it was not). @p index_fits (if given) is set to whether
     /// the device holds the fragment index of a search as well (Metal: whether the GPU builds it), and has to hold that of @p size for a decision by the total memory.
     std::function<bool(const VerSEResources::SearchSize&)> gpuHolds_(const VerSEResources::SearchSize& size, size_t* by_total,
@@ -1683,6 +1713,7 @@ private:
     size_t one_part_by_total_{0}; ///< startGPUContext(): until the next build() takes it (for leaveOutFragments_())
     bool replan_{false}; ///< replanIfGPULost()
     bool replan_parts_{false}; ///< replanIfGPULost() with split_for_gpu
+    bool keep_gpus_{false}; ///< keepGPUs()
     Size num_files_{1}; ///< setNumFiles()
 
     /// Whether the memory available now holds an index of @p num_fragments fragments on the host (also if it is unknown): to
@@ -1716,24 +1747,29 @@ private:
     /// The build of the host index ended: sets hostReady(), or takes hostBegun() back, and wakes the queries that wait
     void hostBuildEnded_(bool ready);
 
-    /// A flag that one thread sets while others read it, copied by value (the copies of an index)
-    struct Flag_
+    /// A value that one thread sets while others read it, copied by value (the copies of an index)
+    template <typename T>
+    struct Atomic_
     {
-      std::atomic<bool> on{false};
-      Flag_() = default;
-      Flag_(const Flag_& other) : on(other.on.load()) {}
-      Flag_& operator=(const Flag_& other) { on = other.on.load(); return *this; }
+      std::atomic<T> on{};
+      Atomic_() = default;
+      Atomic_(const Atomic_& other) : on(other.on.load()) {}
+      Atomic_& operator=(const Atomic_& other) { on = other.on.load(); return *this; }
     };
+    using Flag_ = Atomic_<bool>;
     Flag_ host_ready_;   ///< hostReady()
     Flag_ host_begun_;   ///< hostBegun()
     Flag_ abandon_host_; ///< abandonHost(), until the next build()
+    Atomic_<int> open_search_gpus_; ///< openSearchGPUs()
     Flag_ open_search_on_cpu_; ///< planOpenSearch_() or querySpectraOnGPU() found no device for the open search, or the device was given up
 
     struct GPUIndex_;
     std::shared_ptr<GPUIndex_> gpu_index_; ///< the index on the device (querySpectraOnGPU()); copies of this index share it
 
     struct EarlyContext_;
-    std::shared_ptr<EarlyContext_> early_context_; ///< startGPUContext(); kept by clear(), so that the device is chosen once
+    std::shared_ptr<EarlyContext_> early_context_; ///< startGPUContext(); kept by clear()
+
+    std::shared_ptr<Internal::GPU::DeviceClaim> gpus_; ///< claimGPUs(), or shareGPUs(); kept by clear(), so that the devices are chosen once
 
   protected:
     /// Unit tests only: failures injected into the GPU search (a derived test class sets them; the defaults change
@@ -1741,8 +1777,8 @@ private:
     struct GPUTestHooks_
     {
       Size batch_fault_every = 0; ///< the first attempt of every n-th batch fails, the second one of every second of those too (1: all)
-      bool setup_fault = false;   ///< the setup of the device fails
-      int context_hangs = 0;      ///< n > 0: the driver does not answer the context thread (startGPUContext()) for 2 n seconds, and the build waits for n (not TIMEOUT_S)
+      bool setup_fault = false;   ///< the setup of the device fails (in an open search: that of device 0)
+      Internal::GPU::Devices* gpus = nullptr; ///< the devices of another driver, for a FragmentIndex constructed after this: each searches on device 0
       bool small_auto = false;    ///< 'gpu' 'auto' leaves out the fragments of an index of any size (not from VerSEResources::gpuMinFragments()); the peptides of the next part are made ahead for a database of any size
       bool no_host_index = false; ///< the host cannot hold the fragment index (as VerSEResources::hostIndexFits() false)
       bool host_without_fragments = false; ///< an index without fragments and without a device: querySpectrum() is the CPU reference of the search on the GPU
@@ -1750,11 +1786,12 @@ private:
       int host_abandon = 0;       ///< n > 0: abandonHost() during the n-th step of that build (1: counting, 2: writing, 3: sorting, 4: bucket directories; 5: after them, which leaves the index ready)
       int host_hold = 0;          ///< that build waits up to this many seconds for abandonHost() before its first step (a search that ends first)
       int device_index = -1;      ///< -1: as VerSEResources decides; 0: no fragment index on the device; 1: one, built on the GPU; 2: one, built on the CPU (Metal, else as 1)
-      int devices = 0;            ///< search with this many devices, all of them the one chosen (0: with those there are)
+      int devices = 0;            ///< a closed search with this many devices, all of them the one chosen (0: with those there are)
       int cpu_block_every = -1;   ///< Shared, n >= 0: no timing decides. Before the device takes a spectrum, the cores search every n-th of their blocks of 64 (0: none, 1: all)
       size_t* prepared = nullptr; ///< set to the most bytes of queries and windows that a query without fragments made ahead of its batches at a time
       int batch_delay = 0;        ///< a batch is not finished before this many milliseconds after its launch (a slow device)
       int device_fault = -1;      ///< n >= 0: every attempt of every batch on the n-th device of the search fails
+      Size open_batch = 2048;     ///< spectra of a batch of an open search
       size_t index_keep_free = 0; ///< n > 0: IndexRequest::keep_free
       std::string metal_limits;   ///< "indexKernel=256 memory=10000": the GPU takes at most so many threads per threadgroup of this kernel, and so many bytes of threadgroup memory (Metal)
       uint32_t lanes = std::numeric_limits<uint32_t>::max(); ///< a device gives the queries at most this many of its lanes (two slots each)
@@ -1762,10 +1799,12 @@ private:
       bool index_streamed = false; ///< IndexRequest::streamed
       Size open_buffer_fault = 0; ///< n > 0: command buffer n of the first attempt of every batch of an open search fails (Metal)
       size_t total_memory = std::numeric_limits<size_t>::max();  ///< the total memory of the largest device that databaseParts() is told (max: the device's)
+      Size card_cores = 0;        ///< n > 0: databaseParts() asks the devices for a search of any size with 'gpu' 'auto', and coresPay() takes them for cards with memory of their own (Metal) beside n physical cores
       size_t free_peptides = std::numeric_limits<size_t>::max(); ///< the device has free memory for a search of at most this many peptides, without residues (as if other processes held the rest)
     };
     static GPUTestHooks_& gpuTestHooks_();
 
+    static Internal::GPU::Devices& gpuDevices_(); ///< those of the backend (or of a test)
   };
 
 }

@@ -162,24 +162,6 @@ START_SECTION(([EXTRA] every file has the exit code of its search, and the whole
 }
 END_SECTION
 
-// Counts its copies: a file in flight is searched by a copy of the algorithm, which has one of the consumer
-struct CountedConsumer
-{
-  std::atomic<int>* now;
-  std::atomic<int>* most;
-  CountedConsumer(std::atomic<int>& n, std::atomic<int>& m) : now(&n), most(&m) { add(); }
-  CountedConsumer(const CountedConsumer& other) : now(other.now), most(other.most) { add(); }
-  CountedConsumer& operator=(const CountedConsumer&) = delete;
-  ~CountedConsumer() { --*now; }
-  void add()
-  {
-    const int n = ++*now;
-    int m = *most;
-    while (m < n && !most->compare_exchange_weak(m, n)) {}
-  }
-  void operator()(Size, const VerSEAlgorithm::SearchResult&) const {}
-};
-
 START_SECTION(([EXTRA] no more files are in flight than planned))
 {
   Cases cases;
@@ -326,14 +308,16 @@ START_SECTION(([EXTRA] files with the same peptides share one protein mapping ca
   Cases cases;
   for (int round = 0; round < 5; ++round)
   {
+    const bool in_parts = round == 4; // (then the proteins are looked up in the table of the places where a peptide may start)
     std::ostringstream log;
     getGlobalLogDebug().insert(log);
-    const Result result = search(Files(8, files[1]), db);
+    const Result result = search(Files(8, files[1]), db, in_parts ? Values{{"database:chunk_size", 14}} : Values{});
     getGlobalLogDebug().remove(log);
     const std::string name = "round " + std::to_string(round);
     const vector<std::string> found = texts(result);
     for (Size i = 0; i < found.size(); ++i) { cases.check(name + ", copy " + std::to_string(i), found[i] == alone[1], true); }
     cases.check(name + ", computed once", log.str().find(" computed once and reused by 7 of 8 searches") != std::string::npos, true);
+    cases.check(name + ", table", log.str().find(" and the site-start table (") != std::string::npos, in_parts);
   }
   TEST_STRING_EQUAL(cases.failed, "")
 }

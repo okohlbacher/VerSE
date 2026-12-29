@@ -11,14 +11,19 @@
 
 ///////////////////////////
 #include <OpenMS/ANALYSIS/ID/VERSE/VerSEResources.h>
+#include "../../../../openms/source/ANALYSIS/ID/GPU/DeviceClaim.h"
 #include "../../../../openms/source/ANALYSIS/ID/GPU/DevicePlan.h"
 ///////////////////////////
 
+#include <OpenMS/VerSEFakeCards.h>
 #include <OpenMS/VerSETestHelpers.h>
 
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <numeric>
+#include <set>
 
 using namespace OpenMS;
 using namespace std;
@@ -28,7 +33,10 @@ using namespace std;
 
 using R = VerSEResources;
 using VerSETest::Cases;
+using VerSETest::FakeCards;
 using Internal::GPU::CudaPlan;
+using Internal::GPU::DeviceClaim;
+using Internal::GPU::Devices;
 using Internal::GPU::IndexRequest;
 using Internal::GPU::MetalPlan;
 using Internal::GPU::PeptideCounter;
@@ -38,20 +46,54 @@ static size_t gib(const double n) { return size_t(n * double(size_t(1) << 30)); 
 // Three searches: tryptic; HLA class II, unspecific; semi-tryptic with phosphorylation (human proteins)
 static const R::SearchSize TRYPTIC{5000000, 150000000, 22800000}, HLA{533900000, 13130000000, 22800000}, PHOSPHO{1842068858, 52431258916, 22800000};
 
-/// The parts of a closed search, all alike, with @p memory of the host and @p free of a device of @p platform (0: none)
-static Size partsOn(const R::Platform& platform, const R::SearchSize& size, const size_t memory, const size_t free, const bool always)
+/// The parts of a closed search with @p memory of the host and @p free of a device of @p platform (0: none), whose largest of n is @p largest_part(n).
+/// @p for_index: those that hold a fragment index on the device, if they are not too many
+static Size partsOn(const R::Platform& platform, const function<R::SearchSize(Size)>& largest_part, const size_t memory, const size_t free, const bool always,
+                    const bool for_index = true, const bool open = false)
 {
   const bool mac = platform.gpu_shares_memory;
   const auto holds = [=](const R::SearchSize& s)
   {
-    return Internal::GPU::closedSearchMemory(s.peptides, s.residues, mac ? MetalPlan::PEPTIDE_RESERVE : CudaPlan::PEPTIDE_RESERVE) <= free;
+    return s.residues < numeric_limits<uint32_t>::max() - 16 // (FragmentIndex::gpuHolds_())
+           && Internal::GPU::closedSearchMemory(s.peptides, s.residues, mac ? MetalPlan::PEPTIDE_RESERVE : CudaPlan::PEPTIDE_RESERVE) <= free;
   };
   const auto holds_index = [=](const R::SearchSize& s)
   {
-    return mac ? MetalPlan::gpuBuilds(s.peptides) : R::deviceIndexMemory(s) + platform.gpu_index_keep_free <= free;
+    return mac ? MetalPlan::gpuBuilds(s.peptides) : R::deviceIndexBuildMemory(s) + platform.gpu_index_keep_free <= free;
   };
-  return R::databaseParts([&](const Size n) { return R::SearchSize{size.peptides / n, size.fragments / n, size.residues / n}; }, memory, memory, true,
-                          holds, always, mac, 0, holds_index, platform);
+  return R::databaseParts(largest_part, memory, memory, !open, holds, always, mac, 0, for_index ? holds_index : function<bool(const R::SearchSize&)>(), platform);
+}
+
+/// The same with parts that are all alike
+static Size partsOn(const R::Platform& platform, const R::SearchSize& size, const size_t memory, const size_t free, const bool always, const bool for_index = true)
+{
+  return partsOn(platform, [&](const Size n) { return R::SearchSize{size.peptides / n, size.fragments / n, size.residues / n}; }, memory, free, always, for_index);
+}
+
+/// The devices that search each of @p parts parts of a database (each needs 30 GiB) with @p claim, the one with the most free memory first.
+/// The calls of a search: the questions of the plan, then for each part the decision, and the set-up of the devices
+static string searchParts(DeviceClaim& claim, const bool several, const int parts)
+{
+  string searched;
+  vector<size_t> free;
+  for (int question = 0; question < 3; ++question) { claim.choose(0, free, several); }
+  for (int part = 0; part < parts; ++part)
+  {
+    searched += part > 0 ? "| " : "";
+    if (claim.choose(gib(30), free, several) < 0)
+    {
+      claim.giveBack();
+      searched += "CPU ";
+      continue;
+    }
+    vector<int> devices{claim.choose(0, free, several)};
+    if (several)
+    {
+      for (const int other : claim.others(devices[0], gib(30))) { devices.push_back(other); }
+    }
+    for (const int device : devices) { searched += to_string(device) + " "; }
+  }
+  return searched;
 }
 
 START_TEST(VerSEResources, "$Id$")
@@ -83,7 +125,7 @@ START_SECTION(([EXTRA] databaseParts(): one byte less than n parts need makes th
   };
   for (const Size n : {1, 2, 8, 9, 30, 255, 256})
   {
-    // (the estimate of a part is taken with a tenth more, of more than 10 parts with 1 % per part up to a half, of the most with a tenth)
+    // (an even share is taken with a tenth more, of more than 10 parts with 1 % per part up to a half, of the most with a tenth)
     const size_t percent = n == 1 ? 0 : n == 256 ? 10 : min<Size>(50, max<Size>(10, n));
     const auto more = [n, percent](const size_t all) { return all / n + all / n * percent / 100; };
     const size_t needed = R::indexMemory({more(PHOSPHO.peptides), more(PHOSPHO.fragments), 0}, false);
@@ -110,6 +152,8 @@ START_SECTION(([EXTRA] databaseParts() on the devices of every platform))
     {"RTX 5070 (12 GB), idle", R::ELSEWHERE, 57, 10.5, {1, 8, 4}, {}}, // (4: no more than 16 parts for the sake of the index)
     {"RTX 5070, busy", R::ELSEWHERE, 57, 4, {1, 5, 16}, {}},
     {"RTX 5070, full", R::ELSEWHERE, 57, 2, {1, 3, 10}, {0, 0, 0}},
+    {"RTX 4050 (6 GB), idle", R::ELSEWHERE, 57, 5.2, {1, 3, 10}, {}}, // (3 and 10: the index would take 28 and more than 32)
+    {"RTX 5080 (16 GB), idle", R::ELSEWHERE, 57, 15, {1, 5, 3}, {}}, // (3: the index would take 22)
     {"A30 (24 GB)", R::ELSEWHERE, 230, 23, {1, 3, 12}, {}},
     {"A100 (80 GB)", R::ELSEWHERE, 460, 79, {1, 1, 4}, {}},
     {"A100, half of it taken", R::ELSEWHERE, 460, 40, {1, 2, 7}, {}},
@@ -133,6 +177,165 @@ START_SECTION(([EXTRA] databaseParts() on the devices of every platform))
       }
     }
   }
+  TEST_STRING_EQUAL(cases.failed, "")
+}
+END_SECTION
+
+START_SECTION(([EXTRA] databaseParts() on a Mac with little free memory: the smallest index that the GPU still searches))
+{
+  // 7 GiB, less than the index leaves free: no number of parts fits with it. The device builds it nevertheless, so the parts are small; but
+  // not smaller than the device searches (gpuMinFragments()). Fewer and larger ones took 14 of 8 GiB
+  Cases cases;
+  R::ProteinShares shares{vector<size_t>(33), 0, 0, 0}; // how many proteins hold a peptide
+  shares.holders[1] = 100000;
+  set<Size> estimated;
+  const auto parts = [&](const R::Platform& platform, const size_t min_fragments)
+  {
+    estimated.clear();
+    const auto largest_part = [&](const Size n) { estimated.insert(n); return R::largestPart(HLA, shares, n); };
+    const auto holds = [=](const R::SearchSize& s) { return s.fragments >= min_fragments; };
+    return R::databaseParts(largest_part, gib(7), gib(7), true, holds, false, platform.gpu_shares_memory, 0, {}, platform);
+  };
+  const Size without_index = 4; // (48 bytes for each of 533.9 million peptides, a tenth more for a part: 6.6 GiB)
+  cases.check("any part", parts(R::ON_MAC, 0), R::GPU_INDEX_GAIN * without_index);
+  cases.check("parts of 1e9 fragments", parts(R::ON_MAC, 1'000'000'000), 13); // (13.13e9 fragments: 1.01e9 in 13 parts, 0.94e9 in 14)
+  cases.check("parts of 2.6e9 fragments", parts(R::ON_MAC, 2'600'000'000), 5); // (2.63e9 in 5 parts, 2.19e9 in 6)
+  cases.check("parts of 3e9 fragments", parts(R::ON_MAC, 3'000'000'000), without_index);
+  cases.check("a device with its own memory", parts(R::ELSEWHERE, 1'000'000'000), without_index);
+  // Each peptide in four proteins, as with isoforms: the largest of n parts has 1 + q + q^2 + q^3 times an even share, q = 1 - 1/n. So 13 parts instead of 4
+  // for the peptides, and 1.02e9 fragments in 50 parts, 0.99991e9 in 51. (By an even share and half as much again, it would be 19 parts with 2.5e9)
+  shares.holders[1] = 0;
+  shares.holders[4] = 100000;
+  cases.check("shared peptides, parts of 1e9 fragments", parts(R::ON_MAC, 1'000'000'000), 50);
+  cases.check("few estimates", estimated.size() <= 13, true); // (of the whole, of 4 to 13 parts, and of two more numbers)
+  cases.check("shared peptides, a device with its own memory", parts(R::ELSEWHERE, 1'000'000'000), 11); // (40 bytes for each peptide)
+  TEST_STRING_EQUAL(cases.failed, "")
+}
+END_SECTION
+
+START_SECTION(([EXTRA] up to 32 parts so that the device holds the index of each: an ocean metagenome on an A30))
+{
+  // 38.8 million proteins and as many decoys. How many proteins hold a peptide (in 1e-5): as the sums of 4 to 32 real parts tell
+  const R::SearchSize whole{2649620321, 67184105012, 12846600000};
+  R::ProteinShares shares{vector<size_t>(33), 0, 0, 0};
+  for (const auto& [proteins, peptides] : vector<pair<Size, size_t>>{{1, 77227}, {2, 9116}, {4, 11705}, {8, 1303}, {32, 649}}) { shares.holders[proteins] = peptides; }
+  vector<Size> estimated;
+  const auto ocean = [&](const Size n) { estimated.push_back(n); return R::largestPart(whole, shares, n); };
+  Cases cases;
+
+  // {with an index of each part, as the memory asks} for the free memory in GiB
+  struct Device { string name; double free; Size indexed, by_memory; };
+  for (const Device& d : vector<Device>{{"A30", 23.4, 24, 4}, {"A30, 2 GiB taken", 21.4, 26, 4}, {"A30, 6 GiB taken", 17.4, 5, 5}, {"A100 (40 GB)", 39.5, 13, 4}, {"RTX PRO 6000", 94, 5, 4},
+                                        {"A100 (80 GB)", 79, 6, 4}, {"H200", 140, 4, 4}, {"RTX 5070", 10.5, 9, 9}}) // (17.4 and 10.5 GiB: 32 parts are not enough)
+  {
+    cases.check(d.name + ", with an index", partsOn(R::ELSEWHERE, ocean, gib(400), gib(d.free), false), d.indexed);
+    cases.check(d.name + ", as the memory asks", partsOn(R::ELSEWHERE, ocean, gib(400), gib(d.free), false, false), d.by_memory);
+    // (an open search has no index on the device)
+    cases.check(d.name + ", open", partsOn(R::ELSEWHERE, ocean, gib(400), gib(d.free), false, true, true), partsOn(R::ELSEWHERE, ocean, gib(400), gib(d.free), false, false, true));
+  }
+  estimated.clear();
+  partsOn(R::ELSEWHERE, ocean, gib(400), gib(23.4), false);
+  TEST_TRUE(estimated.size() < 8) // (few estimates: each may take a pass over the database)
+
+  // The parts on an A30 as VerSEAlgorithm::chooseChunkSize_() plans them: with the index if these pay, and not where a calibration would be on a
+  // sample of the proteins (in more than GPU_MAX_PARTS parts)
+  struct Row { string name; Size files, spectra; bool calibrated; Size parts; };
+  for (const Row& row : vector<Row>{{"an Astral run", 1, 740625, false, 24}, {"ten", 10, 5270000, false, 24}, {"eight small files", 8, 80000, false, 24}, {"seven", 7, 70000, false, 4},
+                                    {"two small files", 2, 114000, false, 4}, {"a timsTOF run", 1, 226750, false, 4}, {"as large as eight files", 1, 400000, false, 24}, {"a spectrum less", 1, 399999, false, 4},
+                                    {"an Astral run, calibrated", 1, 740625, true, 4}, {"ten, calibrated", 10, 5270000, true, 4}})
+  {
+    const Size indexed = partsOn(R::ELSEWHERE, ocean, gib(400), gib(23.4), false);
+    const bool pays = R::indexedPartsPay(row.files, row.spectra, row.calibrated ? 2 * indexed - 1 : indexed) && !(row.calibrated && indexed > R::GPU_MAX_PARTS);
+    cases.check(row.name, pays ? indexed : partsOn(R::ELSEWHERE, ocean, gib(400), gib(23.4), false, false), row.parts);
+  }
+
+  // A database of fewer residues gets at most 16, such as the human proteins with many modifications
+  for (const size_t residues : {(size_t(1) << 30) - 1, size_t(1) << 30})
+  {
+    cases.check(to_string(residues) + " residues", partsOn(R::ELSEWHERE, {HLA.peptides, HLA.fragments, residues}, gib(57), gib(5.2), false), residues >> 30 ? 28 : 4);
+  }
+
+  // A GPU that shares the memory of the host, where that holds no index of it: no more than 16 parts so that it builds the index of each
+  const auto shared = [&](const size_t peptides)
+  {
+    return R::databaseParts(ocean, gib(400), gib(400), true, [](const R::SearchSize& s) { return s.residues < numeric_limits<uint32_t>::max(); }, true, false, 0,
+                            [peptides](const R::SearchSize& s) { return s.peptides < peptides; }, R::ON_MAC);
+  };
+  cases.check("Mac, 16 parts", shared(275'000'000), 16);
+  cases.check("Mac, more than 16", shared(250'000'000), 4);
+  TEST_STRING_EQUAL(cases.failed, "")
+}
+END_SECTION
+
+START_SECTION((static bool VerSEResources::indexedPartsPay(Size files, Size spectra, Size builds)))
+{
+  // Up to how many builds of an index parts for the sake of the index pay (0: never), by the files and all their MS2 spectra
+  struct Row { string name; Size files, spectra, builds; };
+  Cases cases;
+  for (const Row& row : vector<Row>{{"one small file", 1, 57000, 0}, {"two small files", 2, 114000, 0}, {"three", 3, 171000, 9}, {"ten", 10, 500000, 30}, {"90", 90, 4500000, 270},
+                                    {"two files with an unknown number", 2, 0, 0}, {"three", 3, 0, 9}, {"three with few", 3, 9000, 9},
+                                    {"a timsTOF run", 1, 226750, 12}, {"an Astral run", 1, 740000, 42}, {"two of them", 2, 1480000, 87},
+                                    {"a spectrum less than three files", 1, 149999, 0}, {"as large as three files", 1, 150000, 9}})
+  {
+    const auto pays = [&](const Size builds) { return R::indexedPartsPay(row.files, row.spectra, builds); };
+    cases.check(row.name + ", one part", pays(1), row.builds > 0);
+    cases.check(row.name + ", the most", pays(row.builds), row.builds > 0);
+    cases.check(row.name + ", one more", pays(row.builds + 1), false);
+  }
+  // The sizes only tell that a file cannot have as many: runs with 43 kB (mzPeak) and 180 kB (mzML with MS1 spectra) of the bound for each spectrum
+  cases.check("the bound of 57,000 spectra", R::mostSpectra(Size(57000) * 43000) >= 57000 && !R::indexedPartsPay(1, R::mostSpectra(Size(57000) * 43000), 3), true);
+  for (const Size bytes : {43000, 59000, 180000}) { cases.check("the bound of 226,750 spectra", R::indexedPartsPay(1, R::mostSpectra(Size(226750) * bytes), 12), true); }
+  TEST_STRING_EQUAL(cases.failed, "")
+}
+END_SECTION
+
+START_SECTION((static bool VerSEResources::coresPay(const SearchSize& part, size_t free, size_t total, Size cores, Size files, const Platform& platform)))
+{
+  // How unspecific searches of the human proteins are planned, as VerSEAlgorithm::chooseChunkSize_() does, on a node with 460 GiB of main memory
+  const R::SearchSize phospho1{594000000, 8690000000, 22800000}, large{1842068858, 45000000000, 22800000}; // (HLA class I with phosphorylations; 468 GB in main memory)
+  struct Row { string name; R::SearchSize size; double free, total; Size files; bool calibrated; Size cores; string plan; };
+  const auto plan = [](const Row& row, const R::Platform& platform)
+  {
+    // (the largest part has 1 % more for each further part)
+    const auto part = [&row](const Size n) { const auto of = [n](const size_t all) { return size_t(double(all) * (0.99 + 0.01 * double(n)) / double(n)); };
+                                             return R::SearchSize{of(row.size.peptides), of(row.size.fragments), row.size.residues / n}; };
+    const auto pays = [&row](const Size n) { return !(row.calibrated && n > R::GPU_MAX_PARTS) && R::indexedPartsPay(row.files, 0, row.calibrated ? 2 * n - 1 : n); };
+    const Size indexed = partsOn(platform, part, gib(460), gib(row.free), false), by_memory = partsOn(platform, part, gib(460), gib(row.free), false, false);
+    const Size parts = pays(indexed) ? indexed : by_memory;
+    if (parts > 1 && pays(parts) && R::coresPay(part(parts), gib(row.free), gib(row.total), row.cores, row.files, platform)) { return string("cores"); }
+    return to_string(parts) + (R::deviceIndexBuildMemory(part(parts)) + platform.gpu_index_keep_free <= gib(row.free) ? " with an index" : " without");
+  };
+  Cases cases;
+  for (const Row& row : vector<Row>{
+    // Measured on an A30 with 64 cores, in seconds on the device and on the cores
+    {"class II, 5 GiB free", HLA, 5, 24, 90, false, 64, "cores"},                       // 285, 118
+    {"class II, 6 GiB", HLA, 6, 24, 90, false, 64, "cores"},                            // 277, 116
+    {"class II, 8 GiB", HLA, 8, 24, 90, false, 64, "13 with an index"},                 // 102, 116
+    {"class II, 11 GiB", HLA, 11, 24, 90, false, 64, "8 with an index"},                // 70, 116
+    {"class II, idle", HLA, 23.4, 24, 90, false, 64, "3 with an index"},
+    {"class I with phosphorylations, 5 GiB", phospho1, 5, 24, 90, false, 64, "cores"},  // 164, 110
+    {"class II, calibrated", HLA, 5, 24, 90, true, 64, "cores"},                        // 326, 139
+    {"class II, ten files", HLA, 5, 24, 10, false, 64, "cores"},                        // 38, 25
+    {"class II, three files", HLA, 5, 24, 3, false, 64, "3 without"},                   // 8, 13
+    {"class I with phosphorylations, ten files", phospho1, 5, 24, 10, false, 64, "cores"}, // 16, 16
+    // The limits, and a case behind them that is not measured
+    {"class II, 48 cores", HLA, 5, 24, 90, false, 48, "cores"},
+    {"class II, 47 cores", HLA, 5, 24, 90, false, 47, "3 without"},
+    {"class II, nine files", HLA, 5, 24, 9, false, 64, "3 without"},
+    {"class II, calibrated, 8 GiB", HLA, 8, 24, 90, true, 64, "cores"},                 // (13 parts would be calibrated on a sample)
+    // A faster device: 0.6 times the seconds of the A30 on an A100
+    {"class II, A100 (40 GB), 5 GiB", HLA, 5, 40, 90, false, 64, "3 without"},
+    {"class II, H200, 5 GiB", HLA, 5, 141, 90, false, 64, "3 without"},
+    // Idle devices that get parts without an index: as before
+    {"many peptides, A30, calibrated", large, 23.4, 24, 90, true, 64, "2 without"},
+    {"class II, 8 GB, calibrated", HLA, 7.2, 8, 90, true, 64, "2 without"},
+    {"class II, RTX 4050 (6 GB)", HLA, 5.2, 6, 90, false, 64, "3 without"},
+    {"a driver that does not tell the total memory", HLA, 5, 0, 90, false, 64, "3 without"}})
+  {
+    cases.check(row.name, plan(row, R::ELSEWHERE), row.plan);
+  }
+  // A GPU that shares the memory of the host
+  cases.check("Mac", R::coresPay(HLA, gib(5), gib(24), 64, 90, R::ON_MAC), false);
   TEST_STRING_EQUAL(cases.failed, "")
 }
 END_SECTION
@@ -290,11 +493,28 @@ START_SECTION(([EXTRA] CUDA: the counting kernel by the peptides that are not de
 }
 END_SECTION
 
+START_SECTION(([EXTRA] an open search takes no more devices than it has work for: five batches for each))
+{
+  struct Row { size_t batches, devices, expected; };
+  Cases cases;
+  for (const Row& row : vector<Row>{{0, 8, 1}, {9, 8, 1}, {10, 8, 2}, {39, 8, 7}, {40, 8, 8}, {4000, 8, 8}, {4000, 1, 1}, {4000, 0, 1}})
+  {
+    cases.check(to_string(row.batches) + " batches, " + to_string(row.devices) + " devices", Internal::GPU::openSearchDevices(row.batches, row.devices), row.expected);
+  }
+  TEST_STRING_EQUAL(cases.failed, "")
+}
+END_SECTION
+
 START_SECTION(([EXTRA] the devices that a search takes by their free memory))
 {
   TEST_EQUAL(Internal::GPU::mostFree({}, 0), -1)
   TEST_EQUAL(Internal::GPU::mostFree({5, 9, 9, 7}, 9), 1) // (the first of two)
   TEST_EQUAL(Internal::GPU::mostFree({5, 9, 9, 7}, 10), -1)
+  // Without CUDA_VISIBLE_DEVICES it takes one: the log names the variable if there are others
+  TEST_STRING_EQUAL(Internal::GPU::devicesNotUsed(0, -1), "")
+  TEST_STRING_EQUAL(Internal::GPU::devicesNotUsed(1, 0), "")
+  TEST_STRING_EQUAL(Internal::GPU::devicesNotUsed(4, 2), "The search uses GPU device 2 only, one of 4. "
+                    "To use several, name them in the environment variable CUDA_VISIBLE_DEVICES (e.g. 0,1).")
   // A further device joins the search if nobody else is on it: nine tenths are free
   struct Row { string name; double free, total, required; bool idle; };
   Cases cases;
@@ -307,6 +527,213 @@ START_SECTION(([EXTRA] the devices that a search takes by their free memory))
     cases.check(row.name, Internal::GPU::idle(gib(row.free), gib(row.total), gib(row.required)), row.idle);
   }
   TEST_STRING_EQUAL(cases.failed, "")
+}
+END_SECTION
+
+START_SECTION(([EXTRA] the devices of a search are claimed once, for all questions of its plan and all parts of the database))
+{
+  using Cards = vector<FakeCards::Card>;
+  struct Row { string name; Cards cards; bool several; string searched, contexts; };
+  const FakeCards::Card idle{140, 139}, idlest{140, 139.5}, in_use{140, 100}, full{140, 2}, small{24, 23.5};
+  Cases cases;
+  for (const Row& row : vector<Row>{
+         {"1 card", {idle}, true, "0 | 0 | 0 ", "1/0"},
+         {"2 cards", Cards(2, idle), true, "0 1 | 0 1 | 0 1 ", "1/0 1/0"},
+         {"4 cards", Cards(4, idle), true, "0 1 2 3 | 0 1 2 3 | 0 1 2 3 ", "1/0 1/0 1/0 1/0"},
+         {"8 cards", Cards(8, idle), true, "0 1 2 3 4 5 6 7 | 0 1 2 3 4 5 6 7 | 0 1 2 3 4 5 6 7 ", "1/0 1/0 1/0 1/0 1/0 1/0 1/0 1/0"},
+         // Those in use and the full ones are asked once, and left alone
+         {"4 cards, 2 of them free", {in_use, idle, full, idlest}, true, "3 1 | 3 1 | 3 1 ", "1/1 1/0 1/1 1/0"},
+         {"none is idle", {full, in_use}, true, "1 | 1 | 1 ", "1/1 1/0"},
+         // Without another one, a full one is asked again at each part, a small one is not
+         {"none has the memory", {full, small}, true, "CPU | CPU | CPU ", "4/4 1/1"},
+         {"a card that fails", {{140, 139, false, false, true}, idle}, true, "1 | 1 | 1 ", "0/0 1/0"},
+         // The context of another part of the program stays
+         {"other contexts", {{140, 100, true}, {140, 139, true}, idlest}, true, "2 1 | 2 1 | 2 1 ", "0/0 0/0 1/0"},
+         // One card, that with the most free memory. A small one cannot be it
+         {"one of 4", {idle, idle, idlest, idle}, false, "2 | 2 | 2 ", "1/1 1/1 1/0 1/1"},
+         {"one of 3, two of them small", {small, idle, small}, false, "1 | 1 | 1 ", "0/0 1/0 0/0"},
+         {"no card", {}, true, "CPU | CPU | CPU ", ""}})
+  {
+    const auto cards = make_shared<FakeCards>(row.cards);
+    Devices devices(cards);
+    cases.check(row.name + ": number", devices.number(), int(row.cards.size()));
+    cases.check(row.name + ": total memory", devices.mostMemory(), row.cards.empty() ? 0 : gib(140));
+    for (const FakeCards::Card& card : cards->cards) { cases.check(row.name + ": asked for the total memory", card.asked, 0); }
+    {
+      DeviceClaim claim(devices);
+      cases.check(row.name + ": searched", searchParts(claim, row.several, 3), row.searched);
+      cases.check(row.name + ": contexts", cards->contexts(), row.contexts);
+    }
+    // They outlive the search, for the next one of the process, until its end
+    cases.check(row.name + ": contexts after the search", cards->contexts(), row.contexts);
+    devices.releaseAll();
+    int left = 0;
+    for (const FakeCards::Card& card : cards->cards) { left += card.made - card.destroyed; }
+    cases.check(row.name + ": contexts left at the end", left, 0);
+    DeviceClaim again(devices);
+    cases.check(row.name + ": searched afterwards", searchParts(again, row.several, 3), row.searched);
+  }
+  TEST_STRING_EQUAL(cases.failed, "")
+}
+END_SECTION
+
+START_SECTION(([EXTRA] a device that fails, or that another program takes, leaves the search, and one that another search uses keeps its context))
+{
+  const auto cards = make_shared<FakeCards>(vector<FakeCards::Card>(4, {140, 139}));
+  Devices devices(cards);
+  DeviceClaim claim(devices);
+  TEST_STRING_EQUAL(searchParts(claim, true, 1), "0 1 2 3 ")
+  // The context goes with the next part, not while somebody uses it
+  shared_ptr<void> counter = claim.use(1);
+  claim.lose(1);
+  claim.lose(2);
+  TEST_EQUAL(claim.others(0, gib(30)) == vector<int>{3}, true)
+  TEST_STRING_EQUAL(cards->contexts(), "1/0 1/0 1/0 1/0")
+  TEST_STRING_EQUAL(searchParts(claim, true, 2), "0 3 | 0 3 ")
+  TEST_STRING_EQUAL(cards->contexts(), "1/0 1/0 1/1 1/0")
+  counter.reset();
+  // Another program takes the first one: the other goes on, and then nobody does. A lost one has another chance then
+  cards->cards[0].free = 1;
+  TEST_STRING_EQUAL(searchParts(claim, true, 2), "3 | 3 ")
+  cards->cards[3].free = 1;
+  TEST_STRING_EQUAL(searchParts(claim, true, 1), "1 2 ")
+  TEST_STRING_EQUAL(cards->contexts(), "1/1 1/0 2/1 1/1")
+  // A search that ends on the CPU gives back what no other search uses
+  {
+    DeviceClaim other(devices);
+    TEST_STRING_EQUAL(searchParts(other, true, 1), "1 2 ")
+    counter = other.use(1);
+  }
+  TEST_STRING_EQUAL(cards->contexts(), "2/2 1/0 2/1 2/2")
+  const vector<int> given_back = claim.giveBack();
+  TEST_EQUAL(given_back.size(), 1)
+  TEST_EQUAL(given_back.at(0), 2)
+  TEST_STRING_EQUAL(cards->contexts(), "2/2 1/0 2/2 2/2")
+  // A search with one device goes on with another one that has less memory, and with the lost one again only after that
+  const auto two = make_shared<FakeCards>(vector<FakeCards::Card>{{140, 139}, {140, 139.5}});
+  Devices devices_of_two(two);
+  DeviceClaim one(devices_of_two);
+  TEST_STRING_EQUAL(searchParts(one, false, 1), "1 ")
+  one.lose(1);
+  TEST_STRING_EQUAL(searchParts(one, false, 2), "0 | 0 ")
+  one.lose(0);
+  TEST_STRING_EQUAL(searchParts(one, false, 1), "1 ")
+}
+END_SECTION
+
+START_SECTION(([EXTRA] a device without the memory for one part of the database searches the next one))
+{
+  Cases cases;
+  for (const bool several : {false, true})
+  {
+    const string name = several ? "several: " : "one: ";
+    const auto cards = make_shared<FakeCards>(vector<FakeCards::Card>{{140, 139}});
+    Devices devices(cards);
+    DeviceClaim claim(devices);
+    cases.check(name + "free", searchParts(claim, several, 1), "0 ");
+    cards->cards[0].free = 1;
+    cases.check(name + "another program has it", searchParts(claim, several, 1), "CPU ");
+    cards->cards[0].free = 139;
+    cases.check(name + "free again", searchParts(claim, several, 1), "0 ");
+    cards->cards[0].fails = true;
+    cases.check(name + "it does not tell its memory", searchParts(claim, several, 1), "CPU ");
+    cards->cards[0].fails = false;
+    cases.check(name + "it tells it again", searchParts(claim, several, 1), "0 ");
+    cases.check(name + "contexts", cards->contexts(), "3/2");
+    // The other program goes from one device to the other
+    const auto two = make_shared<FakeCards>(vector<FakeCards::Card>{{140, 139}, {140, 20}});
+    Devices devices_of_two(two);
+    DeviceClaim claim_of_two(devices_of_two);
+    cases.check(name + "the first of two", searchParts(claim_of_two, several, 1), "0 ");
+    two->cards[0].free = 20;
+    two->cards[1].free = 139;
+    cases.check(name + "then the second", searchParts(claim_of_two, several, 1), "1 ");
+  }
+  TEST_STRING_EQUAL(cases.failed, "")
+}
+END_SECTION
+
+START_SECTION(([EXTRA] a driver that tells the total memory of a device only with its free memory: one in use is still left alone))
+{
+  const auto cards = make_shared<FakeCards>(vector<FakeCards::Card>{{140, 139}, {140, 40}, {140, 138}});
+  cards->tells_total = false;
+  Devices devices(cards);
+  TEST_EQUAL(devices.mostMemory(), 0)
+  TEST_EQUAL(devices.totalMemory(0), 0)
+  DeviceClaim claim(devices);
+  TEST_STRING_EQUAL(searchParts(claim, true, 2), "0 2 | 0 2 ")
+  TEST_EQUAL(devices.totalMemory(0), gib(140))
+  TEST_STRING_EQUAL(cards->contexts(), "1/0 1/1 1/0")
+}
+END_SECTION
+
+START_SECTION(([EXTRA] a driver that hangs for one device: the search goes on with the others, and nothing waits for it again before it answers))
+{
+  const auto cards = make_shared<FakeCards>(vector<FakeCards::Card>{{140, 139}, {140, 139.5, false, true}, {140, 139}});
+  Devices devices(cards, 2);
+  {
+    DeviceClaim claim(devices);
+    vector<size_t> free;
+    auto device = async(launch::async, [&]() { return claim.choose(0, free, true); });
+    {
+      unique_lock<mutex> lock(cards->mutex);
+      cards->changed.wait(lock, [&]() { return cards->cards[1].asked == 1; });
+    }
+    devices.releaseAll(); // (the end of a program does not wait for the driver)
+    TEST_EQUAL(device.wait_for(chrono::seconds(0)) == future_status::timeout, true)
+    TEST_EQUAL(device.get(), 0)
+    TEST_STRING_EQUAL(searchParts(claim, true, 2), "0 2 | 0 2 ")
+    TEST_STRING_EQUAL(cards->contexts(), "1/0 0/0 1/0")
+    TEST_EQUAL(devices.allHang(), false)
+    DeviceClaim next(devices);
+    TEST_STRING_EQUAL(searchParts(next, true, 2), "0 2 | 0 2 ")
+    TEST_EQUAL(cards->cards[1].asked, 1)
+  }
+  // It answers: the next search takes the device
+  cards->answer();
+  for (int ms = 0; ms < 60000 && cards->contexts() != "1/0 1/0 1/0"; ++ms) { this_thread::sleep_for(chrono::milliseconds(1)); }
+  this_thread::sleep_for(chrono::milliseconds(200)); // (the thread of the call ends)
+  DeviceClaim claim(devices);
+  TEST_STRING_EQUAL(searchParts(claim, true, 1), "1 0 2 ")
+  devices.releaseAll();
+  TEST_STRING_EQUAL(cards->contexts(), "1/1 1/1 1/1")
+
+  // The only device
+  const auto card = make_shared<FakeCards>(vector<FakeCards::Card>{{140, 139, false, true}});
+  Devices device(card, 1);
+  DeviceClaim nothing(device);
+  TEST_STRING_EQUAL(searchParts(nothing, false, 2), "CPU | CPU ")
+  TEST_EQUAL(device.allHang(), true)
+  {
+    const lock_guard<mutex> lock(card->mutex); // (the thread of the call goes on)
+    TEST_EQUAL(card->cards[0].asked, 1)
+  }
+  card->answer();
+
+  // A driver that does not even tell its devices: waited for once, and they are there when it answers
+  const auto silent = make_shared<FakeCards>(vector<FakeCards::Card>(2, {140, 139}));
+  silent->hangs_at_start = true;
+  Devices silent_devices(silent, 1);
+  DeviceClaim silent_claim(silent_devices);
+  TEST_STRING_EQUAL(searchParts(silent_claim, true, 2), "CPU | CPU ")
+  TEST_EQUAL(silent_devices.allHang(), true)
+  silent->answer();
+  for (int ms = 0; ms < 60000 && silent_devices.allHang(); ++ms) { this_thread::sleep_for(chrono::milliseconds(1)); }
+  TEST_STRING_EQUAL(searchParts(silent_claim, true, 1), "0 1 ")
+
+  // At the end of a program, for one of two contexts: waited for once, up to the time limit
+  const auto last = make_shared<FakeCards>(vector<FakeCards::Card>(2, {140, 139}));
+  Devices last_devices(last, 1);
+  DeviceClaim last_claim(last_devices);
+  TEST_STRING_EQUAL(searchParts(last_claim, true, 1), "0 1 ")
+  {
+    const lock_guard<mutex> lock(last->mutex);
+    last->cards[0].hangs = true;
+  }
+  last_devices.releaseAll();
+  last_devices.releaseAll();
+  TEST_STRING_EQUAL(last->contexts(), "1/0 1/1")
+  last->answer();
 }
 END_SECTION
 

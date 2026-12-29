@@ -14,6 +14,7 @@
 // off (MTLMathModeSafe), so that every float comparison is the one of the CPU. Built with ARC (-fobjc-arc).
 
 #include <unistd.h>
+#include "DeviceClaim.h"
 #include "DeviceLayouts.h"
 #include "DevicePlan.h"
 #include "FragmentCounter.h"
@@ -345,22 +346,27 @@ namespace OpenMS::Internal::GPU
     static constexpr size_t MOST_JOBS = 32 * size_t(CHUNK_JOBS), MOST_KEYS = size_t(1) << 27;
   };
 
-  int FragmentCounter::numDevices() { return metalDevice() != nil ? 1 : 0; }
+  namespace
+  {
+    /// One device, without a context
+    struct MetalDriver : DeviceDriver
+    {
+      std::vector<size_t> totalMemory() override { return std::vector<size_t>(metalDevice() != nil ? 1 : 0, 0); } // (not told: asking for the free memory costs nothing)
+      bool hasContext(int) override { return true; }
+      size_t freeMemory(const int device, size_t&) override { return FragmentCounter::freeMemory(device); }
+      void destroyContext(int) override {}
+    };
+  }
+
+  Devices& FragmentCounter::devices()
+  {
+    static Devices* const devices = new Devices(std::make_shared<MetalDriver>()); // (never destroyed: other threads may still use it at the end)
+    return *devices;
+  }
 
   bool FragmentCounter::countsOn(int) { return true; }
 
-  int FragmentCounter::chooseDevice(const size_t required, std::vector<size_t>& free, bool /*claim*/)
-  {
-    free.clear();
-    id<MTLDevice> device = metalDevice();
-    if (device == nil || driver_hangs > 0) return -1;
-    free.push_back(freeMemory(0));
-    return mostFree(free, required);
-  }
-
-  bool FragmentCounter::keepIfIdle(int /*device*/, size_t /*required*/) { return false; } // (there is one device)
-
-  size_t FragmentCounter::freeMemory(const int device)
+  size_t FragmentCounter::freeMemory(const int device, size_t*)
   {
     id<MTLDevice> d = metalDevice();
     if (device != 0 || d == nil || gpu_stuck) return 0;
@@ -368,12 +374,6 @@ namespace OpenMS::Internal::GPU
     const uint64_t limit = d.recommendedMaxWorkingSetSize, used = d.currentAllocatedSize;
     return limit > used ? size_t(limit - used) : 0;
   }
-
-  size_t FragmentCounter::totalMemory() { return 0; } // (chooseDevice() creates no context here: nothing to save)
-
-  void FragmentCounter::releaseDevices() {} // (no context to release on Metal)
-
-  bool FragmentCounter::releaseDevice(int /*device*/) { return false; }
 
   FragmentCounter::FragmentCounter(int device, const Fragment* fragments, size_t num_fragments, const float* bucket_min_mz,
                                    size_t num_buckets, size_t bucket_size, size_t num_peptides) :

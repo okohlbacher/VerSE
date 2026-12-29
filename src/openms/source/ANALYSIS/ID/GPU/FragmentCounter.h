@@ -23,6 +23,8 @@
 
 namespace OpenMS::Internal::GPU
 {
+  class Devices; // DeviceClaim.h
+
   /// Layout of FragmentIndex::Fragment
   struct Fragment
   {
@@ -81,51 +83,17 @@ namespace OpenMS::Internal::GPU
     void count(const std::vector<Query>& queries, const std::vector<MzWindow>& windows, uint32_t top_n, uint32_t min_count,
                std::vector<Candidate>& candidates, size_t failing = 0);
 
-    /// Number of GPU devices (0 without a driver)
-    static int numDevices();
-
-    /// The threads that wait in chooseDevice() although their caller has given them up (TIMEOUT_S): the driver does not answer, and another call
-    /// would wait as well. While there is one, chooseDevice() and the calls below that ask or release a device return at once, as without one.
-    static inline std::atomic<int> driver_hangs{0};
+    /// The devices of the backend, for the claims of the searches (DeviceClaim.h)
+    static Devices& devices();
 
     /// Whether @p device has the shared memory per block that the open search needs (NVIDIA: not Turing and older; asks for no context)
     static bool countsOn(int device);
 
-    /**
-      @brief The GPU device with the most free memory (the first of them) if it has @p required bytes, else -1
-
-      @p free receives the free memory in bytes of every device, by device number (empty without a device). Asking a device
-      creates a CUDA context on it, which holds some of its memory: a context created here is kept only on the device chosen
-      (for the counters, until releaseDevices()), the others are destroyed again. A call that only asks for the memory
-      (@p claim false, no counter follows) does not count as one that chose the device: releaseDevice() of the call that
-      chooses it then still destroys the context, and a call that chooses another device does.
-    */
-    static int chooseDevice(size_t required, std::vector<size_t>& free, bool claim = true);
-
-    /// The free memory in bytes of device @p device, which chooseDevice() chose before (0 if the device fails)
-    static OPENMS_GPU_FOR_TESTS size_t freeMemory(int device);
-
-    /// The largest total memory in bytes of the GPU devices. Unlike chooseDevice(), it creates no CUDA context (which
-    /// takes 0.15 to 1 s) and keeps none: a size decision that the free memory is checked for later asks this. 0 without
-    /// a device, if the driver does not tell, and on Metal (whose chooseDevice() costs nothing).
-    static size_t totalMemory();
-
-    /// Whether another device than the one chosen can search as well: it has @p required bytes, and nobody else uses it (nine
-    /// tenths of its memory are free). Its context is kept until releaseDevices() then, else destroyed again. It counts as
-    /// a call that chose the device: releaseDevice() gives the context up if the device does not search after all.
-    static bool keepIfIdle(int device, size_t required);
+    /// The free memory in bytes of device @p device (0 if it fails); makes its context. CUDA: @p total receives its total memory
+    static OPENMS_GPU_FOR_TESTS size_t freeMemory(int device, size_t* total = nullptr);
 
     /// Device memory for an index of this size, with some left for the queries
     static size_t requiredMemory(size_t num_fragments, size_t num_buckets, size_t num_peptides);
-
-    /// Destroys the CUDA contexts kept by chooseDevice(), after the last use of the devices (nothing without one, nor while
-    /// another thread is in chooseDevice() or freeMemory(), e.g. in a hung driver: the end of the process releases them then)
-    static void releaseDevices();
-
-    /// Destroys the CUDA context of device @p device if a single call of chooseDevice() or keepIfIdle() kept it and created
-    /// it, e.g. for a search that then stays on the CPU (true); one that more calls chose, or that was there before, stays.
-    /// No counter of the caller may be on the device any more.
-    static bool releaseDevice(int device);
 
   private:
     struct Impl;

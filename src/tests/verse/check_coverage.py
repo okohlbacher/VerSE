@@ -25,7 +25,7 @@ LEDGER = HERE / "coverage-ledger.tsv"
 SLACK = 0.5
 CORE = ("src/topp/VerSE.cpp", "src/openms/source/ANALYSIS/ID/VERSE", "src/openms/include/OpenMS/ANALYSIS/ID/VERSE",
         "src/openms/source/ANALYSIS/ID/FragmentIndex.cpp", "src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h",
-        *(f"src/openms/source/ANALYSIS/ID/GPU/{name}.h" for name in ("CandidateScorer", "DevicePlan", "FragmentCounter", "FragmentCounterCommon")))
+        *(f"src/openms/source/ANALYSIS/ID/GPU/{name}.h" for name in ("CandidateScorer", "DeviceClaim", "DevicePlan", "FragmentCounter", "FragmentCounterCommon")))
 REASONS = ("trivial", "other platform", "driver", "guard", "size", "to delete")
 MAX_REASONS = 15
 

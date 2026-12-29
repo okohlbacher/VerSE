@@ -42,6 +42,7 @@
 #include <functional>
 #include <future>
 #include <deque>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -343,15 +344,16 @@ namespace OpenMS
     // forwarded to FragmentIndex
     defaults_.setValue("gpu", "auto",
       "Find the candidates on the GPU, if VerSE was built with a GPU backend (CUDA: an NVIDIA GPU, the device with the most "
-      "free memory; if CUDA_VISIBLE_DEVICES is set, among those it names, in a closed search with the others of them that nobody "
+      "free memory; if CUDA_VISIBLE_DEVICES is set, among those it names, with the others of them that nobody "
       "else uses; Metal: the GPU of an Apple silicon Mac). The results are the same "
       "as on the CPU. 'auto': open searches, and closed searches with at least 3.5*10^8 fragments, or that divided by the number "
       "of files (at most 8), by an upper bound (length - 1 ions per ion series of every peptide); on the CPU if no device "
-      "has the memory (with a warning, unless there is no device at all), and after every device has failed. The device holds a fragment index of a closed search if its "
+      "has the memory (with a warning, unless there is no device at all), and after every device has failed, or the first one at the set-up of a closed search. The device holds a fragment index of a closed search if its "
       "memory does and the ions and the fragment tolerance suit one; the database is searched in parts where each part "
-      "then has one and the files pay for the builds (from three files on, up to 16 parts; with a calibration up to 8). Else it "
+      "then has one and the files pay for the builds (from three files on, or fewer with many spectra, up to 16 parts, 32 of a large metagenome; with a calibration up to 8). Else it "
       "generates the fragments of the candidates, and the CPU cores search spectra of several files as well, with a "
-      "fragment index of their own, once the time left is longer than its build and if the main memory holds it. "
+      "fragment index of their own, once the time left is longer than its build and if the main memory holds it; where other programs "
+      "fill an NVIDIA GPU of up to 24 GB, 48 or more cores with that memory do a non-specific search of ten or more files alone. "
       "'always': the device alone, for every closed search; an error if no device has the memory, there is none, or it fails. "
       "'off': never. The log names the plan of a search and its reason. Whether the GPU or the CPU builds "
       "the device's fragment index follows from the machine (CUDA: the GPU; Metal: the GPU up to 16 performance cores), "
@@ -870,7 +872,7 @@ namespace OpenMS
       "Split the protein database into chunks of at most this many proteins for fragment index "
       "building. 0 = automatic: the entire database at once if the available memory (and that of the GPU, "
       "if it searches) holds its index, else the fewest chunks that fit (whole on the CPU rather than in more than 8 for the GPU); for "
-      "several files also those whose fragment index the GPU holds, if it does not hold that of the entire database. The size is estimated from a sample "
+      "three or more files, or fewer with many spectra, also those whose fragment index the GPU holds, if it does not hold that of the entire database. The size is estimated from a sample "
       "of the database. In searches of files only (not of spectra in memory); not with chimeric:enabled, low_memory 'true' or rescore_reuse:mode 'joint' and 'static', "
       "which need the entire database at once. A number of at least the database size (with decoys) always "
       "loads it at once. Each chunk builds its own fragment index. Fragment-index searches merge candidates across chunks "
@@ -1673,6 +1675,7 @@ namespace OpenMS
     // map the hits to their proteins: from the index, or with PeptideIndexing (the same result)
     const ExitCodes mapping_exit = mapProteins_(protein_mapping, db, indexer_parameters, protein_ids, peptide_ids);
     protein_mapping = ProteinMapping_(); // released before the FDR
+    if (proteins_mapped_) { proteins_mapped_(); }
     if (mapping_exit != ExitCodes::EXECUTION_OK)
     {
       // (the hits returned with the error carry their fragment annotations, as before the deferral)
@@ -2048,7 +2051,9 @@ namespace OpenMS
     {
       without_gpu_.clear();
       low_memory_.clear();
+      gpus_.reset();
     });
+    gpus_ = FragmentIndex::claimGPUs();
     std::vector<std::shared_ptr<const CalibrationResult_>> results_given(in_spectra_locations.size());
     results_given_ = &results_given;
     const OnScopeExit reset_results_given([this]() { results_given_ = nullptr; });
@@ -2273,7 +2278,12 @@ namespace OpenMS
     const bool choose_parts = database_chunk_size_ == 0;
     if (choose_parts)
     {
-      database_chunk_size_ = chooseChunkSize_(fasta_db, strategy.generate, in_spectra_locations, take_first_spectra, index_memory,
+      std::vector<FASTAFile::FASTAEntry> targets; // without the decoys that buildDecoyAugmentedDB_() drops, if there are any
+      if (strategy.strip_existing)
+      {
+        std::copy_if(fasta_db.begin(), fasta_db.end(), std::back_inserter(targets), [&strategy](const FASTAFile::FASTAEntry& e) { return !strategy.strips(e.identifier); });
+      }
+      database_chunk_size_ = chooseChunkSize_(strategy.strip_existing ? targets : fasta_db, strategy.generate, in_spectra_locations, take_first_spectra, index_memory,
                                               parts_by_free_memory ? nullptr : &one_part_by_total, parts_reason);
     }
     bool use_chunked = false;
@@ -2285,6 +2295,7 @@ namespace OpenMS
 
     { // (what the search of the files needs goes with this block, before the PSMs of the files are pooled)
       SearchContext ctx;
+      ctx.fragment_index.shareGPUs(gpus_);
       ctx.fragment_index.replanIfGPULost();
       ctx.fragment_index.setNumFiles(in_spectra_files.size());
       bool ctx_built = false;
@@ -2317,6 +2328,7 @@ namespace OpenMS
         if (in_spectra_files.size() > 1 && !lowMemory_())
         {
           FragmentIndex index;
+          index.shareGPUs(gpus_);
           index.setParameters(fragmentIndexParameters_(false));
           index.setNumFiles(in_spectra_files.size());
           const VerSEResources::SearchSize part = index.estimateSize(ctx.db, 0, database_chunk_size_);
@@ -2330,7 +2342,7 @@ namespace OpenMS
       // size: computed per file); single-file searches compute them per search.
       if (protein_mapping_from_index_ && in_spectra_files.size() > 1)
       {
-        ctx.protein_mapping_cache = newProteinMappingCache_();
+        ctx.protein_mapping_cache = newProteinMappingCache_(peptide_min_size_);
       }
       // ions:by_activation: the shared index gets c and z+1 ions once a file has electron-activated
       // spectra, by rebuilding it. Only such spectra are matched against these ions (see
@@ -2678,12 +2690,18 @@ namespace OpenMS
         // (per_file holds all files' places, reserved above: the consumer's result stays where it is)
         // (with pool_rescoring_, a file that Percolator did not rescore on its own, or whose own model it rejected, may
         // still change: rescoreFilesTogether_())
-        if (file_result_consumer_ && (*results_given_)[i] == nullptr && !algo.reuse_defer_ && i + 1 < in_spectra_files.size()
+        const bool last = i + 1 == in_spectra_files.size();
+        if (file_result_consumer_ && (*results_given_)[i] == nullptr && !algo.reuse_defer_ && (!last || (hand_over && file_result_consumer_concurrent_))
             && mfres.per_file.back().exit_code == ExitCodes::EXECUTION_OK
             && (!pool_rescoring_ || !needsFallbackRescoring_(mfres.per_file.back().percolator)))
         {
           (*results_given_)[i] = std::make_shared<const CalibrationResult_>(algo.last_calibration_result_);
-          if (hand_over)
+          if (last) // here, next to the helpers: the caller would wait for the files before
+          {
+            try { file_result_consumer_(i, mfres.per_file.back()); }
+            catch (...) {} // (the consumer handles its errors)
+          }
+          else if (hand_over)
           {
             file_results.start(file_result_consumer_, i, mfres.per_file.back(), gpu_writer_threads, 4, file_result_consumer_concurrent_ ? 2 : 1);
           }
@@ -2714,7 +2732,8 @@ namespace OpenMS
       // Several files in flight: file i is post-processed while file i + 1 finishes its search (protein mapping),
       // file i + 2 scores its spectra and file i + 3 already starts: once i + 2 has the GPU (device_taken_), so that the
       // spectra of i + 3 are preprocessed while the GPU counts those of i + 2. Without that hand-over (CPU index, open
-      // search) at most three: file i + 2 starts after the scoring of i + 1 (index_kept_). The next file waits for
+      // search on one GPU) at most three: file i + 2 starts after the scoring of i + 1 (index_kept_). An open search on several
+      // GPUs, which search one file together, has it, but holds only two files more than GPUs. The next file waits for
       // front_done_ instead where it changes the index itself (a rebuild with c and z+1 ions) or releases it (the last
       // file). Once a search handed the GPU over, where the searches wait for the CPUs and the GPU idles: more files
       // in flight, and the last file starts as the others (late release: its search waits for the files before only
@@ -2910,7 +2929,11 @@ namespace OpenMS
         std::vector<Size> files;
         for (Size f = first; f < end; ++f) { if (reads_in_background(f)) { files.push_back(f); } }
         // (each read with a share of the threads; two at a time with a quarter together, as a single one)
-        const int share = std::clamp(static_cast<int>(threads_started / (limits.reads > 2 ? limits.reads : 8)), 1, 8);
+        int share = std::clamp(static_cast<int>(threads_started / (limits.reads > 2 ? limits.reads : 8)), 1, 8);
+        // (several devices search the first part faster than such reads bring the files: half of the threads together, fewer than
+        // the three searches with all threads that the limits count and a GPU search does not have)
+        if (parts_on_gpu && !limits.few_threads && FragmentIndex::numSearchGPUs() > 1) { share = std::max(share, static_cast<int>(threads_started / (2 * limits.reads))); }
+        OPENMS_LOG_DEBUG << "[VerSE] " << limits.reads << " files are read at a time, with " << share << " threads each." << std::endl;
         if (!files.empty()) { reads_ahead.emplace(std::move(files), in_spectra_locations, static_cast<int>(limits.reads), window, share, readOptions_()); }
       };
       // With a database in parts: the search of the files from @p first on against all parts but the last one, of as many as the
@@ -2920,6 +2943,11 @@ namespace OpenMS
       size_t peptides_aside = parts_peptides; // that the first files leave free for the peptides of the parts
       bool peptides_planned = false;          // peptides_aside is decided
       bool evidence_later = false;            // the files wait for the last part without their evidence spectra
+      Size at_a_time = 1;                     // files searched at a time against the other parts, planned with the first file
+      Size planned_in_flight = 1;             // (as well) files in flight in the last part, whatever memory is left then
+#ifdef __GLIBC__
+      Size trimmed = 0;                       // the files that had ended when their memory went back to the system in the last part
+#endif
       const auto search_parts = [&](const Size first)
       {
 #ifdef __GLIBC__
@@ -2943,13 +2971,11 @@ namespace OpenMS
           estimate_spectra(first_file);
           const Size fit = VerSEResources::filesInMemory(largest_spectra, index_memory); // (0: unknown)
           limits = VerSEResources::filesInFlight(fit > 0 ? std::min(fit, in_spectra_files.size()) : in_spectra_files.size(), threads_started, startable);
+          planned_in_flight = limits.most;
           // (the searches wait for the first index: meanwhile the files are read, as many as take an eighth of the memory)
           if (overlap_in_parts && limits.reads > 1) { start_reads(1, in_spectra_files.size(), std::max(limits.read_ahead, fit / 4)); }
-        }
-        // Each with a third of the threads (where the CPU searches: DatabaseParts_::eachFile_())
-        const Size at_a_time = overlap_in_parts ? std::min(limits.most, parts_on_gpu ? std::max<Size>(3, limits.most / 2) : 3) : 1;
-        if (first == 0)
-        {
+          // Each with a third of the threads (where the CPU searches: DatabaseParts_::eachFile_())
+          if (overlap_in_parts) { at_a_time = std::min(limits.most, parts_on_gpu ? std::max<Size>(3, limits.most / 2) : 3); }
           memory_of_parts = VerSEResources::availableMemory();
           memory_to_leave = VerSEResources::reserve(memory_of_parts) + (limits.reads + at_a_time) * largest_spectra;
           parts->keepPeptides(VerSEResources::reserve(memory_of_parts), 0);
@@ -3014,6 +3040,10 @@ namespace OpenMS
           while (!in_flight.empty()) { finish_oldest(); } // (they use the index and hold their spectra)
 #endif
           parts_end = search_parts(i);
+          // These files stay in memory until the last part is searched: the threads limit how many of them are in flight, and the memory
+          // that each takes on top then (last_part_fits()). (limits.ahead stays: until one has the GPU, no more than three are.)
+          limits.most = std::min(parts_end - i, std::max(planned_in_flight, VerSEResources::filesInFlight(std::numeric_limits<Size>::max(), threads_started, startable).most));
+          if (overlap_files) { OPENMS_LOG_DEBUG << "[VerSE] The last part of the database: " << parts_end - i << " files, up to " << limits.most << " in flight." << std::endl; }
         }
 
         // One progress step per input file, identified by its label, so that a progress display can tell which file
@@ -3042,7 +3072,15 @@ namespace OpenMS
         }
 #ifdef _OPENMP
         // before this file's spectra are taken and the next read starts, so that no more files are in memory than fit
-        while (!in_flight.empty() && in_flight.size() >= (hand_over || index_build.joinable() ? limits.most : std::min<Size>(3, limits.most))) { finish_oldest(); }
+        Size most_in_flight = hand_over || index_build.joinable() ? limits.most : std::min<Size>(3, limits.most);
+        // (three are always allowed: a search that holds no more, such as one with low_memory, does not ask the driver)
+        if (in_flight.size() >= 3 && isOpenSearchMode_() && param_.getValue("gpu") != "off" && FragmentIndex::numSearchGPUs() > 1)
+        {
+          // (before the first file has them: as many as it may get)
+          const int gpus = hand_over ? ctx.fragment_index.openSearchGPUs() : FragmentIndex::numSearchGPUs();
+          most_in_flight = std::min<Size>(most_in_flight, 2 + std::max(1, gpus));
+        }
+        while (!in_flight.empty() && in_flight.size() >= most_in_flight) { finish_oldest(); }
         // The results of all files stay in memory: where less is left than the reserve of the start and what this file takes, fewer
         // files are in flight and read ahead (two at least: the memory of a file that ended is not always counted as available)
         if (i > 0 && overlap_files && !parts && !index_build.joinable())
@@ -3055,6 +3093,32 @@ namespace OpenMS
           const bool fewer = low();
           while (in_flight.size() > 2 && low()) { finish_oldest(); }
           if (reads_ahead) { reads_ahead->setWindow(fewer ? std::min<Size>(limits.read_ahead, 1) : limits.read_ahead); }
+        }
+        // Whether the memory left now holds what this file and those up to @p to take in flight, next to the files in flight, with twice the
+        // reserve to spare. Counted is as much again as the spectra of a file that still has to make its evidence spectra and peak lists
+        // (from the peaks of ten ocean runs with one, three and five files in flight: 0.9 to 1.1 times), later half of it
+        const auto last_part_fits = [&](const Size to)
+        {
+          size_t needed = 2 * VerSEResources::reserve(memory_of_parts);
+          for (const auto& f : in_flight) { needed += spectra_bytes[f->i] / (evidence_later && !f->reached_point ? 1 : 2); }
+          for (Size f = i; f <= to; ++f) { needed += spectra_bytes[f] / (evidence_later ? 1 : 2); }
+          const size_t memory = VerSEResources::availableMemory(); // (0: unknown)
+          return memory > 0 && memory >= needed;
+        };
+        // More files than planned only as far as they fit, asked again for each
+        while (parts && in_flight.size() >= planned_in_flight && !last_part_fits(i))
+        {
+#ifdef __GLIBC__
+          // (the memory of files that have ended is free in this process, but does not count as available until it goes back to the system)
+          if (const Size ended = i - in_flight.size(); std::exchange(trimmed, ended) != ended)
+          {
+            malloc_trim(0);
+            continue;
+          }
+#endif
+          OPENMS_LOG_DEBUG << "[VerSE] File " << i + 1 << " waits for memory: " << gibibytes(VerSEResources::availableMemory()) << " are left next to "
+                           << in_flight.size() << " files in flight." << std::endl;
+          finish_oldest();
         }
 #endif
 
@@ -3170,15 +3234,26 @@ namespace OpenMS
           const bool small_teams = limits.few_threads || ((reads_ahead || parts) && i + 3 < in_spectra_files.size());
 #endif
           const bool cpu_index = !index_build.joinable() && !ctx.fragment_index.searchesOnGPU(); // (also after the GPU was given up)
-          const bool constant_team = small_teams && !cpu_index && (index_build.joinable() || ctx.fragment_index.isWithoutFragments());
+          const bool constant_team = small_teams && !cpu_index
+                                     && (index_build.joinable() || ctx.fragment_index.isWithoutFragments() || ctx.fragment_index.openSearchGPUs() > 1);
           const int team = constant_team ? std::max(1, search_threads / 3) : 0; // (half of them is as fast, but takes more threads)
           job->algo->constant_team_ = team > 0;
-          const int gpu_threads = team > 0 ? team : search_threads, post_threads = team > 0 ? team : back_threads;
+          // In the last part of the database the first file has the GPU to itself: all others are read and prepared, their
+          // post-processing waits for its result, and next to three of them its search takes four times as long. Until its proteins
+          // are mapped it has all threads, too: the others only search on the GPU meanwhile. (Its team gets smaller once, then.)
+          const bool first_alone = parts && i == 0, all_threads = first_alone && !limits.few_threads;
+          const int gpu_threads = team > 0 && !all_threads ? team : search_threads, post_threads = team > 0 ? team : back_threads;
           const bool starts_early = !last || late_release; // starts once the file before has the GPU or has scored its spectra
           if (starts_early)
           {
             // (device_taken_ also gives a file that waited for the GPU its threads back, see below)
-            j->algo->device_taken_ = [j, gpu_threads, &hand_over]() { setThreadsOfHelper(gpu_threads); j->on_device = true; hand_over = true; InFlight::set(j->kept); };
+            j->algo->device_taken_ = [j, gpu_threads, first_alone, &hand_over]()
+            {
+              setThreadsOfHelper(gpu_threads);
+              j->on_device = true;
+              hand_over = true;
+              if (!first_alone) { InFlight::set(j->kept); }
+            };
             j->algo->index_kept_ = [j]() { j->on_device = false; InFlight::set(j->kept); };
           }
           if (last)
@@ -3201,14 +3276,16 @@ namespace OpenMS
                                    ? std::any_of(in_flight.begin(), in_flight.end(), [](const std::unique_ptr<InFlight>& f)
                                        { return f->on_device || f->kept_done.wait_for(std::chrono::seconds(0)) != std::future_status::ready; })
                                    : !in_flight.empty() && in_flight.back()->on_device;
-          const int start_threads = team > 0 ? team : starts_early && before_busy ? std::max(1, search_threads / 3) : search_threads;
+          const int start_threads = team > 0 && !all_threads ? team : starts_early && before_busy ? std::max(1, search_threads / 3) : search_threads;
           // the post-processing waits for the first file's result (order.taken), the rescoring for that of the file before:
           // its core for the core of the file before to have entered (order.entered), the write-back for its write-back
           // (order.applied)
-          const bool alone = last || limits.most == 1; // no search runs next to the post-processing: it keeps the threads
-          j->algo->front_done_ = [j, alone, post_threads, &order, &open_check]()
+          // no search runs next to the post-processing: it keeps the threads
+          const bool alone = last || limits.most == 1 || (parts && planned_in_flight == 1 && (i + 1 == parts_end || !last_part_fits(i + 1)));
+          j->algo->front_done_ = [j, alone, all_threads, post_threads, &hand_over, &order, &open_check]()
           {
-            if (!alone) { setThreadsOfHelper(post_threads); }
+            // (all_threads, on the CPU: the next file searches with all threads)
+            if (!alone && !(all_threads && hand_over)) { setThreadsOfHelper(post_threads); }
             j->reached_point = true;
             InFlight::set(j->kept);
             InFlight::set(j->front);
@@ -3220,6 +3297,14 @@ namespace OpenMS
             }
             if (j->i > 0) { open_check(*j); }
           };
+          if (all_threads && !alone)
+          {
+            j->algo->proteins_mapped_ = [post_threads]()
+            {
+              OPENMS_LOG_DEBUG << "[VerSE] The proteins of the first file are mapped, with " << omp_get_max_threads() << " threads." << std::endl;
+              setThreadsOfHelper(post_threads);
+            };
+          }
           if (serial_rescoring)
           {
             j->algo->post_core_threads_ = team > 0 ? 0 : core_threads;
@@ -3305,7 +3390,7 @@ namespace OpenMS
           // ctx.release_fragment_index_after_scoring for it, which a search reads at its start (before kept); a file before
           // that had not read it yet would release the index after its own scoring, under the protein mapping of the
           // others. So all files in flight pass kept first, as with one ahead (where only this one can be pending).
-          const Size ahead = i + 2 < in_spectra_files.size() ? files_ahead : 1;
+          const Size ahead = i + 2 < in_spectra_files.size() && !first_alone ? files_ahead : 1;
           // Any of them, not the oldest one: it may be the last to get the GPU. Meanwhile the files that end are finished: the
           // post-processing of all others waits for the result of the first file to be taken.
           while (true)

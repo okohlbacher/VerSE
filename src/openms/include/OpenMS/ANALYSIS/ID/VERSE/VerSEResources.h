@@ -163,15 +163,46 @@ namespace OpenMS
       size_t fragments = 0; ///< their fragments
       size_t residues = 0;
       double candidates = 0.0; ///< the peptidoforms in the precursor windows of the spectra given (one in n windows counts n times); 0 without
+      size_t repeats = 0;   ///< further peptidoforms that a build generates, and removes after it has asked for the memory of a device
     };
+
+    /// How the peptidoforms of a search spread over the proteins (FragmentIndex::estimateSize(): those of its sample)
+    struct ProteinShares
+    {
+      std::vector<size_t> holders; ///< [m]: the peptidoforms whose sequence m proteins hold (all in [1] without peptide:deduplicate)
+      size_t most = 0;             ///< the peptidoforms of one protein, at most
+      size_t squares = 0;          ///< the sum of the squares of the numbers of all proteins
+      size_t collapsed = 0;        ///< the peptidoforms whose repeats a build does not generate (SearchSize::repeats has those of the others)
+    };
+
+    /**
+      @brief The size of the largest of @p n parts of a database whose proteins are in a random order
+
+      A peptide that m proteins hold is in n (1 - (1 - 1/n)^m) of the parts, so that each has more than the n-th part of the @p whole: 1.37 times
+      for five parts of an ocean metagenome (38.8 million proteins), 4.4 times for 16 of the human proteins with all isoforms (tryptic). Above that
+      mean, the largest part has the protein with the most peptidoforms, and a standard deviation of what random proteins have. Of the largest of 2 to 16
+      real parts (75 databases and digests, 301 to 1 million proteins), 3 % at most were missing, and 5.5 % with 1,000 proteins; databaseParts()
+      adds 5 %. Of 24 and 32 parts of three databases (20,416 to 572,130 proteins), 2.3 % at most were missing. More can be missing with more parts, or a few
+      hundred long proteins among many short ones (made up: up to 31 %).
+    */
+    static SearchSize largestPart(const SearchSize& whole, const ProteinShares& shares, Size n);
 
     /// With more parts than this for the GPU, the whole database is searched on the CPU if the main memory holds its index
     /// (the parts as counted without the fragment index of a device that shares the memory: with it they may be more)
     static constexpr Size GPU_MAX_PARTS = 8;
 
-    /// The most parts that a device with memory of its own is given so that it holds the fragment index of each. (Whether that
-    /// pays, by the number of files: VerSEAlgorithm::chooseChunkSize_())
-    static constexpr Size GPU_MAX_INDEXED_PARTS = 16;
+    /// The most parts of a database with so many @p residues (decoys included) that a device is given so that it holds the fragment index of each,
+    /// where they pay (indexedPartsPay()). An open search has no such index, and a calibrated one takes at most GPU_MAX_PARTS for its sake
+    /// (VerSEAlgorithm::chooseChunkSize_()). Where a GPU shares the memory of the host and that holds its index, GPU_INDEX_GAIN limits them.
+    ///
+    /// 32 for a large metagenome on a device with memory of its own: an A30 needs 24 for 38.8 million proteins of the ocean (13 billion residues). In a
+    /// simulation, one Astral file takes 186 s so, and 853 s in the 4 parts whose peptides the A30 holds. The human proteins (23 million residues) need
+    /// that many only with many modifications or without an enzyme, on a small GPU. The simulation gives them 0.3 to 1.3 times the time of the
+    /// parts without an index, by what a spectrum is assumed to take there; no search has measured it, so that 16 stay their limit.
+    static constexpr Size gpuMaxIndexedParts(const size_t residues, const Platform& platform = HERE)
+    {
+      return !platform.gpu_shares_memory && residues >= (size_t(1) << 30) ? 32 : 16;
+    }
 
     /**
       @name When the whole database is searched in another way instead of in parts (VerSEAlgorithm::chooseChunkSize_())
@@ -191,11 +222,35 @@ namespace OpenMS
     static bool lowMemoryPays(const SearchSize& size, bool calibrated);
     static constexpr double LOW_MEMORY_CANDIDATES = 2.0;
     static constexpr double LOW_MEMORY_CANDIDATES_CALIBRATED = 3.5; // (MSVC: a declaration of its own in an exported class)
+
+    /// Without enzyme specificity: whether @p cores cores with the fragment index of the whole database are faster than a GPU with memory of its
+    /// own that searches it in parts, the largest of them @p part: where other programs leave less than half of the GPU's @p total memory, and the
+    /// @p free one does not hold the fragment index of each part. The numbers of cores and files that this takes, and the total memory up to which a
+    /// GPU counts as slow enough, are those of the measurements in VerSEAlgorithm::chooseChunkSize_(): an A30 has 24 GiB, an A100 is 1.6 times as fast.
+    static bool coresPay(const SearchSize& part, size_t free, size_t total, Size cores, Size files, const Platform& platform = HERE);
+    static constexpr Size CORES_FIRST = 48;
+    static constexpr Size CORES_FIRST_FILES = 10;
+    static constexpr size_t CORES_FIRST_GPU = size_t(24) << 30;
+
+    /// Whether more parts than the memory asks for, so that the GPU holds the fragment index of each, are faster than fewer without one, where
+    /// @p builds indices are made for them (a calibration takes each part but one twice): from three files and a third as many files as builds on.
+    ///
+    /// Such parts are several times as fast as a GPU without an index (90 HLA files: A30, 64 cores, 3 parts 41 s, the whole database 263 s; RTX
+    /// 5070, 12 cores, 8 parts 187 s, the whole 356 s), but few spectra do not pay for the builds (RTX 5070, ten files: 8 parts 30 s, the whole 51 s;
+    /// with a calibration, 15 builds, 46 and 55 s). Measured with the peptides generated in each build: where they are kept (peptidesKept()), a second one costs less.
+    ///
+    /// Those files have about 50,000 MS2 spectra each. A larger one (up to 740,000) counts as several: one for each 50,000 of @p spectra, those of all
+    /// files (0: unknown).
+    static bool indexedPartsPay(Size files, Size spectra, Size builds);
+
+    /// At most as many MS2 spectra as in @p bytes of spectraBound(), whatever the format of the files (measured: 43 to 180 kB each)
+    static constexpr Size mostSpectra(const size_t bytes) { return bytes >> 15; }
     //@}
 
     /// Main memory of the index of a search: measured as 48 bytes per peptide and 8 per fragment, and up to half a byte per
     /// fragment for the bucket directories of the query; with the closed search on the GPU, which leaves the fragments out,
-    /// 22 to 39 bytes per peptide (Metal: and the 16 of the device's copy)
+    /// 22 to 39 bytes per peptide (Metal: and the 16 of the device's copy). The peptides are those generated, with their repeats:
+    /// with 1 to 12.6 times as many as distinct ones, 35 to 66 bytes for each of them on a Mac (without fragments).
     static size_t indexMemory(const SearchSize& size, bool without_fragments, const Platform& platform = HERE);
 
     /// Memory of the fragment index on the device of a closed search on the GPU: 4 bytes per fragment and 16 per peptide for
@@ -210,9 +265,9 @@ namespace OpenMS
     /**
       @brief The fewest parts of a database whose indices fit, one at a time, into the memory
 
-      @param[in] largest_part The size of the search of the largest of n parts (n = 1: of the whole database), estimated: 10 % are added to that
-                 of a part, n % if they are 11 to 50 parts, 50 % if they are more (but 10 % of 256, the most). A part can be larger than the n-th part of the whole, as proteins of
-                 different parts share peptides. Called only for an n that fits if they do not.
+      @param[in] largest_part The size of the search of the largest of n parts (n = 1: of the whole database), estimated: 5 % are added to that of a
+                 part. It can be larger than the n-th part of the whole, as proteins of different parts share peptides. Called only for an n
+                 that fits if they do not: if a part holds an even share and 10 % more, n % for 11 to 50 parts, 50 % for more.
       @param[in] memory_whole Main memory left for the index of the whole database
       @param[in] memory_parts The same for a part (less with several files: the spectra of all of them, which are searched in groups if they do not fit)
       @param[in] without_fragments Whether the search on the GPU leaves the fragments out (a closed search)
@@ -222,15 +277,15 @@ namespace OpenMS
                  a fragment index: the database stays whole if the main memory holds, next to its index, its fragment index on
                  the device (deviceIndexMemory()). Else the parts are such that it holds these of a part and leaves the memory
                  free that the index does (GPU_INDEX_KEEP_FREE) and @p reserve. They are at most GPU_INDEX_GAIN times the parts
-                 without the index on the device, and that many if no fewer fit: the device builds its index by the memory of
-                 the machine, also where less is available.
+                 without the index on the device, and the most of these that the GPU still searches if no fewer fit: the device
+                 builds its index by the memory of the machine, also where less is available.
       @param[in] reserve Memory that several parts with the index of such a device leave unused (a search in parts keeps more
                  next to its index than one of the whole database)
       @param[in] fits_gpu_index If set: whether the GPU holds the fragment index of a search of this size next to its peptides. The
-                 parts are then the fewest with such an index, if they are at most GPU_MAX_INDEXED_PARTS (or, with
+                 parts are then the fewest with such an index, if they are at most gpuMaxIndexedParts() (or, with
                  @p gpu_index_in_memory, GPU_INDEX_GAIN times those without it).
       @param[in] platform The platform that searches
-      @return 1: the whole database at once; 0: no number of parts up to 256 fits
+      @return 1: the whole database at once; 0: no number of parts up to 256 fits (256 parts are taken if an even share and 10 % more fits)
     */
     static Size databaseParts(const std::function<SearchSize(Size)>& largest_part, size_t memory_whole, size_t memory_parts, bool without_fragments,
                               const std::function<bool(const SearchSize&)>& fits_gpu, bool gpu_only = false, bool gpu_index_in_memory = false,

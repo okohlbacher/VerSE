@@ -1051,7 +1051,7 @@ class OPENMS_DLLAPI VerSEAlgorithm :
      * @brief Lets the multi-file searchWithModificationAnalysis() overloads hand each file's result to @p consumer as
      * soon as it is final, e.g. to write it while the next file is searched.
      *
-     * Called for every file but the last whose search succeeded, right after its search (with a database in parts, of
+     * Called for every file whose search succeeded, but the last one (see @p concurrent), right after its search (with a database in parts, of
      * which the last one is searched then: right after its post-processing), unless the search changes
      * the results of the files later: the rescoring is deferred (rescore_reuse 'joint' or 'static', for the files of
      * the training), or Percolator could not rescore the file on its own or rejected the model learned on it (with 'rescore',
@@ -1067,7 +1067,8 @@ class OPENMS_DLLAPI VerSEAlgorithm :
      * the consumer are ignored: it handles its errors itself. An empty function (default) turns this off. On a GPU (once
      * a search handed the device over) up to four results wait for the consumer, which gets a twelfth of the searching
      * thread's threads (2 to 4) on top of them. @p concurrent: the consumer may then run for two files at once, on two
-     * helper threads (it must keep the files apart, e.g. write each to a file of its own, and not need them in order).
+     * helper threads (it must keep the files apart, e.g. write each to a file of its own, and not need them in order), and,
+     * once a search handed a GPU over, gets the last file as well, on the searching thread next to them.
      */
     void setFileResultConsumer(FileResultConsumer consumer, const bool concurrent = false)
     {
@@ -1395,6 +1396,7 @@ class OPENMS_DLLAPI VerSEAlgorithm :
       bool is_prefix{true};       ///< position of decoy_string
       std::string strip_string;   ///< marker of pre-existing decoys to strip
       bool strip_is_prefix{true}; ///< position of strip_string
+      bool strips(const std::string& accession) const; ///< whether the entry with this accession is a decoy to drop (strip_existing)
     };
 
     /**
@@ -1539,8 +1541,11 @@ class OPENMS_DLLAPI VerSEAlgorithm :
         bool parts_by_free_memory) const;
 
     /// The plan of searchWithModificationAnalysis_(), for fragmentIndexParameters_() and the log: why the index is built and searched as
-    /// with 'gpu' 'off' (the GPU is lost), and why as with 'low_memory' 'true', which is 'auto' (chooseChunkSize_()). Empty: not so.
+    /// with 'gpu' 'off' (the GPU is lost, or the cores are faster), and why as with 'low_memory' 'true', which is 'auto' (chooseChunkSize_()). Empty: not so.
     mutable std::string without_gpu_, low_memory_;
+
+    /// FragmentIndex::claimGPUs() for all plans, indexes and parts of a searchWithModificationAnalysis_()
+    mutable std::shared_ptr<Internal::GPU::DeviceClaim> gpus_;
 
     /// Whether the index holds peptide masses in place of fragments (if the search has no enzyme specificity)
     bool lowMemory_() const { return param_.getValue("low_memory") == "true" || !low_memory_.empty(); }
@@ -1637,7 +1642,8 @@ class OPENMS_DLLAPI VerSEAlgorithm :
      * (chimeric:enabled, low_memory, rescore_reuse:mode joint and static).
      *
      * That decides by the memory. Where the parts would take longer than another search of the whole database, that one is planned instead
-     * (0): without a GPU one with a peptide-mass index (low_memory_), if few spectra are searched. 'gpu' 'always' and a low_memory of the user stay.
+     * (0): without a GPU one with a peptide-mass index (low_memory_), if few spectra are searched; beside a small GPU that other programs fill
+     * one on the CPU (without_gpu_), if that has many cores and there are many files. 'gpu' 'always' and a low_memory of the user stay.
      *
      * @param[in] db The database without the decoys to be generated
      * @param[in] generate_decoys Whether a decoy is generated for each protein
@@ -2210,6 +2216,8 @@ class OPENMS_DLLAPI VerSEAlgorithm :
     mutable std::shared_ptr<void> released_hits_;
     /// Called by search() where it no longer needs the fragment index (the multi-file search starts the next file then)
     mutable std::function<void()> front_done_;
+    /// Multi-file search: called by search() once the proteins of the hits are mapped
+    mutable std::function<void()> proteins_mapped_;
     /// Called by search(spectra, ctx, ...) after the preprocessing, before anything of the context is used: waits until it is built
     /// (the multi-file search starts the first files next to the build of the index)
     std::function<void()> context_ready_;
@@ -2478,8 +2486,9 @@ class OPENMS_DLLAPI VerSEAlgorithm :
                               const std::vector<FASTAFile::FASTAEntry>& db, const Param& indexer_parameters,
                               SearchContext::ProteinMappingCache* cache);
 
-    /// An empty SearchContext::protein_mapping_cache (filled by the searches that use it)
-    static std::shared_ptr<SearchContext::ProteinMappingCache> newProteinMappingCache_();
+    /// An empty SearchContext::protein_mapping_cache (filled by the searches that use it) for sequences of at least @p min_length
+    /// residues (peptide:min_size)
+    static std::shared_ptr<SearchContext::ProteinMappingCache> newProteinMappingCache_(Size min_length = 1);
 
     /// What @p cache holds and how many searches used it, for the log; empty if none did
     static std::string proteinMappingCacheSummary_(SearchContext::ProteinMappingCache& cache);

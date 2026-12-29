@@ -486,6 +486,11 @@ namespace OpenMS
            && enzyme_ != EnzymaticDigestion::UnspecificCleavage && enzyme_ != EnzymaticDigestion::NoCleavage;
   }
 
+  bool VerSEAlgorithm::DecoyStrategy_::strips(const std::string& accession) const
+  {
+    return strip_existing && (strip_is_prefix ? StringUtils::hasPrefix(accession, strip_string) : StringUtils::hasSuffix(accession, strip_string));
+  }
+
   VerSEAlgorithm::DecoyStrategy_
   VerSEAlgorithm::resolveDecoyStrategy_(const std::vector<FASTAFile::FASTAEntry>& db) const
   {
@@ -752,12 +757,6 @@ namespace OpenMS
     //    An entry left without residues has nothing to search, and decoy generation needs
     //    residues: drop it. Lowercase residues are read as uppercase ones, as the FASTA format
     //    defines them (NCBI); they are neither indexed nor reversed otherwise.
-    const auto existing_decoy = [&strategy](const FASTAFile::FASTAEntry& e)
-    {
-      return strategy.strip_existing &&
-        (strategy.strip_is_prefix ? StringUtils::hasPrefix(e.identifier, strategy.strip_string)
-                                  : StringUtils::hasSuffix(e.identifier, strategy.strip_string));
-    };
     // (this reads every residue: in parallel, 10-20 ms on one thread for a human target-decoy database)
     Size lowercase_entries = 0, dropped = 0;
     std::vector<char> keep(db.size(), 0);
@@ -766,7 +765,7 @@ namespace OpenMS
     {
       const std::string& identifier = db[i].identifier;
       std::string& sequence = db[i].sequence;
-      if (!existing_decoy(db[i]))
+      if (!strategy.strips(identifier))
       {
         if (std::any_of(sequence.begin(), sequence.end(), [](char c) { return c >= 'a' && c <= 'z'; }))
         {
@@ -1001,18 +1000,29 @@ namespace OpenMS
     StopWatch watch;
     watch.start();
     FragmentIndex index;
+    index.shareGPUs(gpus_);
     index.setParameters(fragmentIndexParameters_(false));
     index.setNumFiles(files.size());
     // The size of the largest of n parts. For a single file, more than its index holds (restrictIndexToSpectra_()).
-    // Generated decoys are shuffled with their targets (buildDecoyAugmentedDB_()): an even share, to which databaseParts() adds
-    // what the largest part may have above it.
+    // Generated decoys are shuffled with their targets (buildDecoyAugmentedDB_()), so that the estimate of the whole tells it: with an even
+    // share of the peptides, a GPU of 80 GB did not hold the fragment index of a part of an ocean metagenome, whose parts share many.
     const Size proteins = generate_decoys ? 2 * db.size() : db.size();
-    VerSEResources::SearchSize size = index.estimateSize(db, 0, db.size());
-    if (generate_decoys) { size = {2 * size.peptides, 2 * size.fragments, 2 * size.residues}; }
+    VerSEResources::ProteinShares shares;
+    VerSEResources::SearchSize size = index.estimateSize(db, 0, db.size(), nullptr, generate_decoys ? &shares : nullptr);
+    if (generate_decoys)
+    { // (as many again, of as many proteins)
+      size = {2 * size.peptides, 2 * size.fragments, 2 * size.residues, 0.0, 2 * size.repeats};
+      for (size_t& peptides : shares.holders) { peptides *= 2; }
+      shares.squares *= 2;
+      shares.collapsed *= 2;
+    }
+    // The index of the whole database for a single file is built without the peptides that no spectrum reaches; that of a part is not
+    VerSEResources::SearchSize whole = size;
     std::map<Size, VerSEResources::SearchSize> known; // by n
     const auto largest_part = [&](const Size n)
     {
-      if (n == 1 || generate_decoys) { return VerSEResources::SearchSize{size.peptides / n, size.fragments / n, size.residues / n}; }
+      if (n == 1) { return whole; }
+      if (generate_decoys) { return VerSEResources::largestPart(size, shares, n); }
       const auto [most, is_new] = known.try_emplace(n);
       const Size length = (proteins + n - 1) / n;
       for (Size first = 0; is_new && first < proteins; first += length)
@@ -1021,6 +1031,7 @@ namespace OpenMS
         most->second.peptides = std::max(most->second.peptides, part.peptides);
         most->second.fragments = std::max(most->second.fragments, part.fragments);
         most->second.residues = std::max(most->second.residues, part.residues);
+        most->second.repeats = std::max(most->second.repeats, part.repeats);
       }
       return most->second;
     };
@@ -1030,20 +1041,35 @@ namespace OpenMS
     const size_t available = VerSEResources::availableMemory(), reserve = VerSEResources::reserve(available);
     // An unknown memory is no limit
     const auto left = [available](const size_t spectra) { return available == 0 ? std::numeric_limits<size_t>::max() : available - std::min(available, spectra); };
-    // Parts that are smaller than the memory asks for, so that the GPU holds the fragment index of each, are several times as
-    // fast as a GPU without one (90 HLA files: A30, 64 cores, 3 parts 41 s, the whole database 263 s; RTX 5070, 12 cores, 8 parts
-    // 187 s, the whole 356 s). Each part costs the build of its index, once more for a calibration (DatabaseParts_): they pay from
-    // a third as many files as builds on (RTX 5070, ten files: 8 parts 30 s, the whole 51 s; with a calibration, 15 builds, 46 and
-    // 55 s), Metal without a calibration: always, as before. And not where the calibration, and so the result, would depend on the parts.
-    // (Measured with the peptides generated in each build: where they are kept, VerSEResources::peptidesKept(), a second one costs less.)
+    const PeakMap* first = nullptr; // the spectra of the first file, once they are read for the plan
+    const auto read_first = [&]() -> const PeakMap&
+    {
+      if (first == nullptr) { first = &first_spectra(); }
+      return *first;
+    };
+    // Parts that are smaller than the memory asks for, so that the GPU holds the fragment index of each: with enough spectra
+    // (VerSEResources::indexedPartsPay()), Metal without a calibration always. And not where the calibration, and so the result, would
+    // depend on the parts. The first file is read to count its spectra (those of the others follow from the sizes) only for a database
+    // that would be split (n > 1), where the number of files does not decide and their sizes allow enough. Metal indexes the whole
+    // database as well, with the CPU, so few files gain nothing there, however large they are.
     const auto pays = [&](const Size n)
     {
       if (n > 1 && calibration_enabled_ && calibratesOnSample_(n)) { return false; }
       if (VerSEResources::GPU_SHARES_MEMORY && !calibration_enabled_) { return true; }
-      return files.size() > 2 && 3 * files.size() >= (calibration_enabled_ ? 2 * n - 1 : n);
+      const auto with = [&](const Size spectra) { return VerSEResources::indexedPartsPay(files.size(), spectra, calibration_enabled_ ? 2 * n - 1 : n); };
+      const Size most = VerSEResources::GPU_SHARES_MEMORY ? 0 : VerSEResources::mostSpectra(all);
+      if (n == 1 || with(0) || !with(most)) { return with(most); }
+      const std::vector<size_t> bytes = VerSEResources::estimateSpectra(files, read_first());
+      return with(Size(double(first->size()) * double(std::accumulate(bytes.begin(), bytes.end(), size_t(0))) / double(std::max<size_t>(1, bytes[0]))));
     };
     // Next to the index of a part, the spectra of all files if they leave half of the memory, else those of a group of files: at least two
     const size_t memory_whole = std::max(left(std::min(all, 2 * largest)), available / 4);
+    // (the build of the whole database generates the repeats as well, before it leaves out what no spectrum reaches: 36 bytes for each peptide)
+    if (files.size() == 1 && restrictIndexToSpectra_() && size.peptides + size.repeats < std::numeric_limits<uint32_t>::max()
+        && 36 * (size.peptides + size.repeats) <= memory_whole)
+    {
+      whole.repeats = 0;
+    }
     bool on_gpu = false; // the search of the parts
     const auto parts_for = [&](const bool for_index, size_t* const by_total, bool* const searches)
     {
@@ -1061,11 +1087,26 @@ namespace OpenMS
                      << " fragments, " << (all >> 20) << " MiB of spectra; " << (available >> 20) << " MiB available: " << parts << " part(s) of up to "
                      << (parts > 1 ? largest_part(parts).peptides : size.peptides) << " peptides." << std::endl;
     if (parts == 1) { return 0; }
+    if (!on_gpu) { index.giveBackGPUs(); } // (that the plan asked)
 
-    // A GPU that holds the fragment index of no part searches them also beside many cores that hold the index of the whole database. These can
-    // be faster (A30 with 5 GB of free memory, 64 cores, 90 files: HLA class II 286 and 120 s, HLA class I with phosphorylations 164 and 110 s) or
-    // slower (3.5 GB, 36 tryptic files with phosphorylations, with a calibration: 69 and 85 s), and the numbers of peptides and candidates do not
-    // tell which: per candidate, the last search takes the CPU five times as long as the second, the GPU three times.
+    // Without enzyme specificity, many cores that hold the index of the whole database search many files in place of a small GPU that other programs
+    // fill, if that does not hold the fragment index of each part (coresPay()). A30 with 5 GiB free and 64 cores, HLA files, GPU and cores: class II,
+    // 90 files 285 and 118 s (with a calibration 326 and 139 s), 10 files 38 and 25 s, but 3 files 8 and 13 s; class I with phosphorylations, 90
+    // files 164 and 110 s, 10 files 16 s each. With these indices (8 GiB) the GPU is faster, 90 files class II 102 and 116 s, and with an enzyme it
+    // can be without them (3.5 GiB, 36 tryptic files with phosphorylations, with a calibration: 69 and 85 s). An A100 takes 0.6 times as long as the
+    // A30 (class II, 90 files). Not where the calibration, and so the result, depends on the parts.
+    const bool unspecific = peptide_enzyme_specificity_ == EnzymaticDigestion::SPEC_NONE || enzyme_ == EnzymaticDigestion::UnspecificCleavage;
+    if (on_gpu && param_.getValue("gpu") == "auto" && unspecific && !isOpenSearchMode_() && !(calibration_enabled_ && calibratesOnSample_(parts))
+        && whole.peptides + whole.repeats < std::numeric_limits<uint32_t>::max() && VerSEResources::indexMemory(whole, false) <= memory_whole
+        && index.coresPay(largest_part(parts), threadsGiven()))
+    {
+      without_gpu_ = "other programs hold most of the GPU's memory: without a fragment index of each of " + StringUtils::toStr(parts) + " parts there, "
+                     + StringUtils::toStr(threadsGiven()) + " threads are faster";
+      index_memory = VerSEResources::indexMemory(whole, false); // (that of a GPU, if its free memory changed since the parts were planned)
+      index.giveBackGPUs();
+      return 0;
+    }
+
     // The parts fit the memory. Without a GPU, a peptide-mass index (up to 8 bytes per peptide, and a mother peptide of 48 bytes per residue) is faster
     // for few spectra (VerSEResources::lowMemoryPays()). Not where the calibration, and so the result, depends on the parts, and not with 'gpu' 'always'
     // (the search ends with an error that says why there is none).
@@ -1076,14 +1117,13 @@ namespace OpenMS
     {
       // The candidates of the first file in 1/64 of the proteins stand for all, by the spectra of the files as their sizes tell (0: unknown,
       // as of a remote one)
-      const PeakMap& first = first_spectra();
-      const VerSEResources::SearchSize some = index.estimateSize(db, 0, db.size() / 64 + 1, &first);
-      const std::vector<size_t> spectra = VerSEResources::estimateSpectra(files, first);
+      const VerSEResources::SearchSize some = index.estimateSize(db, 0, db.size() / 64 + 1, &read_first());
+      const std::vector<size_t> spectra = VerSEResources::estimateSpectra(files, *first);
       double first_files = 1.0; // all files, in files like the first one
       for (Size f = 1; f < files.size(); ++f)
       {
         const bool known = VerSEResources::inputBytes(files[0]) > 0 && VerSEResources::inputBytes(files[f]) > 0;
-        first_files += known ? static_cast<double>(spectra[f]) / static_cast<double>(VerSEResources::spectraMemory(first)) : std::numeric_limits<double>::infinity();
+        first_files += known ? static_cast<double>(spectra[f]) / static_cast<double>(VerSEResources::spectraMemory(*first)) : std::numeric_limits<double>::infinity();
       }
       const double per_peptide = first_files * some.candidates / static_cast<double>(some.peptides);
       size.candidates = per_peptide * static_cast<double>(size.peptides);
@@ -1102,7 +1142,7 @@ namespace OpenMS
     if (parts == 0)
     {
       // (all peptides are generated at once then, before any that no spectrum reaches is left out)
-      VerSEResources::requireMemory(size.peptides * sizeof(FragmentIndex::Peptide), "The list of the peptides of the database (about " + StringUtils::toStr(size.peptides / 1000000) + " million)",
+      VerSEResources::requireMemory((size.peptides + size.repeats) * sizeof(FragmentIndex::Peptide), "The list of the peptides of the database (about " + StringUtils::toStr(size.peptides / 1000000) + " million)",
                                     "The database does not fit in parts either: search with more memory, a smaller database or fewer modifications, a non-specific search with 'low_memory' 'true'.");
       OPENMS_LOG_WARN << "[VerSE] Even the index of a part of the database does not fit (" << needs << "): it is not split, and the search may run out of memory." << std::endl;
       return 0;
@@ -2028,7 +2068,7 @@ namespace OpenMS
         const bool on_device = begin == end; // this search has a device from here on (see querySpectraOnGPU())
         in_batches = in_batches || !on_device;
         if (batch_counted_ && !on_device) { batch_counted_(double(end - begin) / double(spectra.size())); }
-        if (shared)
+        if (shared || !fi.isWithoutFragments()) // (the query runs on this thread)
         {
           if (!on_device) { score_range(begin, end); }
           else if (device_taken_) { device_taken_(); }

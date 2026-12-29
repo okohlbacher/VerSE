@@ -355,6 +355,19 @@ namespace OpenMS
       return starts;
     }
 
+    /// The residues of the key of a position in siteStartTable(). (Of 38.8 million proteins, most candidates with the first 7 residues of a
+    /// peptide are other peptides)
+    constexpr Size SITE_KEY_RESIDUES = 12;
+
+    /// The first SITE_KEY_RESIDUES residues of @p residues (letters A-Z only), 5 bits each, as a number that sorts like them; 0 behind the end
+    uint64_t siteKey(const std::string_view residues)
+    {
+      const Size length = std::min(residues.size(), SITE_KEY_RESIDUES);
+      uint64_t key = 0;
+      for (Size i = 0; i < length; ++i) key = key << 5 | static_cast<uint64_t>(residues[i] - 'A' + 1);
+      return key << 5 * (SITE_KEY_RESIDUES - length);
+    }
+
     /// A position of siteStartTable(), as MetStart (a plain struct: the table is not zeroed first)
     struct SiteStart
     {
@@ -377,20 +390,15 @@ namespace OpenMS
     };
 
     /// The positions of the proteins of @p db (letters A-Z only) at which isValidFullySpecific() with
-    /// @p rule may hold for a span of at least @p key_length (1..8) residues (the protein start, positions 1 and 2 of a
-    /// protein that starts with M, a site of @p rule) with the key of the @p key_length residues from there, sorted.
-    /// Filled in parallel by chunks of proteins, grouped by the first three residues (the highest bytes of the key), then
+    /// @p rule may hold for a span of at least @p min_length (> 0) residues (the protein start, positions 1 and 2 of a
+    /// protein that starts with M, a site of @p rule) with their siteKey(), sorted.
+    /// Filled in parallel by chunks of proteins, grouped by the first three residues (the highest bits of the key), then
     /// each group sorted on its own (as metStartTable(), with the counts of a chunk next to each other, and a radix sort).
     /// Throws std::bad_alloc if the memory for the table is not free.
-    SiteStartTable siteStartTable(const std::vector<FASTAFile::FASTAEntry>& db, const Size key_length, const SegmentRule& rule)
+    SiteStartTable siteStartTable(const std::vector<FASTAFile::FASTAEntry>& db, const Size min_length, const SegmentRule& rule)
     {
-      const auto group_of = [&](const std::string& protein, Size position)
-      {
-        Size group = 0;
-        for (Size i = 0; i < 3; ++i) group = group * 26 + (i < key_length ? static_cast<Size>(protein[position + i] - 'A') : 0);
-        return group;
-      };
-      constexpr Size groups = 26 * 26 * 26;
+      constexpr unsigned sorted_bits = 5 * (SITE_KEY_RESIDUES - 3); // of the key, within a group
+      constexpr Size groups = Size(1) << 15;
       const Size num_chunks = std::max<Size>(1, std::min<Size>(64, db.size() / 1024));
       std::vector<Size> next(num_chunks * groups, 0); // [chunk][group]: count, then where the chunk fills the group
 #pragma omp parallel for schedule(dynamic, 1)
@@ -400,9 +408,9 @@ namespace OpenMS
         for (Size p = db.size() * chunk / num_chunks; p < db.size() * (chunk + 1) / num_chunks; ++p)
         {
           const std::string& protein = db[p].sequence;
-          for (Size position = 0; position + key_length <= protein.size(); ++position)
+          for (Size position = 0; position + min_length <= protein.size(); ++position)
           {
-            if (isSpecificStart(rule, protein, position)) ++count[group_of(protein, position)];
+            if (isSpecificStart(rule, protein, position)) ++count[siteKey(std::string_view(protein).substr(position, 3)) >> sorted_bits];
           }
         }
       }
@@ -433,17 +441,16 @@ namespace OpenMS
         for (Size p = db.size() * chunk / num_chunks; p < db.size() * (chunk + 1) / num_chunks; ++p)
         {
           const std::string& protein = db[p].sequence;
-          for (Size position = 0; position + key_length <= protein.size(); ++position)
+          for (Size position = 0; position + min_length <= protein.size(); ++position)
           {
             if (!isSpecificStart(rule, protein, position)) continue;
-            starts[fill[group_of(protein, position)]++] =
-              SiteStart{residueKey(std::string_view(protein).substr(position), key_length), static_cast<UInt32>(p), static_cast<UInt32>(position)};
+            const uint64_t key = siteKey(std::string_view(protein).substr(position));
+            starts[fill[key >> sorted_bits]++] = SiteStart{key, static_cast<UInt32>(p), static_cast<UInt32>(position)};
           }
         }
       }
       // a group holds its positions in the order of the proteins and positions (the chunks fill it one after the other):
-      // sorted by the residues of the key after the first three with a stable radix sort, one residue per pass from the
-      // last, it is in the order of operator<
+      // sorted by the rest of the key with a stable radix sort, from the lowest digit of 9 bits on, it is in the order of operator<
       FirstError error; // (an allocation failure)
 #pragma omp parallel
       {
@@ -452,7 +459,7 @@ namespace OpenMS
         for (SignedSize group = 0; group < static_cast<SignedSize>(groups); ++group)
         {
           const Size n = group_start[group + 1] - group_start[group];
-          if (n < 2 || key_length <= 3) continue;
+          if (n < 2) continue;
           try
           {
             if (buffer.size() < n) buffer.resize(n);
@@ -464,13 +471,12 @@ namespace OpenMS
           }
           SiteStart* from = starts + group_start[group];
           SiteStart* to = buffer.data();
-          for (Size residue = key_length; residue-- > 3;)
+          for (unsigned shift = 0; shift < sorted_bits; shift += 9)
           {
-            const unsigned shift = static_cast<unsigned>(8 * (key_length - 1 - residue));
-            std::array<Size, 257> next_of{};
-            for (Size k = 0; k < n; ++k) ++next_of[((from[k].key >> shift) & 0xFF) + 1];
+            std::array<Size, 513> next_of{};
+            for (Size k = 0; k < n; ++k) ++next_of[((from[k].key >> shift) & 0x1FF) + 1];
             for (Size b = 1; b < next_of.size(); ++b) next_of[b] += next_of[b - 1];
-            for (Size k = 0; k < n; ++k) to[next_of[(from[k].key >> shift) & 0xFF]++] = from[k];
+            for (Size k = 0; k < n; ++k) to[next_of[(from[k].key >> shift) & 0x1FF]++] = from[k];
             std::swap(from, to);
           }
           if (from != starts + group_start[group]) std::copy(from, from + n, starts + group_start[group]);
@@ -493,6 +499,9 @@ namespace OpenMS
   */
   struct VerSEAlgorithm::SearchContext::ProteinMappingCache
   {
+    /// For sequences of at least @p min_length residues; shorter ones are found by a pass over the database, without the site-start table
+    explicit ProteinMappingCache(const Size min_length = 1) : min_length_(std::max<Size>(1, min_length)) {}
+
     /// The scan of the residues of the database
     struct Scan
     {
@@ -565,29 +574,30 @@ namespace OpenMS
       return starts_[key_length];
     }
 
-    /// The site-start table (siteStartTable()) of @p db for @p key_length (<= 8) and @p rule of the enzyme
-    /// @p enzyme_name; nullptr if the table of this key length was built for another enzyme or the memory for it was not
-    /// free (then the caller passes over the database)
-    const SiteStartTable* siteStarts(const std::vector<FASTAFile::FASTAEntry>& db, const Size key_length,
+    /// The site-start table (siteStartTable()) of @p db for sequences of at least @p shortest residues and @p rule of the enzyme
+    /// @p enzyme_name: one for all searches; nullptr if it is that of another enzyme or of longer sequences, or the memory for it
+    /// was not free (then the caller passes over the database)
+    const SiteStartTable* siteStarts(const std::vector<FASTAFile::FASTAEntry>& db, const Size shortest,
                                      const std::string& enzyme_name, const SegmentRule& rule)
     {
-      std::lock_guard<std::mutex> lock(sites_mutex_[key_length]);
-      if (!sites_built_[key_length])
+      if (shortest < min_length_) return nullptr;
+      std::lock_guard<std::mutex> lock(sites_mutex_);
+      if (!sites_built_)
       {
-        sites_built_[key_length] = true;
+        sites_built_ = true;
         try
         {
-          sites_[key_length] = siteStartTable(db, key_length, rule);
-          sites_enzyme_[key_length] = enzyme_name;
+          sites_ = siteStartTable(db, min_length_, rule);
+          sites_enzyme_ = enzyme_name;
         }
         catch (const std::bad_alloc&)
         {
-          // (no table for this key length: every search passes over the database)
+          // (no table: every search passes over the database)
           OPENMS_LOG_DEBUG << "[VerSE] No memory for the site-start table; the protein mapping passes over the database "
                            << "per file." << std::endl;
         }
       }
-      return sites_enzyme_[key_length] == enzyme_name ? &sites_[key_length] : nullptr;
+      return sites_enzyme_ == enzyme_name ? &sites_ : nullptr;
     }
 
     /// What it holds and how many searches used it; empty if none did
@@ -608,21 +618,22 @@ namespace OpenMS
         key_lengths += (key_lengths.empty() ? "" : ", ") + std::to_string(k);
       }
       Size site_starts = 0;
-      for (Size k = 0; k < sites_.size(); ++k)
       {
-        std::lock_guard<std::mutex> lock(sites_mutex_[k]);
-        site_starts += sites_[k].size;
-        bytes += sites_[k].size * sizeof(SiteStart);
+        std::lock_guard<std::mutex> lock(sites_mutex_);
+        site_starts = sites_.size;
+        bytes += site_starts * sizeof(SiteStart);
       }
       const Size mb10 = (bytes * 10 + (Size(1) << 19)) >> 20; // MB, one decimal
       const Size used = searches.load();
       return "the database scan and the Met-start tables (key lengths " + (key_lengths.empty() ? std::string("none") : key_lengths) + ")"
              + (site_starts > 0 ? " and the site-start table (" + std::to_string(site_starts) + " positions)" : std::string())
              + " computed once and reused by " + std::to_string(used - 1) + " of " + std::to_string(used)
-             + (used == 1 ? " search; " : " searches; ") + std::to_string(mb10 / 10) + "." + std::to_string(mb10 % 10) + " MB held";
+             + (used == 1 ? " search; " : " searches; ") + std::to_string(mb10 / 10) + "." + std::to_string(mb10 % 10) + " MB held"
+             + (site_starts > 0 ? "; " + std::to_string(compared.load()) + " positions compared with a sequence" : std::string());
     }
 
     std::atomic<Size> searches{0}; ///< buildProteinMapping_() calls that used it
+    std::atomic<Size> compared{0}; ///< positions of the site-start table whose residues were compared with a sequence
 
   private:
     std::atomic<Size> db_size_{std::numeric_limits<Size>::max()}; ///< of the database it is bound to (usableFor())
@@ -632,16 +643,16 @@ namespace OpenMS
     std::array<std::mutex, 9> starts_mutex_; // per key length 0..8
     std::array<bool, 9> starts_built_{};
     std::array<std::vector<MetStart>, 9> starts_;
-    // the site-start tables per key length 0..8
-    std::array<std::mutex, 9> sites_mutex_;
-    std::array<bool, 9> sites_built_{};
-    std::array<std::string, 9> sites_enzyme_;
-    std::array<SiteStartTable, 9> sites_;
+    const Size min_length_;
+    std::mutex sites_mutex_;
+    bool sites_built_ = false;
+    std::string sites_enzyme_;
+    SiteStartTable sites_;
   };
 
-  std::shared_ptr<VerSEAlgorithm::SearchContext::ProteinMappingCache> VerSEAlgorithm::newProteinMappingCache_()
+  std::shared_ptr<VerSEAlgorithm::SearchContext::ProteinMappingCache> VerSEAlgorithm::newProteinMappingCache_(const Size min_length)
   {
-    return std::make_shared<SearchContext::ProteinMappingCache>();
+    return std::make_shared<SearchContext::ProteinMappingCache>(min_length);
   }
 
   std::string VerSEAlgorithm::proteinMappingCacheSummary_(SearchContext::ProteinMappingCache& cache)
@@ -868,33 +879,41 @@ namespace OpenMS
     //    spans over ambiguous residues are those of 3.). Positions at which a span may start are prefiltered by their
     //    first residues (a bit set over the sequences' first prefix_length residues as a base-26 number), then looked up by
     //    the key of their first key_length residues. The database holds the letters A-Z only (checked above).
-    //    With the cache of several searches and a simple rule: instead of the pass, each sequence is looked up by its key in
-    //    the table of the positions at which a span may start (siteStartTable(), built once): every span that the pass
-    //    accepts starts at one of them (isValidFullySpecific() requires it) and is checked alike there.
-    const Size key_length = std::min<Size>(min_length, 7); // (one table for all files with peptide:min_size 7, the default, or more)
+    //    With the cache of several searches and a simple rule: instead of the pass, each sequence is looked up by its siteKey()
+    //    in the table of the positions at which a span may start (siteStartTable(), built once): every span that the pass
+    //    accepts starts at one of them (isValidFullySpecific() requires it) and is checked alike there. The keys that begin with
+    //    a sequence shorter than the key are a range of it.
+    const Size key_length = std::min<Size>(min_length, 7); // (one Met-start table for all files with peptide:min_size 7, the default, or more)
     // isValidProduct() tokenizes with the regex per call (~20 us); a simple rule is evaluated directly
     SegmentRule rule;
     const bool simple_rule = enzyme.getSpecificity() == EnzymaticDigestion::SPEC_FULL
                              && parseSegmentRule(ProteaseDB::getInstance()->getEnzyme(enzyme_name)->getRegEx(), rule);
     const SiteStartTable* const site_starts = !index_occurrences && !own_cache && simple_rule
-                                              ? cache->siteStarts(db, key_length, enzyme_name, rule) : nullptr;
+                                              ? cache->siteStarts(db, min_length, enzyme_name, rule) : nullptr;
     if (site_starts != nullptr)
     {
       const SiteStartTable& starts = *site_starts;
-      collectSpans(mapping.sequences.size(), 256, enzyme, extra, [&](const Size entry, const ProteaseDigestion&, std::vector<SequenceSpan>& found)
+      constexpr Size block = 256; // (sequences that a thread takes at a time)
+      collectSpans((mapping.sequences.size() + block - 1) / block, 1, enzyme, extra, [&](const Size b, const ProteaseDigestion&, std::vector<SequenceSpan>& found)
       {
-        const std::string_view sequence = mapping.sequences[entry];
-        const uint64_t key = residueKey(sequence, key_length);
-        for (const SiteStart* s = std::lower_bound(starts.begin(), starts.end(), SiteStart{key, 0, 0});
-             s != starts.end() && s->key == key; ++s)
+        Size compared = 0;
+        for (Size entry = b * block; entry < std::min((b + 1) * block, mapping.sequences.size()); ++entry)
         {
-          const std::string& protein = db[s->protein].sequence;
-          if (s->position + sequence.size() <= protein.size() && protein.compare(s->position, sequence.size(), sequence) == 0
-              && isValidFullySpecific(rule, protein, s->position, sequence.size()))
+          const std::string_view sequence = mapping.sequences[entry];
+          const uint64_t first = siteKey(sequence);
+          const uint64_t last = first + (uint64_t(1) << 5 * (SITE_KEY_RESIDUES - std::min(sequence.size(), SITE_KEY_RESIDUES))) - 1;
+          for (const SiteStart* s = std::lower_bound(starts.begin(), starts.end(), SiteStart{first, 0, 0});
+               s != starts.end() && s->key <= last; ++s, ++compared)
           {
-            found.emplace_back(entry, s->protein, s->position);
+            const std::string& protein = db[s->protein].sequence;
+            if (s->position + sequence.size() <= protein.size() && protein.compare(s->position, sequence.size(), sequence) == 0
+                && isValidFullySpecific(rule, protein, s->position, sequence.size()))
+            {
+              found.emplace_back(entry, s->protein, s->position);
+            }
           }
         }
+        cache->compared += compared;
       });
     }
     else if (!index_occurrences)
