@@ -1,7 +1,0 @@
-# Table S9: sets of the ocean runs that ProSE searched, compared with the search of all 87 runs with VerSE; database 1/4.
-machine	set	runs	ms2_spectra	prose_wall_s	files_compared	files_identical
-H200	1	9	4774000	6964.36	9	9
-H200	2	9	4713996	6817.07	9	9
-H200	3	9	4698557	7549.53	9	9
-H200	4	9	4664989	7021.24	9	9
-H200	5	9	4604917	6685.40	9	9

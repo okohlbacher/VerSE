@@ -1,8 +1,0 @@
-# Sage, MSFragger, and Percolator with the 353 mzML files on the H200 machine; ProSE and Sage with 192 threads: Tables S4, S8.
-record	program	build	machine	node	date	search	dataset	runs	input	database	mass_calibration	threads	setting	repeat	exit_code	wall_s	user_s	sys_s	max_rss_kB	ms2_spectra	ms2_searched	proteins	peptides	fragments	note
-ProSE-hla2-353runs-cal-off-192threads-1	ProSE	9a411ee438	H200	gpunode1	2026-12-25	hla2	hla2	353	mzML	human-swissprot.fasta	false	192		1	0	2709.96	423171.39	497.12	153502696	20123215	20123215	20416	533896813	13130089966	
-ProSE-hla2-353runs-cal-on-192threads-1	ProSE	9a411ee438	H200	gpunode1	2026-12-25	hla2	hla2	353	mzML	human-swissprot.fasta	true	192		1	0	3118.28	480283.12	479.92	153764872	20123215	20123215	20416	533896813	13130089966	
-MSFragger-hla2-353runs-cal-off-96threads-1	MSFragger	4.5	H200	gpunode1	2026-12-24	hla2	hla2	353	mzML	human-swissprot-decoys.fasta	false	96		1	0	2110.47	63299.40	487.16	389116032						
-Percolator-hla2-353runs-cal-off-96threads-1	Percolator	3.7.1	H200	gpunode1	2026-12-24	hla2	hla2	353	mzML	human-swissprot-decoys.fasta	false	96		1	0	35.60	2216.03	26.76	111380						rescoring of the results of MSFragger, 32 runs at a time with 3 threads each; memory of one process
-Sage-hla2-353runs-cal-off-bucket_size-4194304-96threads-1	Sage	0.14.7	H200	gpunode1	2026-12-24	hla2	hla2	353	mzML	human-swissprot.fasta	false	96	bucket_size 4194304	1	0	971.95	49120.65	1313.36	323307052						
-Sage-hla2-353runs-cal-off-bucket_size-4194304-192threads-1	Sage	0.14.7	H200	gpunode1	2026-12-25	hla2	hla2	353	mzML	human-swissprot.fasta	false	192	bucket_size 4194304	1	0	780.04	55679.39	4482.80	338196448						
