@@ -960,10 +960,12 @@ namespace OpenMS
     const bool curve = calibration_recalibrate_ == "curve" && fragment_mass_tolerance_unit_ppm && query_spectra != nullptr;
     if (calibration_recalibrate_ == "curve" && !curve)
     {
-      OPENMS_LOG_WARN << "[VerSE] Calibration: calibration:recalibrate curve needs a ppm fragment tolerance and the peaks as measured "
-                         "(fragment:query_spectrum raw); a line in m/z is fitted instead." << std::endl;
+      OPENMS_LOG_WARN << "[VerSE] Calibration: calibration:recalibrate curve needs a ppm fragment tolerance; "
+                         "a line in m/z is fitted instead." << std::endl;
     }
     const double collect_fragment = curve ? std::max(pass_fragment, 150.0) : pass_fragment;
+    // The candidates are retrieved with the peaks as measured, or with the searched ones
+    const bool query_measured = query_raw_spectrum_ && query_spectra != nullptr;
     const FragmentIndex::Tolerances tolerances{pass_lower, pass_upper, static_cast<float>(pass_fragment)};
 
     // The subset: the spectra of the highest TIC (the best-measured ones), taken per tenth of the run (the spectra are in
@@ -1058,13 +1060,13 @@ namespace OpenMS
       // after the loop
       vector<CalHit> slots(subset_size);
       std::vector<unsigned char> filled(subset_size, 0);
-      // The searched spectrum @p spec and the peaks as measured @p query of spectrum @p scan_idx as this pass searches them:
-      // corrected copies in a later pass
-      const auto correct = [&](const Size scan_idx, MSSpectrum& spec, MSSpectrum& query)
+      // The searched spectrum @p spec and the peaks as measured @p query (nullptr: not queried) of spectrum @p scan_idx as this
+      // pass searches them: corrected copies in a later pass
+      const auto correct = [&](const Size scan_idx, MSSpectrum& spec, MSSpectrum* query)
       {
         const MzRecalibration_::AtRT model = correcting.at(spectra[scan_idx].getRT());
         correctAtMeasuredMZ(spec, model, charges->searched[scan_idx]);
-        correctAtMeasuredMZ(query, model, {});
+        if (query != nullptr) { correctAtMeasuredMZ(*query, model, {}); }
       };
       const auto in_pass = [&](const Size oi) // (order[oi] is in the sample of the first pass)
       {
@@ -1079,7 +1081,7 @@ namespace OpenMS
       {
         PeakMap scored, measured;
         scored.resize(subset_size);
-        if (query_spectra != nullptr) measured.resize(subset_size);
+        measured.resize(query_measured ? subset_size : 0);
         std::vector<char> electron_ions(subset_size, 0);
         FirstError error; // (an allocation failure)
 #pragma omp parallel for schedule(dynamic, 64)
@@ -1090,8 +1092,8 @@ namespace OpenMS
           {
             const Size si = order[oi], scan_idx = subset[si];
             scored[si] = spectra[scan_idx];
-            if (query_spectra != nullptr) measured[si] = (*query_spectra)[scan_idx];
-            if (correcting.active()) correct(scan_idx, scored[si], measured[si]);
+            if (query_measured) measured[si] = (*query_spectra)[scan_idx];
+            if (correcting.active()) correct(scan_idx, scored[si], query_measured ? &measured[si] : nullptr);
             electron_ions[si] = generators.electronIons(scored[si]);
           }
           catch (...) { error.set(oi); }
@@ -1103,7 +1105,7 @@ namespace OpenMS
         std::exception_ptr query_error;
         feederThread([&]()
         {
-          fragment_index.querySpectraOnGPU(query_spectra != nullptr ? measured : scored, db, electron_ions, gpu_candidates, on_gpu, {},
+          fragment_index.querySpectraOnGPU(query_measured ? measured : scored, db, electron_ions, gpu_candidates, on_gpu, {},
                                            scoring.model ? &scoring : nullptr, &tolerances);
         }, query_error).join();
         if (query_error) { std::rethrow_exception(query_error); }
@@ -1146,11 +1148,11 @@ namespace OpenMS
         if (correcting.active())
         {
           corrected_spectrum = spectra[scan_idx];
-          corrected_query = measured;
-          correct(scan_idx, corrected_spectrum, corrected_query);
+          if (query_measured) { corrected_query = measured; }
+          correct(scan_idx, corrected_spectrum, query_measured ? &corrected_query : nullptr);
         }
         const MSSpectrum& spec = correcting.active() ? corrected_spectrum : spectra[scan_idx];
-        const MSSpectrum& query = correcting.active() ? corrected_query : measured;
+        const MSSpectrum& query = !query_measured ? spec : correcting.active() ? corrected_query : measured;
         const TheoreticalSpectrumGenerator& tsg = generators.forSpectrum(spec);
 
         // The per-thread containers of the main loop (scoreSpectraAgainstIndex_()): the candidates and the theoretical
@@ -1436,7 +1438,7 @@ namespace OpenMS
         std::tie(result.fragment_raw_shift, result.fragment_raw_sigma) = robust(fragment_errors);
         // chunks of as many PSMs as the precursor model's: the peaks of calibration:min_psms PSMs at least
         const Size min_peaks = calibration_min_psms_ * fragment_errors.size() / precursor_errors.size();
-        // ('curve' without a ppm tolerance or the peaks as measured: the line)
+        // ('curve' without a ppm tolerance: the line)
         result.fragment_recalibration = curve ? fragment_curve : MzRecalibration_::fit(fragment_errors, fragment_mzs, fragment_rts,
           calibration_recalibrate_rt_chunks_, min_peaks, linear || calibration_recalibrate_ == "curve", fragment_mass_tolerance_unit_ppm);
         for (Size i = 0; i < fragment_errors.size(); ++i)
@@ -1849,8 +1851,8 @@ namespace OpenMS
     };
     // 'curve' gives the error at the m/z a peak was measured at, which a deisotoped peak no longer has (its m/z is that
     // of the singly charged ion): each peak is corrected at its measured m/z (in place, below), or, without the charges
-    // of the peaks, the searched spectra are made again from the corrected peaks as measured (fragment:query_spectrum
-    // raw; a curve is only fitted with these peaks at hand).
+    // of the peaks, the searched spectra are made again from the corrected peaks as measured (a curve is only fitted with
+    // these peaks at hand).
     const bool curve = fragment_model.curve() && query_spectra != nullptr;
     // In place with the charges of the deisotoped peaks: each peak at the m/z it was measured at, (m + (z - 1) proton) / z,
     // then moved back to its singly charged ion (as Deisotoper::deisotopeAndSingleCharge()). The ion priors of all peaks

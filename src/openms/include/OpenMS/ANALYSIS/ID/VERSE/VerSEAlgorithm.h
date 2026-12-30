@@ -1297,7 +1297,7 @@ class OPENMS_DLLAPI VerSEAlgorithm :
       @p ion_evidence_scored_peaks, the peaks that are scored. The lists are indexed like @p exp after its sort by RT.
 
       With @p query_spectra, a copy of each spectrum after zero-intensity removal and m/z sorting, before
-      deisotoping and local filtering, is kept for candidate retrieval (fragment:query_spectrum=raw); with
+      deisotoping and local filtering, is kept (the peaks as measured, see keepsMeasuredPeaks_()); with
       @p evidence_spectra, a copy after deisotoping, before window/top-N filtering (annotate:local_fragment_evidence).
       Both are aligned with @p exp after its sort by RT.
 
@@ -1881,6 +1881,14 @@ class OPENMS_DLLAPI VerSEAlgorithm :
     DeisotopingSettings_ deisotoping_;        ///< MS2 deisotoping rule (fragment:deisotope_*)
     bool query_raw_spectrum_{false}; ///< Retrieve candidates with the spectrum before deisotoping and local filtering (fragment:query_spectrum)
 
+    /// Whether preprocessSearchedSpectra_() keeps the peaks as measured beside the searched ones: for the candidate retrieval, or,
+    /// up to the recalibration, for calibration:recalibrate curve, which is fitted to them
+    bool keepsMeasuredPeaks_() const
+    {
+      return query_raw_spectrum_
+             || (calibration_enabled_ && calibration_recalibrate_ == "curve" && fragment_mass_tolerance_unit_ == "ppm" && !isOpenSearchMode_());
+    }
+
     StringList modifications_fixed_;
 
     StringList modifications_variable_;
@@ -2355,7 +2363,8 @@ class OPENMS_DLLAPI VerSEAlgorithm :
      * @param[in] spectra  Preprocessed MS/MS spectra (subset is selected internally by TIC).
      * @param[in,out] fragment_index  Pre-built fragment index for candidate lookup.
      * @param[in] db  Protein database (for sequence reconstruction of candidates).
-     * @param[in] query_spectra Optional spectra for candidate retrieval, aligned with @p spectra.
+     * @param[in] query_spectra Optional peaks as measured, aligned with @p spectra: for the candidate retrieval if
+     *            query_raw_spectrum_ (else @p spectra), and for calibration:recalibrate curve, which is fitted to them.
      * @param[in] decoy_string The decoy marker of the accessions of @p db (empty: no decoys); the decoy hits among the
      *            calibration PSMs mark the RT chunks of the precursor model where most of them are false matches
      *            (MzRecalibration_::fit()).

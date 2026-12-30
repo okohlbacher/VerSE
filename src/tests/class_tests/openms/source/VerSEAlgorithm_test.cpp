@@ -6408,7 +6408,8 @@ START_SECTION(([EXTRA] calibration:recalibrate 'curve' corrects the measured pea
     TEST_EQUAL(fragment_line.find("after the curve") != std::string::npos, true)
     TEST_EQUAL(fragment_line.find("recommend") == std::string::npos, true)
   }
-  // the same through the chunked search (database:chunk_size > 0)
+  // the same through the chunked search (database:chunk_size > 0), and with the candidates retrieved with the peaks as measured
+  for (const auto& [query_spectrum, chunk_size] : vector<pair<std::string, int>>{{"processed", 1}, {"auto", 0}, {"auto", 1}})
   {
     PeakMap chunked = observed;
     VerSEAlgorithm_test algo3;
@@ -6416,7 +6417,8 @@ START_SECTION(([EXTRA] calibration:recalibrate 'curve' corrects the measured pea
     Param p = algo3.getParameters();
     p.setValue("calibration:recalibrate", "curve");
     p.setValue("calibration:precursor_sigma_factor", 0.0);
-    p.setValue("database:chunk_size", 1);
+    p.setValue("fragment:query_spectrum", query_spectrum);
+    p.setValue("database:chunk_size", chunk_size);
     algo3.setParameters(p);
     vector<ProteinIdentification> prot_ids3;
     PeptideIdentificationList pep_ids3;
@@ -6425,7 +6427,7 @@ START_SECTION(([EXTRA] calibration:recalibrate 'curve' corrects the measured pea
     test_corrected_once(chunked, pep_ids3);
     TEST_EQUAL(algo3.last_run_stats_.frag_err_after_curve, true)
   }
-  // without the peaks as measured (fragment:query_spectrum processed): no curve, the line
+  // with a fragment tolerance in Da: no curve, the line
   PeakMap again = observed;
   VerSEAlgorithm_test algo2;
   configure_calibration_params_(algo2, /*lower_ppm*/ 20.0, /*upper_ppm*/ 30.0, /*min_psms*/ 3);
@@ -6433,7 +6435,8 @@ START_SECTION(([EXTRA] calibration:recalibrate 'curve' corrects the measured pea
     Param p = algo2.getParameters();
     p.setValue("calibration:recalibrate", "curve");
     p.setValue("calibration:precursor_sigma_factor", 0.0);
-    p.setValue("fragment:query_spectrum", "processed");
+    p.setValue("fragment:mass_tolerance", 0.02);
+    p.setValue("fragment:mass_tolerance_unit", "Da");
     algo2.setParameters(p);
   }
   vector<ProteinIdentification> prot_ids2;
@@ -8235,7 +8238,7 @@ START_SECTION(([EXTRA] raw retrieval recovers a candidate removed by scoring pea
 
   VerSEAlgorithm algo;
   Param p = algo.getParameters();
-  TEST_EQUAL(p.getValue("fragment:query_spectrum").toString(), "auto")
+  TEST_EQUAL(p.getValue("fragment:query_spectrum").toString(), "processed")
   TEST_EQUAL(p.getValue("peaks:window_type").toString(), "auto")
   p.setValue("peaks:keep_n", 1);
   p.setValue("fragment:min_ion_index", 2);
@@ -14527,8 +14530,12 @@ START_SECTION(([EXTRA] several files searched against a database in parts get th
     }
     return result;
   };
-  for (const std::string calibration : {"false", "true"})
+  using Setting = std::array<std::string, 2>; // calibration:enabled, fragment:query_spectrum
+  for (const Setting& setting : {Setting{"false", "auto"}, Setting{"true", "auto"}, Setting{"true", "processed"}})
   {
+    const std::string& calibration = setting[0];
+    const bool measured_peaks = setting[1] == "auto"; // these are kept for the candidate retrieval: evidence spectra can be made of them later
+    p.setValue("fragment:query_spectrum", setting[1]);
     const VerSEAlgorithm::MultiFileSearchResult whole = search(0, calibration, 1, 0);
     ABORT_IF(whole.per_file.size() != files.size())
     Size indexed_peptides = 0, indexed_fragments = 0;
@@ -14710,7 +14717,8 @@ START_SECTION(([EXTRA] several files searched against a database in parts get th
       }
     }
 #ifndef OPENMS_WINDOWSPLATFORM
-    // The files wait for the last part without their evidence spectra only where the memory is needed (here: 1 MB, as in a SLURM job)
+    // The files wait for the last part without their evidence spectra only where the memory is needed (here: 1 MB, as in a SLURM job),
+    // and only with the peaks as measured
     const char* before = std::getenv("SLURM_MEM_PER_NODE");
     const std::string saved = before == nullptr ? "" : before;
     for (const bool little : {false, true})
@@ -14720,7 +14728,7 @@ START_SECTION(([EXTRA] several files searched against a database in parts get th
       getThreadLocalLogDebug().insert(debug);
       const VerSEAlgorithm::MultiFileSearchResult parts = search(5, calibration, 16, 3);
       getThreadLocalLogDebug().remove(debug);
-      TEST_TRUE(debug.str().find(little ? " without their evidence spectra." : " with their evidence spectra.") != std::string::npos)
+      TEST_TRUE(debug.str().find(little && measured_peaks ? " without their evidence spectra." : " with their evidence spectra.") != std::string::npos)
       ABORT_IF(parts.per_file.size() != files.size())
       for (Size f = 0; f < files.size(); ++f) { TEST_TRUE(parts.per_file[f].peptide_ids == whole.per_file[f].peptide_ids) }
     }
@@ -14748,7 +14756,7 @@ START_SECTION(([EXTRA] several files searched against a database in parts get th
     getThreadLocalLogDebug().insert(debug);
     const VerSEAlgorithm::MultiFileSearchResult one = algo.searchWithModificationAnalysis({files[0]}, fasta_db, vector<string> {}, "", false);
     getThreadLocalLogDebug().remove(debug);
-    TEST_TRUE(debug.str().find(" without their evidence spectra.") != std::string::npos)
+    TEST_TRUE(debug.str().find(measured_peaks ? " without their evidence spectra." : " with their evidence spectra.") != std::string::npos)
     ABORT_IF(one.per_file.size() != 1)
     TEST_EQUAL(one.per_file[0].peptide_ids.size(), whole.per_file[0].peptide_ids.size())
 #endif

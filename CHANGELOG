@@ -16,6 +16,23 @@ PR - Pull Request (on GitHub), i.e. integration of a new feature or bugfix
 ----                                OpenMS 3.7.0     (under development)              ----
 ------------------------------------------------------------------------------------------
 
+VerSE 1.0.3, changes since VerSE 1.0.2:
+
+ The filtered peaks are the default for the search of the fragment index, which changes the results:
+  - VerSE looks up the candidates of a spectrum in the fragment index with its filtered peaks: after deisotoping, at most 20 per
+    100 Da and 400 per spectrum. These are the peaks that are scored in any case. Before, it took all measured peaks for fragment
+    tolerances of up to 100 ppm or 0.1 Da. With a large database, chance matches of the many peaks filled the 50 places for
+    the candidates of a spectrum, and the correct peptide was dropped before it was scored
+  - PSMs at 1 % FDR with all peaks and with the filtered ones, measured with VerSE 1.0.2 without a calibration: ten ocean runs
+    (Orbitrap Astral) and 38.8 million proteins 224,452 and 602,347; 353 HLA class II runs 2,797,670 and 2,822,203; 1,404 files of a human
+    proteome 8,635,130 and 8,643,486
+  - '-Search:fragment:query_spectrum auto' gives the results of VerSE 1.0.2. A parameter file that ProSE or an earlier VerSE wrote
+    contains 'auto', which then stays in use. Remove this entry from the file to get the new default
+  - Searches with a larger fragment tolerance, such as 0.5 Da for ion trap spectra, used the filtered peaks before and give
+    the same results
+  - '-Search:calibration:recalibrate curve' works with either setting: the measured peaks, to which the curve is fitted, are kept
+    until the calibration is done. Before, 'processed' gave a line in place of the curve
+
 VerSE 1.0.2, changes since VerSE 1.0.1:
 
  The hits, scores and q-values are those of VerSE 1.0.1, but for some searches with a calibration whose database is searched in
@@ -186,8 +203,8 @@ VerSE 1.0.1, changes since VerSE 1.0.0:
 Major additions:
   - VerSE (VERy fast peptide Search Engine) is the peptide search engine ProSE under a new name, with a search on the GPU
     and a faster CPU search. It has the options of ProSE and takes its parameter files; its results are those of ProSE but for
-    the changes of VerSE 1.0.1 above. The tool ProSE, the class ProSEAlgorithm (also in pyOpenMS) and the keys prose_* of the
-    QPX mz view are now VerSE, VerSEAlgorithm and verse_*.
+    the changes of VerSE 1.0.1 and 1.0.3 above. The tool ProSE, the class ProSEAlgorithm (also in pyOpenMS) and the keys
+    prose_* of the QPX mz view are now VerSE, VerSEAlgorithm and verse_*.
   - VerSE searches on the GPU: Apple silicon (Metal, on by default there) and NVIDIA (CUDA toolkit 12 or later; CMake
     options WITH_METAL and WITH_CUDA). -Search:gpu auto (the default) takes the GPU for open searches and for large closed
     ones, with the results of the CPU; without a GPU, or if it fails, the CPU searches. Several files are read, searched and

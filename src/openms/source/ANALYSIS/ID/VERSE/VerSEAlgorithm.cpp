@@ -142,13 +142,16 @@ namespace OpenMS
     defaults_.setValue("peaks:window_top", 20, "Maximum number of MS2 peaks kept per 100 Da window (WindowMower) before scoring. fragment:min_matched_ions counts the matches among the kept peaks.", {"advanced"});
     defaults_.setMinInt("peaks:window_top", 1);
     defaults_.setValue(
-      "fragment:query_spectrum", "auto",
-      "Spectrum used for candidate retrieval. 'raw' queries the fragment index with all positive-intensity peaks, before "
-      "deisotoping and local/top-N filtering, so that spectra whose matching fragments are not among the retained peaks still get "
-      "candidates; it costs an additional peak list per spectrum and more fragment matches. 'processed' queries with the scoring peak "
-      "list. 'auto' uses 'raw' for high-resolution fragments (<= 0.1 Da / <= 100 ppm) and 'processed' otherwise: at low resolution, "
-      "the unfiltered peaks match many random fragments and crowd out the correct candidates. Scoring always uses the processed spectrum, "
-      "and a retrieved candidate still needs fragment:min_matched_ions matches among its peaks.",
+      "fragment:query_spectrum", "processed",
+      "The peaks of a spectrum with which the fragment index is searched for candidates. 'processed' (the default): the filtered peaks, "
+      "those that are scored in any case: after deisotoping (fragment:deisotope), at most peaks:window_top per 100 Da and peaks:keep_n "
+      "per spectrum (by default 20 and, for high-resolution fragments, 400). 'raw': all peaks of positive intensity as measured, before "
+      "deisotoping and filtering, so that spectra whose matching fragments are not among the filtered peaks still get candidates. It "
+      "costs an additional peak list per spectrum and more fragment matches and, with large databases, identifications: chance matches "
+      "of the many peaks fill the scoring:max_candidates_per_spectrum places, and the correct peptide is dropped before it is scored. "
+      "'auto' (the default of ProSE and of VerSE before 1.0.3): 'raw' for high-resolution fragments (<= 0.1 Da / <= 100 ppm), "
+      "'processed' otherwise. Scoring always uses the filtered peaks, and a candidate still needs fragment:min_matched_ions matches "
+      "among them.",
       {"advanced"});
     defaults_.setValidStrings("fragment:query_spectrum", {"auto", "raw", "processed"});
     defaults_.setValue("peaks:window_type", "auto",
@@ -843,10 +846,10 @@ namespace OpenMS
       "the precursor m/z, fragment errors against the fragment m/z), 'curve' a cubic polynomial in the square root of "
       "the fragment m/z, fitted to all peaks within 150 ppm of the fragments of the calibration PSMs (for data whose "
       "fragment error varies with m/z by more than the tolerance, e.g. a time-of-flight calibration with too few "
-      "terms; with a ppm fragment tolerance and the peaks as measured only (fragment:query_spectrum raw, which 'auto' "
-      "is for high-resolution fragments), otherwise the line; the precursor m/z is corrected as with 'offset'; the "
-      "curve is measured on the peaks as measured and subtracted from each peak at the m/z it was measured at, a "
-      "charge-reduced one before its charge reduction; a sample of about 10000 calibration spectra gives a first curve, "
+      "terms; with a ppm fragment tolerance only, otherwise the line; the precursor m/z is corrected as with 'offset'; "
+      "the curve is measured on the peaks as measured, whatever fragment:query_spectrum is, and subtracted from each "
+      "peak at the m/z it was measured at, a charge-reduced one before its charge reduction; a sample of about 10000 "
+      "calibration spectra gives a first curve, "
       "then all of them are scored again as corrected by the last curve and the curve is fitted again, until it moves "
       "by at most 2 ppm where the fragments are (95th percentile), at most three passes; the curve is applied to the "
       "searched spectra once, at the end), each "
@@ -1363,7 +1366,7 @@ namespace OpenMS
     startProgress(0, 1, "Filtering spectra...");
     FragmentIonLikelihoodModel::PeakLists ion_evidence; // annotate:self_trained_ion_priors
     PeakMap evidence_spectra, query_spectra;
-    PeakMap* query_ptr = query_raw_spectrum_ ? &query_spectra : nullptr;
+    PeakMap* query_ptr = keepsMeasuredPeaks_() ? &query_spectra : nullptr;
     PeakMap* evidence_ptr = param_.getValue("annotate:local_fragment_evidence").toBool() ? &evidence_spectra : nullptr;
     PeakCharges_ peak_charges; // calibration:recalibrate curve: the correction in place (applyRecalibration_())
     if (in_parts)
@@ -1472,6 +1475,11 @@ namespace OpenMS
 
         if (!in_parts) { applyRecalibration_(cal, spectra, query_ptr, evidence_ptr, &ion_evidence, &peak_charges); }
       }
+    }
+    if (!query_raw_spectrum_) // (kept for the calibration only)
+    {
+      freeInParallel(query_spectra);
+      query_ptr = nullptr;
     }
 
     // Capture the mod-match tolerance reflecting the current (post-calibration)

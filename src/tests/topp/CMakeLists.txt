@@ -6651,13 +6651,13 @@ set(_verse_library_defaults -Search:decoy_method reverse -Search:rescoring:termi
   -Search:calibration:recalibrate none)
 # (calibration:enabled, the tool's other default, is skipped on these small inputs and tested by VerSE_4, with the
 # recalibration by VerSE_4_recalibrate; the run: exit code 0; the tool's defaults: written with -write_ini and checked,
-# all ten)
+# all ten, and that of fragment:query_spectrum)
 add_test(NAME "TOPP_VerSE_tool_defaults" COMMAND ${CMAKE_COMMAND}
   "-DCOMMAND=${TOPP_BIN_PATH}/VerSE;-test;-in;${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML;-database;${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta;-out_idxml;${TESTS_TEMP_DIR}/VerSE_tool_defaults.tmp.idXML"
   -DEXPECTED_CODE=0 "-DEXPECTED_OUTPUT_REGEX=decoys=generate" -P ${DATA_DIR_TOPP}/check_exit_code.cmake)
 add_test("TOPP_VerSE_tool_defaults_ini" ${TOPP_BIN_PATH}/VerSE -write_ini ${TESTS_TEMP_DIR}/VerSE_tool_defaults.tmp.ini)
 add_test("TOPP_VerSE_tool_defaults_ini_check" ${CMAKE_COMMAND} -DINPUT_FILE=${TESTS_TEMP_DIR}/VerSE_tool_defaults.tmp.ini
-  "-DEXPECTED=name=\"decoys\" value=\"generate\";name=\"decoy_method\" value=\"keep_termini\";LISTITEM value=\"Acetyl (Protein N-term)\";name=\"terminal_features\" value=\"true\";name=\"stratum_q_values\" value=\"true\";name=\"calc_mass_feature\" value=\"false\";name=\"recorded_charge_outside_range\" value=\"skip\";name=\"isotope_error_min\" value=\"-2\";name=\"recalibrate\" value=\"offset\";name=\"recalibrate_rt_chunks\" value=\"10\""
+  "-DEXPECTED=name=\"decoys\" value=\"generate\";name=\"decoy_method\" value=\"keep_termini\";LISTITEM value=\"Acetyl (Protein N-term)\";name=\"terminal_features\" value=\"true\";name=\"stratum_q_values\" value=\"true\";name=\"calc_mass_feature\" value=\"false\";name=\"recorded_charge_outside_range\" value=\"skip\";name=\"isotope_error_min\" value=\"-2\";name=\"recalibrate\" value=\"offset\";name=\"recalibrate_rt_chunks\" value=\"10\";name=\"query_spectrum\" value=\"processed\""
   -P ${DATA_DIR_TOPP}/check_file_contains.cmake)
 set_tests_properties("TOPP_VerSE_tool_defaults_ini_check" PROPERTIES DEPENDS "TOPP_VerSE_tool_defaults_ini")
 # The memory of a SLURM job (SLURM_MEM_PER_NODE, in MB) decides whether the database is searched in parts: with plenty the whole one, with

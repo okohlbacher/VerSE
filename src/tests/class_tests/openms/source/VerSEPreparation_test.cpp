@@ -382,12 +382,16 @@ START_SECTION(([EXTRA] what auto stands for depends on the fragment tolerance, u
     return std::string(search.query_raw_spectrum_ ? "raw" : "processed") + (search.scoring_multiple_charges_ ? ", multiple" : ", single")
            + (search.mass_accuracy_score_ ? ", mass_accuracy" : ", hyperscore");
   };
-  // the spectrum that is queried, the charges and the score
-  cases.check("0.1 Da", resolved(0.1, "Da", {}), "raw, single, hyperscore");
-  cases.check("0.1001 Da", resolved(0.1001, "Da", {}), "processed, multiple, hyperscore");
-  cases.check("100 ppm", resolved(100.0, "ppm", {}), "raw, single, mass_accuracy");
-  cases.check("100.1 ppm", resolved(100.1, "ppm", {}), "processed, multiple, hyperscore");
-  cases.check("not deisotoped", resolved(20.0, "ppm", {{"fragment:deisotope", "false"}}), "raw, multiple, mass_accuracy");
+  // the spectrum that is queried (the default: the filtered peaks, whatever the tolerance), the charges and the score
+  cases.check("20 ppm, the defaults", resolved(20.0, "ppm", {}), "processed, single, mass_accuracy");
+  cases.check("0.1 Da, the defaults", resolved(0.1, "Da", {}), "processed, single, hyperscore");
+  const Values automatic{{"fragment:query_spectrum", "auto"}};
+  cases.check("0.1 Da", resolved(0.1, "Da", automatic), "raw, single, hyperscore");
+  cases.check("0.1001 Da", resolved(0.1001, "Da", automatic), "processed, multiple, hyperscore");
+  cases.check("20 ppm", resolved(20.0, "ppm", automatic), "raw, single, mass_accuracy");
+  cases.check("100 ppm", resolved(100.0, "ppm", automatic), "raw, single, mass_accuracy");
+  cases.check("100.1 ppm", resolved(100.1, "ppm", automatic), "processed, multiple, hyperscore");
+  cases.check("not deisotoped", resolved(20.0, "ppm", {{"fragment:query_spectrum", "auto"}, {"fragment:deisotope", "false"}}), "raw, multiple, mass_accuracy");
   const Values other{{"fragment:query_spectrum", "processed"}, {"scoring:fragment_charges", "multiple"}, {"scoring:method", "hyperscore"}};
   cases.check("20 ppm, explicit", resolved(20.0, "ppm", other), "processed, multiple, hyperscore");
   const Values wide{{"fragment:query_spectrum", "raw"}, {"scoring:fragment_charges", "single"}, {"scoring:method", "mass_accuracy"}};

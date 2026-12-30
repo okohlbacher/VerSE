@@ -574,7 +574,7 @@ namespace OpenMS
       // sort by mz
       exp[exp_index].sortByPosition();
 
-      // fragment:query_spectrum=raw retrieves candidates with this peak list (before deisotoping and local filtering).
+      // The peaks as measured, before deisotoping and local filtering (keepsMeasuredPeaks_())
       // (only what the candidate query reads: the peaks, MS level and precursors; not the meta data and data arrays)
       const bool is_searched = !searched || searched(exp[exp_index]);
       if (query_spectra != nullptr)

@@ -441,8 +441,8 @@ START_SECTION(([EXTRA] errors that a calibration cannot describe, or that the co
          {"a fragment tolerance below the error", around(0.0), around(8.0), {{"fragment:mass_tolerance", 5.0}}, "Calibration: the fragment tolerance 5"},
          {"a fragment tolerance in Da for high resolution", around(0.0), around(0.0), {{"fragment:mass_tolerance", 0.3}, {"fragment:mass_tolerance_unit", "Da"}},
           "are those of high-resolution MS2 spectra, but the fragment tolerance is given in Da"},
-         {"a curve without the peaks as measured", around(0.0), around(0.0), {{"calibration:recalibrate", "curve"}, {"fragment:query_spectrum", "processed"}},
-          "Calibration: calibration:recalibrate curve needs a ppm fragment tolerance and the peaks as measured"}})
+         {"a curve with a fragment tolerance in Da", around(0.0), around(0.0), {{"calibration:recalibrate", "curve"}, {"fragment:mass_tolerance", 0.02}, {"fragment:mass_tolerance_unit", "Da"}},
+          "Calibration: calibration:recalibrate curve needs a ppm fragment tolerance; a line in m/z is fitted instead."}})
   {
     const std::string warnings = Search(c.values).warnings(run(sequences, c.precursor, c.fragment), db);
     if (c.warning.empty()) { cases.check(c.name, contains(warnings, "Calibration"), false); }

@@ -52,7 +52,7 @@ namespace OpenMS
     file.evidence_to_come = evidence_later_;
     algo.preprocessSearchedSpectra_(file.spectra, names_[i], file.evidence_to_come && !algo_.ion_prior_scored_peaks_ ? nullptr : &file.ion_evidence,
                                      algo_.param_.getValue("annotate:local_fragment_evidence").toBool() && !file.evidence_to_come ? &file.evidence_spectra : nullptr,
-                                     algo_.query_raw_spectrum_ ? &file.query_spectra : nullptr, &file.peak_charges);
+                                     algo_.keepsMeasuredPeaks_() ? &file.query_spectra : nullptr, &file.peak_charges);
     const SpectraCounts_ counts = algo.countSpectra_(file.spectra);
     file.without_lists = counts.ms2 - counts.charge_out_of_range;
     without_lists_ += file.without_lists;
@@ -357,7 +357,7 @@ namespace OpenMS
   void VerSEAlgorithm::DatabaseParts_::calibrate_(const VerSEAlgorithm& algo, const Size i, std::span<const FASTAFile::FASTAEntry> db, const CalibrationPart_* part)
   {
     FileInParts_& file = *files_[i];
-    PeakMap* query = algo.query_raw_spectrum_ ? &file.query_spectra : nullptr;
+    PeakMap* query = algo.keepsMeasuredPeaks_() ? &file.query_spectra : nullptr;
     const CalibrationResult_* const given = algo.calibrationGiven_(i);
     if (given != nullptr && part != nullptr && !part->last) { return; }
     file.calibration = given != nullptr ? *given
@@ -365,6 +365,7 @@ namespace OpenMS
                                                   ctx_.decoy_is_prefix, &file.peak_charges, part);
     algo.applyRecalibration_(file.calibration, file.spectra, query, file.evidence_spectra.empty() ? nullptr : &file.evidence_spectra,
                              &file.ion_evidence, &file.peak_charges);
+    if (!algo.query_raw_spectrum_) { freeInParallel(file.query_spectra); } // (kept for the calibration only)
   }
 
   void VerSEAlgorithm::DatabaseParts_::score_(const VerSEAlgorithm& algo, const Size i, const Size part,
