@@ -12,7 +12,7 @@ How much faster than ProSE a search is depends on its size: many runs in one cal
 
 Without a GPU, an unspecific search of a few files can take longer than with ProSE and `-Search:low_memory` if the free memory does not hold the whole index. With `-Search:low_memory true`, VerSE is as fast (see *Memory* below).
 
-[`benchmarks/verse`](benchmarks/verse/README.md) will contain the raw records, parameters, and scripts of the measurements with VerSE 1.0.3.
+[`benchmarks/verse`](benchmarks/verse/README.md) will contain the raw records, parameters, and scripts of the measurements with VerSE 1.0.4.
 
 ## Install
 
@@ -41,7 +41,7 @@ Unpack the archive; the program is `bin/VerSE` in the folder `verse`.
 - **Coming from ProSE:** replace `ProSE` by `VerSE` in the command. The options are the same, except that `-Search:low_memory` needs a value (`auto`, `true`, or `false`). VerSE takes parameter files (`-ini`) of ProSE. A file contains the defaults of the program that wrote it: remove `fragment:query_spectrum` from files of ProSE and of VerSE before 1.0.3, and `low_memory` and `rescoring:use_pi0` from files of ProSE and of VerSE 1.0.0, to get the defaults of this version. In the results, `VerSE` takes the place of `ProSE`: as the search engine of runs without rescoring, and in the meta value `percolator` of rescored runs (the default), whose search engine is `Percolator`.
 - **Output:** `-out` writes one idXML file per run. `-out_qpx DIR` writes the results as Parquet tables in the [QPX](https://github.com/bigbio/qpx) format instead; for large results, these take less than a tenth of the space.
 - **`-Search:gpu auto`** is the default: open searches and large closed searches use the GPU, small closed searches the CPU. NVIDIA cards of the GTX and RTX 20 series cannot run open searches; the CPU does these. `always` uses the GPU for every search and stops with an error if there is none; `off` searches on the CPU.
-- **Several GPUs:** by default, VerSE uses one NVIDIA card, the one with the most free memory. To use several cards, list them in `CUDA_VISIBLE_DEVICES`, e.g. `CUDA_VISIBLE_DEVICES=0,1`; cards whose memory another program uses are left out. A short open search uses fewer cards than listed.
+- **Several GPUs:** by default, VerSE uses one NVIDIA card, the one with the most free memory. To use several cards, list them in `CUDA_VISIBLE_DEVICES`, e.g. `CUDA_VISIBLE_DEVICES=0,1`; cards whose memory another program uses are left out. A short open search uses fewer cards than listed, and a closed search whose index fits on one card only as many as the CPU cores can keep busy (about one for each 32 cores).
 - **Memory:** VerSE splits the database into parts if the main memory does not hold its index. If only the memory of the GPU is too small, VerSE splits the database if there is enough to search: three files, or more if there are many parts. On NVIDIA cards, one or two large files with 150,000 MS/MS spectra in total are also enough for a few parts. With less, the GPU searches without an index. The log states the plan and the reason. For an unspecific search of few spectra on the CPU, VerSE uses an index that needs less memory instead (`-Search:low_memory auto`), if that is faster. In a SLURM job, VerSE takes the requested memory as its limit.
 
 `VerSE --helphelp` lists all options.
@@ -55,6 +55,8 @@ As for [OpenMS](https://openms.readthedocs.io), with these additional CMake opti
 | `WITH_CUDA` | on if a working CUDA toolkit (12 or later) is found | Linux and Windows |
 | `WITH_METAL` | on for Apple silicon | needs no additional software |
 | `WITH_MIMALLOC` | off | Windows: allocates memory through mimalloc, as the released package does |
+| `JEMALLOC_STATIC_LIBRARY` | found if installed | Linux: the static library of jemalloc, through which VerSE then allocates, as the released packages do |
+| `OPENMS_LIBDEFLATE_LIBRARY` | found if installed | libdeflate, which unpacks the arrays of mzML files faster than zlib |
 
 ## Limits
 
