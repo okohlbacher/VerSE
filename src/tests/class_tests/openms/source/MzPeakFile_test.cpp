@@ -2067,6 +2067,12 @@ START_SECTION([EXTRA] an archive of mzPeakConverter: Numpress and plain chunks; 
   TEST_EQUAL(exp[0].size(), 95)
   TEST_EQUAL(exp[1].size(), 78)
   TEST_TRUE(exp[0].isSorted())
+  file.getOptions().setSortSpectraByMZ(true); // (the peaks are in order already)
+  file.getOptions().setUpdateRanges(false);
+  PeakMap sorted;
+  file.load(OPENMS_GET_TEST_DATA_PATH("MzPeakFile_mzpeakconverter.mzpeak"), sorted);
+  TEST_TRUE(sorted.getSpectra() == exp.getSpectra())
+  TEST_EXCEPTION(Exception::InvalidRange, sorted.getMaxRT())
 
   OnDiscMzPeakExperiment on_disc;
   on_disc.openFile(OPENMS_GET_TEST_DATA_PATH("MzPeakFile_mzpeakconverter.mzpeak"), file.getOptions());

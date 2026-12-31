@@ -26,11 +26,15 @@
 #include <OpenMS/SYSTEM/PathUtils.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <exception>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <sstream>
@@ -40,6 +44,9 @@
 
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+#ifdef _MSC_VER
+  #include <intrin.h> // _mm_prefetch (prefetchForRead)
 #endif
 
 using namespace std;
@@ -79,6 +86,109 @@ namespace OpenMS
       if (start) append(" start=\"", [](const PeptideEvidence& pe) { return pe.getStart(); });
       if (end) append(" end=\"", [](const PeptideEvidence& pe) { return pe.getEnd(); });
     }
+
+    inline void prefetchForRead([[maybe_unused]] const void* line)
+    {
+#if defined(__GNUC__) || defined(__clang__)
+      __builtin_prefetch(line);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+      _mm_prefetch(reinterpret_cast<const char*>(line), _MM_HINT_T0);
+#endif
+    }
+
+    /// The protein hits of a run by accession (the last one, if several hits have it). A search of a large database has millions of
+    /// them, far more than the caches hold, and a peptide hundreds of evidences: find() looks up many at a time, so that they wait for the
+    /// memory together and not one after the other.
+    class ProteinHitsByAccession
+    {
+    public:
+      static constexpr UInt NONE = UInt(-1);
+      static constexpr Size AT_A_TIME = 32;
+
+      ProteinHitsByAccession(const std::vector<ProteinHit>& hits, [[maybe_unused]] const int threads) : hits_(hits)
+      {
+        std::vector<size_t> hashes(hits.size());
+#pragma omp parallel for schedule(static) num_threads(threads) if (hits.size() > 10000)
+        for (SignedSize i = 0; i < static_cast<SignedSize>(hits.size()); ++i) { hashes[i] = hash_(hits[i].getAccession()); }
+        // (each table is filled by one thread, in the order of the hits)
+        std::exception_ptr error;
+#pragma omp parallel for schedule(dynamic, 1) num_threads(threads) if (hits.size() > 10000)
+        for (int t = 0; t < static_cast<int>(tables_.size()); ++t)
+        {
+          try
+          {
+            const auto here = [t](const size_t hash) { return table_(hash) == static_cast<size_t>(t); };
+            std::vector<Slot>& table = tables_[t];
+            table.resize(std::bit_ceil(2 * static_cast<size_t>(std::count_if(hashes.begin(), hashes.end(), here)) + 1)); // (never full)
+            for (Size i = 0; i < hashes.size(); ++i)
+            {
+              if (!here(hashes[i])) { continue; }
+              Slot* slot = &table[hashes[i] & (table.size() - 1)];
+              while (slot->hit != NONE && !(slot->tag == tag_(hashes[i]) && hits[slot->hit].getAccession() == hits[i].getAccession())) { slot = next_(table, slot); }
+              *slot = {tag_(hashes[i]), static_cast<UInt>(i)};
+            }
+          }
+          catch (...) // (no memory)
+          {
+#pragma omp critical (IdXMLFile_store_exception)
+            error = std::current_exception();
+          }
+        }
+        if (error) { std::rethrow_exception(error); }
+      }
+
+      /// The index of the hit of each of the @p n accessions (at most AT_A_TIME) of @p evidences in @p found (NONE: there is none)
+      void find(const PeptideEvidence* evidences, const Size n, std::array<UInt, AT_A_TIME>& found) const
+      {
+        std::array<size_t, AT_A_TIME> hashes;
+        std::array<const Slot*, AT_A_TIME> slots;
+        for (Size k = 0; k < n; ++k) { prefetchForRead(evidences[k].getProteinAccession().data()); }
+        for (Size k = 0; k < n; ++k)
+        {
+          hashes[k] = hash_(evidences[k].getProteinAccession());
+          const std::vector<Slot>& table = tables_[table_(hashes[k])];
+          slots[k] = &table[hashes[k] & (table.size() - 1)];
+          prefetchForRead(slots[k]);
+        }
+        const auto to_candidate = [&](const Size k)
+        {
+          while (slots[k]->hit != NONE && slots[k]->tag != tag_(hashes[k])) { slots[k] = next_(tables_[table_(hashes[k])], slots[k]); }
+        };
+        for (Size k = 0; k < n; ++k)
+        {
+          to_candidate(k);
+          if (slots[k]->hit != NONE) { prefetchForRead(&hits_[slots[k]->hit].getAccession()); }
+        }
+        for (Size k = 0; k < n; ++k)
+        {
+          if (slots[k]->hit != NONE) { prefetchForRead(hits_[slots[k]->hit].getAccession().data()); }
+        }
+        for (Size k = 0; k < n; ++k)
+        {
+          while (slots[k]->hit != NONE && hits_[slots[k]->hit].getAccession() != evidences[k].getProteinAccession())
+          {
+            slots[k] = next_(tables_[table_(hashes[k])], slots[k]);
+            to_candidate(k);
+          }
+          found[k] = slots[k]->hit;
+        }
+      }
+
+    private:
+      struct Slot
+      {
+        std::uint32_t tag = 0; // of the hash of the accession
+        UInt hit = NONE;
+      };
+
+      static size_t hash_(const std::string& accession) { return std::hash<std::string_view>()(accession); }
+      static size_t table_(const size_t hash) { return hash >> (std::numeric_limits<size_t>::digits - 4); }
+      static std::uint32_t tag_(const size_t hash) { return static_cast<std::uint32_t>(hash >> (std::numeric_limits<size_t>::digits - 32)); }
+      template <typename Table, typename S> static S* next_(Table& table, S* slot) { return ++slot == table.data() + table.size() ? table.data() : slot; }
+
+      const std::vector<ProteinHit>& hits_;
+      std::array<std::vector<Slot>, 16> tables_; // by the first bits of the hash
+    };
   } // namespace
 
   IdXMLFile::IdXMLFile() :
@@ -360,15 +470,6 @@ namespace OpenMS
     checkUniqueIdentifiers_(protein_ids);
 
     UInt prot_count = 0;
-    // (views of the accessions of the hits, which outlive it: a copy of each was a third of the time of a 4-thread store
-    // of a 200 MB idXML, in its serial part)
-    std::unordered_map<std::string_view, UInt> accession_to_id;
-    size_t protein_count{0};
-    for (const auto& pi : protein_ids)
-    {
-      protein_count += pi.getHits().size();
-    }
-    accession_to_id.reserve(protein_count); // expect this many keys (avoid rehashing)
 
     // assign the peptide identifications to their runs in one pass, keeping the input order
     std::unordered_map<std::string, Size> run_of_identifier;
@@ -395,8 +496,6 @@ namespace OpenMS
     // write ProteinIdentification Runs
     for (Size i = 0; i < protein_ids.size(); ++i)
     {
-      // the peptide hits (and protein groups) of a run reference the protein hits of that run only
-      accession_to_id.clear();
       os << "\t<IdentificationRun ";
       os << "date=\"" << protein_ids[i].getDateTime().getDate() << "T" << protein_ids[i].getDateTime().getTime() << "\" ";
       os << "search_engine=\"" << writeXMLEscape(protein_ids[i].getSearchEngine()) << "\" ";
@@ -609,11 +708,7 @@ namespace OpenMS
       // last hit of its accession
       const std::vector<ProteinHit>& protein_hits = protein_ids[i].getHits();
       const UInt first_protein_id = prot_count;
-      for (const ProteinHit& hit : protein_hits)
-      {
-        accession_to_id[hit.getAccession()] = prot_count;
-        ++prot_count;
-      }
+      prot_count += static_cast<UInt>(protein_hits.size());
       write_in_blocks(protein_hits.size(), 64, [&](std::string& out, Size j, Scratch& scratch)
       {
         const ProteinHit& hit = protein_hits[j];
@@ -640,6 +735,12 @@ namespace OpenMS
 
       // add ProteinGroup info to metavalues (hack)
       MetaInfoInterface meta = protein_ids[i];
+      std::unordered_map<std::string_view, UInt> accession_to_id; // (views of the accessions of the hits, which outlive it)
+      if (!protein_ids[i].getProteinGroups().empty() || !protein_ids[i].getIndistinguishableProteins().empty())
+      {
+        accession_to_id.reserve(protein_hits.size());
+        for (Size j = 0; j < protein_hits.size(); ++j) { accession_to_id[protein_hits[j].getAccession()] = first_protein_id + static_cast<UInt>(j); }
+      }
       addProteinGroups_(meta, protein_ids[i].getProteinGroups(),
                         "protein_group", accession_to_id, STORE);
       addProteinGroups_(meta, protein_ids[i].getIndistinguishableProteins(),
@@ -654,6 +755,8 @@ namespace OpenMS
       const Size count_wrong_id = peptide_ids.size() - to_write.size() - count_empty;
 
       const std::string& run_identifier = protein_ids[i].getIdentifier();
+      // the peptide hits of a run reference the protein hits of that run only
+      const ProteinHitsByAccession hits_by_accession(protein_hits, SysInfo::ompThreadsOfThisThread());
       const MetaInfoRegistry& registry = MetaInfoInterface::metaRegistry();
       // written as attributes of PeptideIdentification, not as UserParam (UInt(-1) if never registered)
       const UInt spectrum_reference_index = registry.getIndex("spectrum_reference");
@@ -724,16 +827,18 @@ namespace OpenMS
           // the protein hits of the evidences with an accession ("PH_<id>"), in their order, duplicates kept (a peptide may
           // match a protein more than once); empty accessions are not written out (legacy code)
           bool any_reference = false;
-          for (const PeptideEvidence& pe : pes)
+          std::array<UInt, ProteinHitsByAccession::AT_A_TIME> found;
+          for (Size e = 0; e < pes.size(); ++e)
           {
-            const std::string& protein_accession = pe.getProteinAccession();
+            const Size of_these = e % found.size();
+            if (of_these == 0) { hits_by_accession.find(&pes[e], std::min(found.size(), pes.size() - e), found); }
+            const std::string& protein_accession = pes[e].getProteinAccession();
             if (protein_accession.empty()) continue;
-            const auto acc = accession_to_id.find(protein_accession);
-            if (acc != accession_to_id.end())
+            if (found[of_these] != ProteinHitsByAccession::NONE)
             {
               out += any_reference ? " PH_" : " protein_refs=\"PH_";
               any_reference = true;
-              StringUtils::appendToStr(acc->second, out);
+              StringUtils::appendToStr(first_protein_id + found[of_these], out);
             }
             else
             {

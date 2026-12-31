@@ -16,10 +16,12 @@
 #include <algorithm>
 #include <condition_variable>
 #include <exception>
+#include <fstream>
 #include <functional>
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -27,6 +29,9 @@
 
 #ifdef _OPENMP
   #include <omp.h> // KMP_VERSION_MAJOR
+#endif
+#ifdef __linux__
+  #include <sched.h>
 #endif
 
 namespace OpenMS
@@ -42,6 +47,68 @@ namespace OpenMS
       if (!SysInfo::ompThreadCountIsGlobal()) { omp_set_num_threads(threads); }
 #endif
     }
+
+    // The processors (NUMA nodes) of the machine, on Linux. The memory of a processor is slower to reach from another one, and a page belongs
+    // to the processor whose thread touches it first. So where several files are searched at a time, each is read, searched and post-processed on
+    // one processor (353 HLA class II runs on 2 x 32 cores: 18 % less CPU time).
+    struct Processor
+    {
+      static constexpr int ALL = -1;
+
+      /// The number of processors, if the process may use about as many CPUs on each, at least @p threads; else 1. Asked before a thread stays on one
+      static int count([[maybe_unused]] const int threads)
+      {
+#ifdef __linux__
+        const std::vector<cpu_set_t>& sets = cpus_();
+        if (sets.size() < 3) { return 1; }
+        const auto [least, most] = std::minmax_element(sets.begin() + 1, sets.end(), [](const cpu_set_t& a, const cpu_set_t& b) { return CPU_COUNT(&a) < CPU_COUNT(&b); });
+        if (CPU_COUNT(&*least) >= threads && 10 * CPU_COUNT(&*least) >= 9 * CPU_COUNT(&*most)) { return static_cast<int>(sets.size()) - 1; }
+#endif
+        return 1;
+      }
+
+      /// The calling thread stays on @p processor from now on, and so do the threads that it starts (its OpenMP threads, too). ALL: on none
+      static void stay(const int processor)
+      {
+        of_thread_ = processor;
+#ifdef __linux__
+        const std::vector<cpu_set_t>& sets = cpus_();
+        if (sets.size() >= 3) { sched_setaffinity(0, sizeof(cpu_set_t), &sets[processor + 1]); } // (if it fails, the thread is as fast as without)
+#endif
+      }
+
+      /// The processor of the calling thread, or ALL
+      static int ofThread() { return of_thread_; }
+
+    private:
+      static inline thread_local int of_thread_ = ALL;
+#ifdef __linux__
+      /// The CPUs of the process, then those of them on each processor (none if they cannot be read)
+      static const std::vector<cpu_set_t>& cpus_()
+      {
+        static const std::vector<cpu_set_t> sets = []()
+        {
+          std::vector<cpu_set_t> found(1);
+          if (sched_getaffinity(0, sizeof(cpu_set_t), &found[0]) != 0) { return std::vector<cpu_set_t>(); } // (more CPUs than the set holds)
+          for (int node = 0; node < 64; ++node)
+          {
+            std::ifstream list("/sys/devices/system/node/node" + std::to_string(node) + "/cpulist"); // (e.g. 0-31,64-95)
+            cpu_set_t cpus;
+            CPU_ZERO(&cpus);
+            for (int first = 0; list >> first; list.get())
+            {
+              int last = first;
+              if (list.peek() == '-') { list.get(); list >> last; }
+              for (int cpu = first; cpu <= last && cpu < CPU_SETSIZE; ++cpu) { if (CPU_ISSET(cpu, &found[0])) { CPU_SET(cpu, &cpus); } }
+            }
+            if (CPU_COUNT(&cpus) > 0) { found.push_back(cpus); }
+          }
+          return found;
+        }();
+        return sets;
+      }
+#endif
+    };
 
     // A thread for a job that runs OpenMP tasks (a file in flight: the FragmentIndex search, Percolator's cross-validation),
     // with the part of std::thread's interface used here. With LLVM's OpenMP runtime (libomp: Clang, macOS; its omp.h
@@ -59,16 +126,17 @@ namespace OpenMS
     {
     public:
       OmpRootThread() = default;
-      /// @p team: the OpenMP threads that the job starts with (a thread that ran such a job before has them already)
+      /// @p team: the OpenMP threads that the job starts with (a thread that ran such a job before has them already); @p processor: where
+      /// they stay
       template <typename F>
-      explicit OmpRootThread(F&& f, const int team = 0) : job_(std::make_shared<Job_>())
+      explicit OmpRootThread(F&& f, const int team = 0, const int processor = Processor::ofThread()) : job_(std::make_shared<Job_>())
       {
         job_->run = std::function<void()>(std::forward<F>(f));
         Worker_* worker = nullptr;
         {
           Pool_& pool = pool_();
           std::lock_guard<std::mutex> lock(pool.mutex);
-          const auto idle = std::find_if(pool.idle.rbegin(), pool.idle.rend(), [team](const Worker_* w) { return w->team == team; });
+          const auto idle = std::find_if(pool.idle.rbegin(), pool.idle.rend(), [team, processor](const Worker_* w) { return w->team == team && w->processor == processor; });
           if (idle != pool.idle.rend())
           {
             worker = *idle;
@@ -79,6 +147,7 @@ namespace OpenMS
         {
           worker = new Worker_(); // (never destroyed: the thread never ends)
           worker->team = team;
+          worker->processor = processor;
           std::thread(&OmpRootThread::loop_, worker).detach(); // (std::system_error as std::thread's constructor)
         }
         {
@@ -123,6 +192,7 @@ namespace OpenMS
         std::condition_variable cv;
         std::shared_ptr<Job_> job;
         int team = 0;
+        int processor = Processor::ALL;
       };
       struct Pool_
       {
@@ -136,6 +206,7 @@ namespace OpenMS
       }
       static void loop_(Worker_* worker)
       {
+        Processor::stay(worker->processor); // (also ALL: a new thread is where the one that started it is)
         while (true)
         {
           std::shared_ptr<Job_> job;
@@ -146,6 +217,7 @@ namespace OpenMS
           }
           job->run(); // (an exception ends the process, as one that leaves the function of a std::thread)
           job->run = nullptr; // (the captures go here, before join() returns)
+          worker->processor = Processor::ofThread(); // (the job may have left the one that it started on)
           try
           {
             // the next job logs a line that this one repeated, and the counts of repeated lines are written, as if the thread ended
@@ -173,7 +245,7 @@ namespace OpenMS
     {
       OmpRootThread() = default;
       template <typename F>
-      explicit OmpRootThread(F&& f, int /*team*/ = 0) : std::thread(std::forward<F>(f)) {}
+      explicit OmpRootThread(F&& f, int /*team*/ = 0, int /*processor*/ = 0) : std::thread(std::forward<F>(f)) {}
     };
 #endif
   } // namespace Internal::VerSEAlgorithmHelpers

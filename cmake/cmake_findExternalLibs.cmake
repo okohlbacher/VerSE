@@ -162,6 +162,23 @@ else()
 endif()
 
 #------------------------------------------------------------------------------
+# libdeflate (optional): unpacks zlib streams that are in memory as a whole, such as the arrays of an mzML file, in about half
+# of zlib's time (ZlibCompression::uncompressData()). A package takes a static one with -DOPENMS_LIBDEFLATE_LIBRARY=<libdeflate.a>, which must be
+# position-independent; that of Ubuntu is not, so the shared library comes first here.
+find_path(OPENMS_LIBDEFLATE_INCLUDE_DIR NAMES libdeflate.h)
+find_library(OPENMS_LIBDEFLATE_LIBRARY NAMES deflate libdeflate deflatestatic libdeflatestatic libdeflate.a)
+mark_as_advanced(OPENMS_LIBDEFLATE_INCLUDE_DIR OPENMS_LIBDEFLATE_LIBRARY)
+if(OPENMS_LIBDEFLATE_INCLUDE_DIR AND OPENMS_LIBDEFLATE_LIBRARY)
+  add_library(OpenMS_libdeflate UNKNOWN IMPORTED)
+  set_target_properties(OpenMS_libdeflate PROPERTIES
+    IMPORTED_LOCATION "${OPENMS_LIBDEFLATE_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${OPENMS_LIBDEFLATE_INCLUDE_DIR}"
+    INTERFACE_COMPILE_DEFINITIONS OPENMS_WITH_LIBDEFLATE)
+  set(OPENMS_LIBDEFLATE_TARGET OpenMS_libdeflate)
+endif()
+message(STATUS "libdeflate: ${OPENMS_LIBDEFLATE_LIBRARY}")
+
+#------------------------------------------------------------------------------
 # bzip2
 find_package(BZip2 REQUIRED)
 

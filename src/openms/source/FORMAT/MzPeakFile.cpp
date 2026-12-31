@@ -257,15 +257,15 @@ namespace OpenMS
     }
 
     /// Hands the decoded Parquet buffers back to the system when the index and the readers declared after it are gone.
-    /// The library's process-wide decode pool otherwise keeps the buffers of its recent peak (up to the row group
+    /// The library's process-wide decode pools otherwise keep the buffers of their recent peak (up to the row group
     /// cache's budget of 1 GiB) until a later read. Only the last of the reads that run at a time does so: the others
     /// leave them to the reads still running. A file has about 1,100 of these buffers, and each munmap() interrupts every
     /// CPU that runs a thread of the process, which slowed down all threads of a search that reads 10 files at a time (and
-    /// the next file had to fault the memory in again). What is kept meanwhile is bounded by the pool's recent peak.
+    /// the next file had to fault the memory in again). What is kept meanwhile is bounded by the pools' recent peak.
     struct ReleaseDecodeBuffers
     {
       ReleaseDecodeBuffers() { ++reads; }
-      ~ReleaseDecodeBuffers() { if (--reads == 0) { MzPeak::Util::decode_pool().ReleaseUnused(); } }
+      ~ReleaseDecodeBuffers() { if (--reads == 0) { MzPeak::Util::release_decode_pools(); } }
       ReleaseDecodeBuffers(const ReleaseDecodeBuffers&) = delete;
       ReleaseDecodeBuffers& operator=(const ReleaseDecodeBuffers&) = delete;
       static inline std::atomic<int> reads{0}; ///< running in this process
@@ -627,12 +627,9 @@ namespace OpenMS
         throw Exception::ParseError(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, md.id,
                                     "mzPeak spectrum with " + std::to_string(mz.size()) + " m/z and " + std::to_string(intensity.size()) + " intensity values");
       }
-      out.resize(n);
-      for (Size i = 0; i < n; ++i)
-      {
-        out[i].setMZ(mz[i]);
-        out[i].setIntensity(intensity[i]);
-      }
+      out.clear(false);
+      out.reserve(n); // (written once: resize() would fill the new memory with empty peaks first)
+      for (Size i = 0; i < n; ++i) { out.emplace_back(mz[i], intensity[i]); }
       const std::vector<double>& mobility = in->ion_mobility_array();
       if (!mobility.empty() && mobility.size() == n)
       {
@@ -710,6 +707,7 @@ namespace OpenMS
         s.clear(false);
         s.shrink_to_fit(); // (clear(false) keeps the capacity of peaks decoded for an ion mobility range)
       }
+      else if (options.getSortSpectraByMZ()) { s.sortByPosition(); }
       return true;
     }
 
@@ -1241,6 +1239,7 @@ namespace OpenMS
           // this thread's reader (the library's concurrency model: one per thread), made with the thread's first
           // spectrum whose peaks are decoded (see below) and kept for the later batches
           MzPeak::Spectra* local = nullptr;
+          MzPeak::SpectrumMetadata md; // a spectrum's record (kept: the next one takes over the memory of its texts and lists)
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, chunk)
 #endif
@@ -1253,7 +1252,7 @@ namespace OpenMS
               MSSpectrum& s = out[k];
               const Size i = kept_[first + k];
               // the spectrum's record, completed (a copy of its own: the map is shared)
-              MzPeak::SpectrumMetadata md = metadata(i);
+              md = metadata(i);
               if (extras_) { extras_->fill(md); }
               const bool no_peaks = withoutPeaks(md, options_, metadata_only);
               // (the peaks are still decoded if an ion mobility range has to see per-peak mobilities, as FileHandler
@@ -1776,7 +1775,7 @@ namespace OpenMS
     exp.setChromatograms(std::move(chromatograms));
     exp.setLoadedFileType(FileTypes::MZPEAK); // (not by content: DocumentIdentifier would open the ZIP as a compressed single file)
     exp.setLoadedFilePath(filename);
-    exp.updateRanges();
+    if (options.getUpdateRanges()) { exp.updateRanges(); }
   }
 
   void MzPeakFile::transform(const std::string& filename, Interfaces::IMSDataConsumer* consumer)

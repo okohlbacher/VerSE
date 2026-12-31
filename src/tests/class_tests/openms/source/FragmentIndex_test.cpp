@@ -519,6 +519,56 @@ END_SECTION
 
 // Stop codons ('*') and other symbols have no residue mass. A peptide containing one used to be
 // indexed, and scoring it aborted VerSE, because AASequence parses '*' as a weightless X.
+START_SECTION([EXTRA] generatePeptides() gives an empty index the peptides that it adds to one that has some)
+{
+  // An empty index: each peptide is written to its place by mass, bucket by bucket. Else all are merged and sorted together: the peptides
+  // of the first call then lie next to the same ones of the second
+  std::vector<FASTAFile::FASTAEntry> db;
+  UInt64 random = 1;
+  const std::string residues = "ACDEFGHIKLMNPQRSTVWYLSKAEGMRX";
+  for (Size i = 0; i < 60; ++i)
+  {
+    std::string sequence = i % 2 == 0 ? "M" : "";
+    for (Size k = 0; k < 40 + 10 * i; ++k)
+    {
+      random = random * 6364136223846793005ull + 1442695040888963407ull;
+      sequence += residues[(random >> 33) % residues.size()];
+    }
+    if (i > 10) { sequence += db[i - 7].sequence.substr(0, 60); } // (repeats)
+    db.push_back({"P" + std::to_string(i), "", sequence});
+  }
+  for (const std::string specificity : {"full", "none"})
+  {
+    for (const std::string deduplicate : {"true", "false"})
+    {
+      FragmentIndex_test fi;
+      Param p = fi.getParameters();
+      p.setValue("peptide:enzyme_specificity", specificity);
+      p.setValue("peptide:deduplicate", deduplicate);
+      p.setValue("peptide:min_size", 7);
+      p.setValue("peptide:max_size", 25);
+      p.setValue("modifications:variable", std::vector<std::string>{"Oxidation (M)", "Acetyl (Protein N-term)", "Deamidated (N)"});
+      fi.setParameters(p);
+      fi.setSpanCollapseMinSubsets(3);
+      fi.generatePeptides(db);
+      const std::vector<FragmentIndex::Peptide> once = fi.getPeptides();
+      fi.generatePeptides(db);
+      const std::vector<FragmentIndex::Peptide>& twice = fi.getPeptides();
+      const auto key = [](const FragmentIndex::Peptide& a) { return std::make_tuple(a.precursor_mz_, a.protein_idx, a.sequence_.first, a.sequence_.second, a.mod_bitmask_); };
+      TEST_TRUE(once.size() > 1000)
+      TEST_EQUAL(fi.spanRepeatCount() > 0, deduplicate == "true")
+      TEST_EQUAL(twice.size(), 2 * once.size())
+      Size differences = 0;
+      for (Size i = 0; i < once.size() && 2 * i + 1 < twice.size(); ++i)
+      {
+        differences += key(twice[2 * i]) != key(once[i]) || key(twice[2 * i + 1]) != key(once[i]) || (i > 0 && key(once[i]) < key(once[i - 1])) ? 1 : 0;
+      }
+      TEST_EQUAL(differences, 0)
+    }
+  }
+}
+END_SECTION
+
 START_SECTION([EXTRA] build() skips peptides containing stop codons or other symbols)
 {
   // Tryptic products: "ACDEFGR", "HIL*MNPQK" (stop codon), "STVWYGHIK", "LMNP#QR" (other symbol)
@@ -6982,15 +7032,15 @@ START_SECTION((VerSEResources::SearchSize estimateSize(std::span<const FASTAFile
   param.setValue("peptide:deduplicate", "false");
   // the estimate leaves nothing behind: a database without peptides
   TEST_EQUAL(index.estimateSize({}).peptides, 0)
-  // The sample is the same with every standard library: of 5,000 of the proteins, each twice, the 2,076,341 sequences of 8 to 25
-  // residues whose std::hash of libstdc++ is a multiple of 8 stand for all
+  // The sample is the same with every standard library: of 5,000 of the proteins, each twice, the 2,072,156 sequences of 8 to 25
+  // residues stand for all whose first 8 residues have a std::hash of libstdc++ that is a multiple of 8
   param.setValue("modifications:variable", std::vector<std::string>{});
   param.setValue("modifications:fixed", std::vector<std::string>{});
   param.setValue("peptide:enzyme_specificity", "none");
   param.setValue("peptide:min_size", 8);
   param.setValue("peptide:max_size", 25);
   index.setParameters(param);
-  TEST_EQUAL(index.estimateSize(db, 0, 10000).peptides, 2 * 8 * 2076341)
+  TEST_EQUAL(index.estimateSize(db, 0, 10000).peptides, 2 * 8 * 2072156)
 }
 END_SECTION
 

@@ -212,9 +212,11 @@ static Queried query(FragmentIndex& index, const Search& s)
   return q;
 }
 
-/// An index of @p s on the device: with 'always' it is there or an error, then 'auto', where a batch that fails twice is none
-static void build(FragmentIndex& index, const Search& s)
+/// An index of @p s on the device: with 'always' it is there or an error, then 'auto', where a batch that fails twice is none. An open search
+/// takes one device per 40 batches times its square, in all @p files
+static void build(FragmentIndex& index, const Search& s, const Size files = 1)
 {
+  index.setNumFiles(files);
   index.setParameters(parameters(s.values, "always"));
   index.build(s.db);
   index.setParameters(parameters(s.values, "auto"));
@@ -381,7 +383,7 @@ START_SECTION(([EXTRA] an open search on several devices: the hits of the CPU fo
       Internal::GPU::Devices devices(std::make_shared<VerSETest::FakeCards>(std::vector(idle.begin(), idle.begin() + n)));
       const Hooked hooked([&](Hooks& h) { h.gpus = &devices; h.open_batch = batch; });
       FragmentIndex index;
-      build(index, s);
+      build(index, s, batch < 60 ? 64 : 1); // (43 batches of 7 in each of 64 files: work for all devices)
       const std::string name = std::to_string(n) + " devices, batches of " + std::to_string(batch) + ": ";
       cases.check(name + "devices before a query", index.openSearchGPUs(), 0);
       const Queried q = query(index, s);
@@ -391,7 +393,7 @@ START_SECTION(([EXTRA] an open search on several devices: the hits of the CPU fo
     }
   }
 
-  // Three devices with 15 batches of 20 spectra: after a query, some fail
+  // Three devices with 15 batches of 20 spectra in each of 24 files: after a query, some fail
   struct { std::string name; SetHooks set; Size lost, others_go_on, cpu_goes_on; int left; } const rows[] = {
     {"none", {}, 0, 0, 0, 3},
     {"one", [](Hooks& h) { h.device_fault = 1; }, 3 * 20, 1, 0, 2},
@@ -404,7 +406,7 @@ START_SECTION(([EXTRA] an open search on several devices: the hits of the CPU fo
     const LogText log;
     {
       FragmentIndex index;
-      build(index, s);
+      build(index, s, 24);
       cases.check(row.name + ": done before", query(index, s).done, 300);
       if (row.set) { row.set(FragmentIndex_test::hooks()); }
       Size done = 0, wrong = 0;
@@ -457,7 +459,7 @@ START_SECTION(([EXTRA] an open search on several devices: the hits of the CPU fo
   Internal::GPU::Devices devices(std::make_shared<VerSETest::FakeCards>(std::vector(idle.begin(), idle.begin() + 4)));
   const Hooked hooked([&](Hooks& h) { h.gpus = &devices; h.open_batch = 7; });
   FragmentIndex index;
-  build(index, s);
+  build(index, s, 16);
   index.setParameters(parameters(s.values, "always"));
   for (int round = 0; round < 4; ++round)
   {

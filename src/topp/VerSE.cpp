@@ -78,6 +78,11 @@
 #include <strings.h>
 #include <unistd.h>
 #define VERSE_GLIBC_MALLOC
+#ifdef VERSE_JEMALLOC
+#include <fcntl.h>
+#include <sys/prctl.h>
+#include <sys/sysinfo.h>
+#endif
 #endif
 
 #if defined(__has_feature)
@@ -262,6 +267,115 @@ namespace
 }
 #endif
 
+#if defined(VERSE_GLIBC_MALLOC) && defined(VERSE_JEMALLOC)
+// jemalloc, linked into this program (CMakeLists.txt), takes the place of glibc's malloc here and in all libraries of the process. With
+// many files in flight, the threads that free the spectra and hits are not those that allocated them, and with glibc's malloc they wait for the
+// locks of each other's arenas. The options are those that made the search of many files fastest: what is freed stays with the
+// process until malloc_trim(), and each CPU has an arena, so that a thread gets memory of its own processor (NUMA node). The environment
+// variable MALLOC_CONF overrides them. No change of results.
+namespace
+{
+  char malloc_options[160] = "dirty_decay_ms:-1,muzzy_decay_ms:-1"; // (more of them: chooseMallocOptions())
+
+  // Large pages (2 MiB), which save most of the page faults: where the kernel gives them only on request, jemalloc asks for them, but only while
+  // enough memory is free in blocks of that size. Where the kernel has to move the memory of others to make one, they cost more than they save.
+  std::atomic<bool> large_pages{false}; ///< jemalloc asks for them
+
+  /// Reads the file @p name into @p text, a string. Without malloc() and the C++ library, as freeInLargeBlocks()
+  template <size_t N>
+  bool readText(const char* name, char (&text)[N])
+  {
+    const int file = open(name, O_RDONLY | O_CLOEXEC);
+    if (file < 0) { return false; }
+    size_t length = 0;
+    for (ssize_t n = 0; length < N - 1 && (n = read(file, text + length, N - 1 - length)) > 0;) { length += n; }
+    close(file);
+    text[length] = '\0';
+    return length > 0;
+  }
+
+  /// Whether at least a @p part th of the memory of the machine is free in blocks of 2 MiB or more
+  bool freeInLargeBlocks(const unsigned part)
+  {
+    char text[8192]; // a line per zone, e.g. "Node 0, zone Normal", with the number of free blocks of 1, 2, 4, ... pages
+    struct sysinfo info;
+    if (sysconf(_SC_PAGESIZE) != 4096 || sysinfo(&info) != 0 || !readText("/proc/buddyinfo", text)) { return false; }
+    unsigned long long bytes = 0;
+    for (const char* zone = text; (zone = strstr(zone, "zone")) != nullptr;)
+    {
+      zone += 4;
+      while (*zone == ' ') { ++zone; }
+      zone += strcspn(zone, " \n"); // (its name)
+      char* end = nullptr;
+      for (int order = 0; *zone == ' ' && zone[strspn(zone, " ")] != '\n'; ++order, zone = end)
+      {
+        const unsigned long long blocks = strtoull(zone, &end, 10);
+        if (end == zone) { return false; }
+        if (order >= 9) { bytes += blocks << (order + 12); }
+      }
+    }
+    return bytes / info.mem_unit >= info.totalram / part;
+  }
+
+  void endLargePagesIfShort()
+  {
+    if (large_pages && !freeInLargeBlocks(32)) { large_pages = prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0; } // (for the whole process)
+  }
+}
+
+extern "C"
+{
+  int mallctl(const char* name, void* old_value, size_t* old_length, void* new_value, size_t new_length);
+  extern const char* malloc_conf;
+  const char* malloc_conf = malloc_options;
+
+  /// In place of glibc's, also for libOpenMS, which calls it where memory is short: the free memory of all arenas goes back to the system, on
+  /// the OpenMP threads of the calling thread. (A search of 87 files waited 115 of its 1,126 s for glibc's, which takes one thread, 20 to 40 GB/s.)
+  __attribute__((visibility("default"))) int malloc_trim(size_t) noexcept
+  {
+    static std::mutex one_at_a_time; // (the search and the writer of its files call it: who comes second waits, then finds little left)
+    const std::lock_guard<std::mutex> lock(one_at_a_time);
+    unsigned arenas = 0;
+    size_t length = sizeof(arenas);
+    if (mallctl("arenas.narenas", &arenas, &length, nullptr, 0) != 0) { return 0; }
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int arena = 0; arena < static_cast<int>(arenas); ++arena)
+    {
+      char name[32];
+      snprintf(name, sizeof(name), "arena.%d.purge", arena);
+      mallctl(name, nullptr, nullptr, nullptr, 0);
+    }
+    endLargePagesIfShort();
+    return 1;
+  }
+}
+
+namespace
+{
+  /// Runs before the first malloc(), which reads malloc_conf
+  void chooseMallocOptions()
+  {
+    char text[256];
+    auto add = [length = strlen(malloc_options)](const char* format, const int value = 0) mutable
+    {
+      length += snprintf(malloc_options + length, sizeof(malloc_options) - length, format, value);
+    };
+    // An arena for each CPU: their number has to be given, as jemalloc has none of them if the process may not use all CPUs
+    if (readText("/sys/devices/system/cpu/possible", text)) // (e.g. 0-127)
+    {
+      const int cpus = atoi(text + strcspn(text, "-,") + (strpbrk(text, "-,") != nullptr)) + 1;
+      if (cpus < 4096 && strchr(text, ',') == nullptr) { add(",percpu_arena:percpu,narenas:%d", cpus); }
+    }
+    if (readText("/sys/kernel/mm/transparent_hugepage/enabled", text) && strstr(text, "[madvise]") != nullptr && freeInLargeBlocks(4))
+    {
+      add(",thp:always");
+      large_pages = true;
+    }
+  }
+  __attribute__((section(".preinit_array"), used)) void (*const before_first_malloc)() = chooseMallocOptions;
+}
+#endif
+
 #ifdef VERSE_GLIBC_MALLOC
 namespace
 {
@@ -316,9 +430,12 @@ namespace
   public:
     ~MallocTrimmer() { if (thread_.joinable()) { thread_.join(); } }
 
-    /// Starts a trim if memory is short, unless one runs (from any thread: the consumer may run on two)
+    /// Starts a trim if memory is short, unless one runs (from any thread: the consumer may run on several)
     void trigger()
     {
+#ifdef VERSE_JEMALLOC
+      endLargePagesIfShort();
+#endif
       size_t resident_kb = 0, available_kb = 0;
       std::string source;
       if (mallocDefaultsKept() || !SysInfo::getProcessMemoryConsumption(resident_kb) || !SysInfo::getAvailableMemory(available_kb, source)
@@ -326,7 +443,17 @@ namespace
       const std::lock_guard<std::mutex> lock(mutex_); // (thread_ is joined and set by one caller at a time)
       if (running_.exchange(true)) { return; }
       if (thread_.joinable()) { thread_.join(); } // (the trim before, ended)
-      try { thread_ = std::thread([this]() { malloc_trim(0); running_ = false; }); }
+      try
+      {
+        thread_ = std::thread([this]()
+        {
+#ifdef _OPENMP
+          omp_set_num_threads(std::min(8, omp_get_max_threads())); // (of jemalloc's: next to the searches)
+#endif
+          malloc_trim(0);
+          running_ = false;
+        });
+      }
       catch (...) { running_ = false; } // no thread: no trim
     }
 
@@ -572,10 +699,10 @@ key), also without '-qpx_extended'.
 @note Decoys: '-keep_decoys' keeps the decoy PSMs and decoy proteins that pass the FDR thresholds in a final result, e.g.
 for showing target and decoy score distributions (see "Final results vs. intermediates").
 @note Several input files: give all files that share the database and the search parameters to one call ('-in a.mzML b.mzML ...'). The fragment index is then built once instead of once per file, and with more than one thread the next mzML file is read while the current one is searched. Each file's outputs depend on '-Search:FDR:protein' (see "Final results vs. intermediates"), and the whole run usually takes less time than one call per file. Compare search engines in the same mode.
-@note Threads: '-threads' sets the threads of the search ('-threads 0': the physical cores the process may use, without their hardware threads); an mzML file read while the search runs takes its threads from these if they are fewer than the physical cores the process may use (otherwise, and for eight or more files, two to ten of which are read at a time, it is read with up to eight threads of its own; where several GPUs search a database in parts, the files read at a time share half of the threads). The post-processing of a file next to the search of the next one (from 12 threads on) and, on a GPU, the writers run on top of the search threads, and so do the readers from as many threads as physical cores; a run then gains from the hardware threads (SMT) of the cores where the process may use them, so a scheduler allocation should include the hardware threads of its cores. For many files on a machine with many cores, several processes at 16-32 threads, each searching a share of the files, finish sooner than one process at 64 threads. With many threads on a shared machine, set the environment variable OMP_WAIT_POLICY=passive (on Windows, VerSE does so itself): idle OpenMP threads then sleep instead of spinning, which saves CPU time at about the same wall time. Do not bind threads (OMP_PROC_BIND, OMP_PLACES, GOMP_CPU_AFFINITY), which made VerSE slower. With several input files and at least 12 threads, the post-processing of a file (protein mapping, Percolator, FDR) runs on max(9, threads/4) additional threads (in a GPU search of many files, with GNU OpenMP, a third of the threads) next to the search of the next file, which is then in memory as well; not with bound threads or 'low_memory'. Where the number of threads is limited (ulimit -u, or the pids.max of a container), fewer files are in flight (a search of many files with 96 threads has up to about 1,700 threads, most of them idle), then the search uses fewer threads.
+@note Threads: '-threads' sets the threads of the search ('-threads 0': the physical cores the process may use, without their hardware threads); an mzML file read while the search runs takes its threads from these if they are fewer than the physical cores the process may use (otherwise, and for eight or more files, two to ten of which are read at a time, it is read with up to eight threads of its own; where several GPUs search a database in parts, the files read at a time share half of the threads). The post-processing of a file next to the search of the next one (from 12 threads on) and, on a GPU, the writers run on top of the search threads, and so do the readers from as many threads as physical cores; a run then gains from the hardware threads (SMT) of the cores where the process may use them, so a scheduler allocation should include the hardware threads of its cores. For many files on a machine with many cores, several processes at 16-32 threads, each searching a share of the files, finish sooner than one process at 64 threads. With many threads on a shared machine, set the environment variable OMP_WAIT_POLICY=passive (on Windows, VerSE does so itself): idle OpenMP threads then sleep instead of spinning, which saves CPU time at about the same wall time. Do not bind threads (OMP_PROC_BIND, OMP_PLACES, GOMP_CPU_AFFINITY), which made VerSE slower. With several input files and at least 12 threads, the post-processing of a file (protein mapping, Percolator, FDR) runs on max(9, threads/4) additional threads (in a GPU search of many files, with GNU OpenMP, a third to a ninth of the threads, fewer the more files are in flight) next to the search of the next file, which is then in memory as well; not with bound threads or 'low_memory'. Where the number of threads is limited (ulimit -u, or the pids.max of a container), fewer files are in flight (a search of many files with 96 threads has up to about 1,700 threads, most of them idle), then the search uses fewer threads.
 @note Large databases: if the available memory does not hold the index of the whole database, or the GPU cannot hold the search, VerSE splits the database into the fewest parts that fit, searches them one after the other and merges the candidates ('-Search:database:chunk_size' 0). So it does where the GPU does not hold the fragment index of the whole database, but that of each part, which makes the search faster: for three or more files, on an NVIDIA GPU also for fewer with at least 150,000 MS2 spectra in total (more for more than 9 parts, or 5 with a calibration). These are up to 16 parts, or 32 of a large metagenome; with a calibration up to 8. The results are those of the whole database. (With a calibration of the masses, each part is indexed twice, which costs a search of a few files time. With more than 8 parts or '-Search:calibration:recalibrate curve', the mass errors are measured on a sample of the proteins as large as a part, so that slightly different corrections change about 1 % of the PSMs.) The available memory is that of the machine, or less within a cgroup or a Slurm job. '-Search:database:chunk_size' sets the size of the parts instead. The database is never split by itself with chimeric:enabled, low_memory 'true' or rescore_reuse:mode joint or static, nor where another search of the whole database is estimated to be faster than the parts: without a GPU, an unspecific search of few spectra is one with low_memory; where other programs fill a small NVIDIA GPU, many cores do an unspecific search of many files alone. The log line 'Plan' says so.
 @note Memory in chunked multi-file runs: '-Search:database:chunk_size' bounds the fragment-index memory only. With multiple '-in' files and chunking active, the preprocessed MS2 spectra of the input files stay in memory while they are searched against all partitions; if the memory does not hold those of all files, the files are searched in groups, one after the other. In fragment-index mode the search merges preliminary matches from all partitions. It retains up to '-Search:scoring:max_candidates_per_spectrum' compact matches per spectrum and scores them once after querying the last partition. Charge and isotope hypotheses remain distinct. Earlier versions applied the limit separately to each partition. The global limit can reduce accepted PSM counts. To score more candidates, increase '-Search:scoring:max_candidates_per_spectrum' and allow for additional memory and scoring time. The nonspecific peptide-mass mode still scores each partition separately. Allow about 32 bytes per retained candidate (about 1.6 GB for one million spectra at a cap of 50), plus container overhead. (Very large cohorts can also be split across separate invocations, see the sharded-FDR workflow below.)
-@note Memory: on Linux with glibc, VerSE sets glibc's malloc top pad to 64 MiB (mallopt M_TOP_PAD), so that the heap of a thread's arena is made writable at once instead of page by page (with many threads the latter kept the kernel busy; no change of results). Not if the environment sets the top pad itself (GLIBC_TUNABLES=glibc.malloc.top_pad=...), nor with OPENMS_MALLOC_DEFAULTS=0. Once the process holds more than 3/4 of the memory it may use (within the limits of its cgroup and its SLURM job), the memory that glibc's malloc keeps free is returned to the system (malloc_trim(), on a thread of its own) after each file whose outputs are written during the search (several inputs with '-out' or '-out_qpx', '-Search:FDR:protein' 0, no '-out_merged' and no '-qpx_extended'), and once after the search. Not with OPENMS_MALLOC_DEFAULTS=0. With the database in parts, it is also returned before each further group of files, if the files keep the spectra of the fragment evidence between the parts, and in the last part where the memory left does not hold a further file in flight. With several input files and at least 12 threads, each file in flight holds its spectra and PSMs: once a search runs on a GPU up to 3/8 of the threads, at least six (three without a GPU or in an open search on one GPU, two more than GPUs in an open search on several), next to the spectra of up to 40 files read ahead, and fewer where the memory available does not hold as many (each counted as twice the spectra of the largest file, which are estimated from those of the first one and the sizes of the files). With the database in parts, all files of a group are in memory until the last part is searched; there, more of them are in flight if the memory left at that moment holds what each still takes. Huge pages for glibc's malloc, which cut the page faults of a large search (a 64-thread HeLa search was 8 % faster), can be requested with GLIBC_TUNABLES=glibc.malloc.hugetlb=1 (glibc 2.35 or later, transparent huge pages 'madvise' or 'always'). A search that cannot fit the memory limit of its cgroup or SLURM job ends with an error that names the memory.
+@note Memory: on Linux with glibc, VerSE sets glibc's malloc top pad to 64 MiB (mallopt M_TOP_PAD), so that the heap of a thread's arena is made writable at once instead of page by page (with many threads the latter kept the kernel busy; no change of results). Not if the environment sets the top pad itself (GLIBC_TUNABLES=glibc.malloc.top_pad=...), nor with OPENMS_MALLOC_DEFAULTS=0. Once the process holds more than 3/4 of the memory it may use (within the limits of its cgroup and its SLURM job), the memory that glibc's malloc keeps free is returned to the system (malloc_trim(), on a thread of its own) after each file whose outputs are written during the search (several inputs with '-out' or '-out_qpx', '-Search:FDR:protein' 0, no '-out_merged' and no '-qpx_extended'), and once after the search. Not with OPENMS_MALLOC_DEFAULTS=0. With the database in parts, it is also returned before each further group of files, if the files keep the spectra of the fragment evidence between the parts, and in the last part where the memory left does not hold a further file in flight. With several input files and at least 12 threads, each file in flight holds its spectra and PSMs: once a search runs on a GPU up to 3/8 of the threads, at least six (three without a GPU or in an open search on one GPU, two more than GPUs in an open search on several), next to the spectra of up to 40 files read ahead, and fewer where the memory available does not hold as many (each counted as twice the spectra of the largest file, which are estimated from those of the first one and the sizes of the files). With the database in parts, all files of a group are in memory until the last part is searched; there, more of them are in flight if the memory left at that moment holds what each still takes. Huge pages for glibc's malloc, which cut the page faults of a large search (a 64-thread HeLa search was 8 % faster), can be requested with GLIBC_TUNABLES=glibc.malloc.hugetlb=1 (glibc 2.35 or later, transparent huge pages 'madvise' or 'always'). A VerSE that was built with jemalloc (on Linux, where its static library is installed) uses that instead of glibc's malloc, with large pages where the kernel gives them on request (transparent huge pages 'madvise') and a quarter of the memory of the machine is free in blocks of 2 MiB when it starts; then the environment variable MALLOC_CONF sets jemalloc's options, and the settings of glibc's malloc have no effect. A search that cannot fit the memory limit of its cgroup or SLURM job ends with an error that names the memory.
 @note Exit: on Linux, VerSE hands the release of its memory at the end to a short-lived helper process, so that its caller sees the end earlier (40-80 ms for a small search, about 0.8 s for a 250,000-spectrum run; exit code and outputs unchanged). OPENMS_FAST_EXIT=0 (or false, no, off) turns this off. Caveat: the helper is a process of its own for that moment, so a parent that does not reap the children it adopts (an init process or subreaper that waits only for its own child) keeps one zombie process per run; shells, systemd, Slurm and Apptainer reap it. Not used under a debugger or tracer, nor under a seccomp filter (as in some container runtimes and systemd services).
 @note Windows: OpenMP threads that wait for work sleep, as with OMP_WAIT_POLICY=PASSIVE, unless this environment variable is set (ACTIVE: they spin).
 @note Distributed (sharded) searches: '-Search:FDR:protein' 0 on each node, then @ref TOPP_ProteomicsLFQ ('-psmFDR' and '-proteinFDR' 0.01, '-picked_proteinFDR' true, the same FASTA) on the intermediates of all shards (see "Final results vs. intermediates").
@@ -1770,6 +1897,7 @@ class VerSE :
       VerSEAlgorithm sse;
       sse.setParameterNamePrefix("Search:"); // a parameter the search refuses is named as it is set here
       sse.setParameters(search_params);
+      sse.setOnlySearch(true);
 
       // -out_pin is the input of a later rescoring: the PSMs before the rescoring and before any FDR filter. Both
       // Search:rescore (Percolator q-values as scores, only the best hit per spectrum) and FDR:PSM (removes PSMs,
@@ -1968,10 +2096,10 @@ class VerSE :
       if (early_idxml_files || early_qpx_files)
       {
         const bool test_mode = getFlag_("test");
-        // Two files at a time (setFileResultConsumer(): concurrent) where each is written to files of its own and nothing
+        // Several files at a time (setFileResultConsumer(): concurrent) where each is written to files of its own and nothing
         // needs them in order: not with the QPX stream (quantms.psm.parquet, appended in input order). The write of an idparquet
-        // output builds the PSM table of its file in memory (see PSMArrowIO), so two of these tables are there at a time
-        // (three with that of the last file, which a search on a GPU writes next to the two before).
+        // output builds the PSM table of its file in memory (see PSMArrowIO), so as many of these tables are there
+        // at a time (and that of the last file, which a search on a GPU writes next to those before).
         const bool concurrent_outputs = !early_qpx_files;
         sse.setFileResultConsumer([&, test_mode, early_idxml_files, early_qpx_files](Size i, const VerSEAlgorithm::SearchResult& result)
         {

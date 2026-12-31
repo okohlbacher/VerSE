@@ -45,11 +45,11 @@ namespace OpenMS
     Size readsAtATime(const Size files, const Size threads) { return files >= 8 ? std::clamp<Size>(std::min(files / 4, threads / 9), 2, 10) : 1; }
 
     // The most threads that a search of several files with @p threads threads has: those of the calling thread, the build of the
-    // index and three searches with all threads (CPU), a quarter each for a single reader and the release of hits, up to eight per reader ahead, the writers; and
-    // for each file in flight a third of the threads and the feeder of its query (VerSEAlgorithm::scoreSpectraAgainstIndex_()).
+    // index and three searches with all threads (CPU), a quarter each for a single reader and the release of hits, up to eight per reader ahead, the writers, the
+    // return of free memory to the system (malloc_trim(): one with eight, and one that waits for it); and for each file in flight a third of the threads and the feeder of its query (VerSEAlgorithm::scoreSpectraAgainstIndex_()).
     Size threadsTaken(const Size threads, const Size reads, const Size files_in_flight)
     {
-      return threads * 9 / 2 + 8 * reads + 16 + files_in_flight * (threads / 3 + VerSEResources::feederThreads(static_cast<int>(threads)));
+      return threads * 9 / 2 + 8 * reads + 8 + 9 + 4 * VerSEResources::writers(threads) + files_in_flight * (threads / 3 + VerSEResources::feederThreads(static_cast<int>(threads)));
     }
   }
 
@@ -101,7 +101,8 @@ namespace OpenMS
     limits.most = std::clamp<Size>(files - std::min(files, limits.read_ahead), 1, std::max<Size>(6, threads * 3 / 8));
     limits.few_threads = threadsTaken(threads, limits.reads, limits.most) > startable;
     while (limits.most > 1 && threadsTaken(threads, limits.reads, limits.most) > startable) { --limits.most; }
-    if (limits.most >= 6) { limits.ahead = std::clamp<Size>(limits.most / 3, 2, 6); }
+    // (up to 12: a search of 30 HLA class II runs on 64 cores and an A30 took 6.6 s, with up to 6 7.2 s)
+    if (limits.most >= 6) { limits.ahead = std::clamp<Size>(limits.most / 3, 2, 12); }
     return limits;
   }
 
@@ -236,6 +237,12 @@ namespace OpenMS
   {
     return !platform.gpu_shares_memory && cores >= CORES_FIRST && files >= CORES_FIRST_FILES && total <= CORES_FIRST_GPU && free < total / 2
            && deviceIndexBuildMemory(part) + platform.gpu_index_keep_free > free;
+  }
+
+  Size VerSEResources::gpusForCores(const size_t index, const size_t total, const double window, const Size cores)
+  {
+    const double filled = total == 0 ? 1.0 : std::min(1.0, double(index) / double(total));
+    return std::max<Size>(1, Size(std::ceil(double(cores) / double(CORES_PER_GPU) * filled * std::max(1.0, window / 0.08))));
   }
 
   bool VerSEResources::indexedPartsPay(const Size files, const Size spectra, const Size builds)

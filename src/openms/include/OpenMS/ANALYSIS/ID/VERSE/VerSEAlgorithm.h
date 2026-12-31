@@ -413,6 +413,19 @@ class OPENMS_DLLAPI VerSEAlgorithm :
       /// the multi-file search; `db` must not change while set.
       struct ProteinMappingCache;
       std::shared_ptr<ProteinMappingCache> protein_mapping_cache;
+
+      /// Internal: the indices of the further parts of `db`, if every part keeps devices of its own for the whole search
+      /// (indexPartsBeside_()): `fragment_index` is then that of the first `part_size` proteins, and so on.
+      std::vector<FragmentIndex> other_parts;
+      Size part_size = 0;
+      /// The index of part @p part (0: `fragment_index`)
+      FragmentIndex& indexOfPart(const Size part) { return part == 0 ? fragment_index : other_parts[part - 1]; }
+      /// The proteins of that index
+      std::span<const FASTAFile::FASTAEntry> proteinsOfPart(const Size part) const
+      {
+        const std::span<const FASTAFile::FASTAEntry> all(db);
+        return other_parts.empty() ? all : all.subspan(part * part_size, std::min(part_size, all.size() - part * part_size));
+      }
     };
 
     /**
@@ -1044,6 +1057,10 @@ class OPENMS_DLLAPI VerSEAlgorithm :
       if (!keep) { pre_fdr_peptide_ids_ = PeptideIdentificationList(); }
     }
 
+    /// Whether the process searches only once: the GPU contexts then end as soon as the last file does not need them, next to the rest of
+    /// the search (FragmentIndex::releaseGPUs() at the end of the program has less to do). Default: they are kept for the next search.
+    void setOnlySearch(bool only) { only_search_ = only; }
+
     /// The consumer of the files' results (setFileResultConsumer()): file index, result. Must only read the result.
     using FileResultConsumer = std::function<void(Size, const SearchResult&)>;
 
@@ -1060,15 +1077,16 @@ class OPENMS_DLLAPI VerSEAlgorithm :
      * search); the in-memory overload leaves it empty. The consumer runs on a
      * helper thread with two of the OpenMP threads of the searching thread (one if it has fewer than 8), which the search takes
      * back after the consumer returned, where it starts its next phase; the next file's search goes on meanwhile. Only
-     * one consumer runs at a time (with @p concurrent, two may on a GPU, see below), and the search waits for the last
+     * one consumer runs at a time (with @p concurrent, several may on a GPU, see below), and the search waits for the last
      * one before it returns. If the searching thread has fewer threads than the machine has cores (then a read in the
      * background takes threads from it, see BackgroundSpectra in the .cpp; not with a database in parts, where the files
      * of a group are read first) or only one, the consumer runs on the searching thread itself, before the next file. Exceptions of
      * the consumer are ignored: it handles its errors itself. An empty function (default) turns this off. On a GPU (once
-     * a search handed the device over) up to four results wait for the consumer, which gets a twelfth of the searching
-     * thread's threads (2 to 4) on top of them. @p concurrent: the consumer may then run for two files at once, on two
-     * helper threads (it must keep the files apart, e.g. write each to a file of its own, and not need them in order), and,
-     * once a search handed a GPU over, gets the last file as well, on the searching thread next to them.
+     * a search handed the device over) the results wait for the consumer, which gets a twelfth of the searching
+     * thread's threads (2 to 4) on top of them. @p concurrent: the consumer may then run for several files at once, on two
+     * to eight helper threads (a sixteenth of the searching thread's threads; it must keep the files apart, e.g. write each to a file of its own, and not need them in order), and,
+     * once a search handed a GPU over, gets the last file as well, on the searching thread next to them (on a helper thread if
+     * other files are still to be rescored together: the consumers of the last files then run next to that).
      */
     void setFileResultConsumer(FileResultConsumer consumer, const bool concurrent = false)
     {
@@ -1335,6 +1353,9 @@ class OPENMS_DLLAPI VerSEAlgorithm :
     /// nullptr) that of all their peaks
     void deisotopeQuerySpectra_(PeakMap& query_spectra, FragmentIonLikelihoodModel::PeakLists* ion_evidence) const;
 
+    /// An m/z error model of calibration:recalibrate (defined below)
+    struct MzRecalibration_;
+
     /**
      * @brief Learn per-run fragment ion likelihoods from confident PSMs and annotate every hit with them.
      *
@@ -1360,11 +1381,14 @@ class OPENMS_DLLAPI VerSEAlgorithm :
      * @param[in,out] protein_ids Search parameters of protein_ids[0] receive the feature names and training facts.
      * @param[in,out] peptide_ids Every hit receives the meta values of annotate:ion_prior_features (ion_prior_llr,
      *                ion_prior_explained, ion_prior_topk_observed).
+     * @param[in] evidence_recalibration The model to correct the m/z of @p evidence by when they are read (nullptr: as
+     *                they are).
      */
     void annotateIonPriors_(const PeakMap& spectra,
                             const FragmentIonLikelihoodModel::PeakLists& evidence,
                             std::vector<ProteinIdentification>& protein_ids,
-                            PeptideIdentificationList& peptide_ids) const;
+                            PeptideIdentificationList& peptide_ids,
+                            const MzRecalibration_* evidence_recalibration = nullptr) const;
 
     /// Reversed sequence keeping the C-terminal residue and every residue's modification: the noise hypothesis of a confident PSM
     static AASequence reversedNoiseSequence_(const AASequence& sequence);
@@ -1427,9 +1451,6 @@ class OPENMS_DLLAPI VerSEAlgorithm :
     /// Theoretical spectrum generators for the configured ion series and for electron-activated
     /// spectra (ions:by_activation); defined in the source file
     struct SpectrumGenerators_;
-
-    /// An m/z error model of calibration:recalibrate (defined below)
-    struct MzRecalibration_;
 
     /// Generators for scoring, annotation and calibration, configured from the ions:* parameters
     SpectrumGenerators_ spectrumGenerators_() const;
@@ -1674,6 +1695,19 @@ class OPENMS_DLLAPI VerSEAlgorithm :
     std::vector<FASTAFile::FASTAEntry> buildCalibrationSample_(
         const std::vector<FASTAFile::FASTAEntry>& full_db) const;
 
+    /// The devices of each of @p parts parts of a database, @p part the size of the search of one of them, if there is one at least for each
+    /// (FragmentIndex::gpusFor()) and the main memory holds the peptides of all parts, @p part_memory bytes for each, next to the spectra of three of
+    /// the @p files; else none. The parts then stay on their devices, and the files are searched as against a whole database, each against one
+    /// part after the other (search()): no index is built twice, and no file waits in memory for the others to be searched.
+    std::vector<std::vector<int>> gpusOfParts_(const FragmentIndex& index, const VerSEResources::SearchSize& part, Size parts, size_t part_memory,
+                                               const std::vector<std::string>& files) const;
+    /// Builds the index of each part of the database of @p ctx (SearchContext::other_parts) on its devices @p gpus, with @p parameters for
+    /// @p files files: as many at a time as the main memory allows (@p part_memory bytes for each). Its log line gives @p reason.
+    void indexPartsBeside_(SearchContext& ctx, const Param& parameters, const std::vector<std::vector<int>>& gpus, size_t part_memory, Size files,
+                           const std::string& reason) const;
+    /// (searchWithModificationAnalysis_()) The search that is under way has its parts on devices of their own
+    mutable bool parts_beside_ = false;
+
     /// The search of spectrum files against all parts of a database but the last one (VerSEImpl.h)
     class DatabaseParts_;
     /// A file between that and the search against the last part (VerSEImpl.h)
@@ -1785,6 +1819,8 @@ class OPENMS_DLLAPI VerSEAlgorithm :
      *                                   (CalibrationResult_::appliedFragmentRecalibration()): the fragment annotations
      *                                   report the peaks' m/z as observed. nullptr: the peaks were not corrected, or by a
      *                                   'curve' model (the annotations report the m/z as searched).
+     * @param[in] evidence_recalibration The model to correct the peaks of @p evidence_spectra by when they are read
+     *                                   (nullptr: as they are).
      */
     void postProcessHits_(const PeakMap& exp,
       std::vector<std::vector<VerSEAlgorithm::AnnotatedHit_> >& annotated_hits,
@@ -1806,7 +1842,8 @@ class OPENMS_DLLAPI VerSEAlgorithm :
       const PeakMap* evidence_spectra = nullptr,
       const std::vector<Size>* evidence_parent = nullptr,
       bool defer_peak_annotations = false,
-      const MzRecalibration_* fragment_recalibration = nullptr) const;
+      const MzRecalibration_* fragment_recalibration = nullptr,
+      const MzRecalibration_* evidence_recalibration = nullptr) const;
 
     /**
      * @brief The fragment annotations that postProcessHits_() leaves out with defer_peak_annotations, for the hits of
@@ -2065,6 +2102,7 @@ class OPENMS_DLLAPI VerSEAlgorithm :
           const double e = error(mz);
           return ppm ? mz - e * 1e-6 * mz : mz - e;
         }
+        void correct(MSSpectrum& spectrum) const; ///< all peaks (monotone for any sane model: the order stays)
       };
       AtRT at(double rt) const; ///< the model at @p rt (the chunks must not change while the result is used)
       /// "ppm; rt <s>: <intercept> + <slope> mz (<points>); ..." (empty: inactive; 'curve': the four coefficients); a chunk
@@ -2188,6 +2226,7 @@ class OPENMS_DLLAPI VerSEAlgorithm :
     /// SearchResult::percolator as last_run_stats_ is to SearchResult::stats.
     mutable PercolatorRescoring last_percolator_;
     bool keep_pre_fdr_psms_ = false; ///< see setKeepPreFdrPsms()
+    bool only_search_ = false; ///< see setOnlySearch()
     FileResultConsumer file_result_consumer_; ///< see setFileResultConsumer()
     bool file_result_consumer_concurrent_ = false; ///< see setFileResultConsumer()
     std::string parameter_name_prefix_; ///< see setParameterNamePrefix()

@@ -719,7 +719,7 @@ inline int parallelLevel()
         restoreThreads_();
         const int chunk_threads = chunkThreads(awaited);
         const bool borrow = readBorrowsThreads();
-        const int threads = !borrow ? chunk_threads : reader_threads > 0 ? reader_threads : readerThreads(true);
+        const int threads = !borrow ? std::max(chunk_threads, reader_threads) : reader_threads > 0 ? reader_threads : readerThreads(true);
         join_(); // the helper of a read before
         spectra_ = std::future<PeakMap>();
         help_ = std::make_shared<ChunkHelp>();
@@ -817,10 +817,10 @@ inline int parallelLevel()
     class ReadAhead
     {
     public:
-      /// @p files of @p locations, @p reads at a time with @p threads OpenMP threads each
+      /// @p files of @p locations, @p reads at a time with @p threads OpenMP threads each, in turn on one of @p processors
       ReadAhead(std::vector<Size> files, const std::vector<std::string>& locations, const int reads, const Size window,
-                const int threads, const PeakFileOptions& options) :
-        files_(std::move(files)), spectra_(files_.size()), help_(files_.size()), window_(window)
+                const int threads, const PeakFileOptions& options, const int processors) :
+        files_(std::move(files)), spectra_(files_.size()), help_(files_.size()), processor_(files_.size()), window_(window)
       {
         const int chunk_threads = chunkThreads(false);
         readers_.reserve(reads);
@@ -842,6 +842,7 @@ inline int parallelLevel()
                 k = next_++;
               }
               const OnScopeExit done([this, k]() { help_[k].close(); }); // take() waits no longer for chunks to parse
+              processor_[k] = Processor::ofThread();
               try
               {
                 PeakMap spectra = loadMS2Spectra(locations[files_[k]], threads, &help_[k], chunk_threads, options);
@@ -854,7 +855,7 @@ inline int parallelLevel()
               }
               catch (...) { spectra_[k].set_exception(std::current_exception()); }
             }
-          }, threads);
+          }, threads, processors > 1 ? r % processors : Processor::ALL);
         }
         catch (...) { if (readers_.empty()) { throw; } } // (no more threads or memory: the others read all files)
       }
@@ -893,8 +894,8 @@ inline int parallelLevel()
       bool next(const Size file) const { return taken_ < files_.size() && files_[taken_] == file; }
 
       /// The spectra of the next file (waits for them and helps to parse the chunks of an mzML file; rethrows what the read
-      /// threw). By one thread only.
-      PeakMap take()
+      /// threw). By one thread only. @p processor: set to the one that they were read on
+      PeakMap take(int* processor = nullptr)
       {
         {
           const std::lock_guard<std::mutex> lock(mutex_);
@@ -904,6 +905,7 @@ inline int parallelLevel()
         help_[taken_].help();
         std::future<PeakMap> read = spectra_[taken_].get_future();
         read.wait();
+        if (processor != nullptr) { *processor = processor_[taken_]; }
         {
           const std::lock_guard<std::mutex> lock(mutex_);
           ++taken_;
@@ -917,6 +919,7 @@ inline int parallelLevel()
       const std::vector<Size> files_;
       std::vector<std::promise<PeakMap>> spectra_; // of each file
       std::vector<ChunkHelp> help_;
+      std::vector<int> processor_; // that each is read on (take())
       std::mutex mutex_;
       std::condition_variable changed_;
       Size next_ = 0;  // the first file not being read yet
@@ -939,8 +942,8 @@ inline int parallelLevel()
     // SysInfo::setOmpThreadsOfThisThread(), which the idXML writer and the QPX export size their teams by.
     // On a GPU the multi-file search asks for more threads and a queue (start()): there the search of a file waited for
     // the idXML of the file five before (the writer formats about 250 MB/s per thread) while the CPUs were mostly idle.
-    // There the helpers' threads come on top of this thread's (not lent), and a second helper (start(): writers 2) takes
-    // queued results as well, so that two files are consumed at a time (each by one helper, from start to end; the
+    // There the helpers' threads come on top of this thread's (not lent), and further helpers (start(): writers) take
+    // queued results as well, so that several files are consumed at a time (each by one helper, from start to end; the
     // consumer must allow that). A read then never borrows threads and the helpers lend none.
     // The threads of a consumer's helper chosen by BackgroundConsumer::start(), of: the OpenMP threads of the calling
     // thread (@p threads), whether it runs at the top level (@p top_level), readBorrowsThreads() (@p read_borrows),
@@ -978,20 +981,22 @@ inline int parallelLevel()
       /// @p wanted_threads > 0: the helper gets that many threads (lent as above, else on top of this thread's), also
       /// where the consumer would otherwise run here. @p queued > 0: while a helper runs, up to that many results wait for
       /// it (consumed in order) instead of this thread waiting for the consumer before; with @p wanted_threads > 0 the
-      /// helpers' threads then come on top of this thread's. @p writers 2 (where the helpers' threads are not lent): a
-      /// second helper takes queued results too, so the results are taken in order but may end out of order.
+      /// helpers' threads then come on top of this thread's. @p writers > 1 (where the helpers' threads are not lent): up to
+      /// that many helpers take queued results, so the results are taken in order but may end out of order.
       void start(const VerSEAlgorithm::FileResultConsumer& consumer, const Size index, const VerSEAlgorithm::SearchResult& result,
                  [[maybe_unused]] const int wanted_threads = 0, const Size queued = 0, const int writers = 1)
       {
-        if (queued > 0 && (helpers_[0].joinable() || helpers_[1].joinable()))
+        if (queued > 0 && started_())
         {
           std::unique_lock<std::mutex> lock(queue_mutex_);
           queue_space_.wait(lock, [&]() { return queue_.size() < queued || done_.load(std::memory_order_relaxed); });
           if (!done_.load(std::memory_order_relaxed))
           {
             queue_.push_back({&consumer, index, &result});
-            // (a helper runs: done_ is false; it takes this result unless the other one does)
-            const int idle = writers > 1 && !lend_ ? (!running_[0] ? 0 : !running_[1] ? 1 : -1) : -1;
+            // (a helper runs: done_ is false; it takes this result unless another one does)
+            const auto end = std::begin(running_) + (lend_ ? 0 : std::min<int>(writers, std::size(running_)));
+            const auto free = std::find(std::begin(running_), end, false);
+            const int idle = free != end ? static_cast<int>(free - std::begin(running_)) : -1;
             if (idle >= 0) { running_[idle] = true; }
             lock.unlock();
             if (idle >= 0 && !spawn_(idle, nullptr))
@@ -1024,7 +1029,7 @@ inline int parallelLevel()
         {
           helper_threads_ = helper_threads;
 #ifdef _OPENMP
-          lend_ = lend; // (a second helper only where the threads are not lent: a loan per helper is not juggled)
+          lend_ = lend; // (more helpers only where the threads are not lent: a loan per helper is not juggled)
 #endif
           done_ = false;
           running_[0] = true;
@@ -1050,7 +1055,7 @@ inline int parallelLevel()
       /// Gives this thread its threads back if the consumer has ended (at the top level only)
       void takeBackThreadsIfDone()
       {
-        if ((helpers_[0].joinable() || helpers_[1].joinable()) && done_.load(std::memory_order_acquire)) { finish(); }
+        if (started_() && done_.load(std::memory_order_acquire)) { finish(); }
       }
 
       /// Waits for the consumer and gives this thread its threads back
@@ -1074,6 +1079,8 @@ inline int parallelLevel()
         Size index;
         const VerSEAlgorithm::SearchResult* result;
       };
+
+      bool started_() const { return std::any_of(std::begin(helpers_), std::end(helpers_), [](const OmpRootThread& h) { return h.joinable(); }); }
 
       // Starts helper @p h (running_[h] set) on @p first, else on the queue; false if no thread could be started
       bool spawn_(const int h, const Queued* first)
@@ -1112,15 +1119,15 @@ inline int parallelLevel()
       // With queue_mutex_ held, after running_[h] became false: done_ once no helper runs (the queue is empty then)
       void helperEnded_()
       {
-        if (running_[0] || running_[1]) { return; }
+        if (std::any_of(std::begin(running_), std::end(running_), [](const bool runs) { return runs; })) { return; }
         done_.store(true, std::memory_order_release);
         queue_space_.notify_all();
       }
 
-      OmpRootThread helpers_[2];
-      bool running_[2] = {false, false}; // helper h runs (with queue_mutex_ held; set by start() before it starts)
+      OmpRootThread helpers_[VerSEResources::MOST_WRITERS];
+      bool running_[VerSEResources::MOST_WRITERS] = {}; // helper h runs (with queue_mutex_ held; set by start() before it starts)
       int helper_threads_ = 0; // the threads of each helper
-      bool lend_ = true; // the helpers' threads are lent by this thread (no second helper)
+      bool lend_ = true; // the helpers' threads are lent by this thread (one helper only)
       std::atomic<bool> done_{false}; // no helper runs (set with queue_mutex_ held, once queue_ is empty)
       std::mutex queue_mutex_;
       std::condition_variable queue_space_;

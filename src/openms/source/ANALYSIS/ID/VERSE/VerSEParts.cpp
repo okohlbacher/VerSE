@@ -512,4 +512,71 @@ namespace OpenMS
     }
     return end_;
   }
+
+  std::vector<std::vector<int>> VerSEAlgorithm::gpusOfParts_(const FragmentIndex& index, const VerSEResources::SearchSize& part, const Size parts, const size_t part_memory,
+                                                             const std::vector<std::string>& files) const
+  {
+    const size_t available = VerSEResources::availableMemory(); // (0: unknown)
+    if (available > 0 && available - VerSEResources::reserve(available) < parts * part_memory + VerSEResources::spectraBound(files, 3)) { return {}; }
+    const std::vector<int> devices = index.gpusFor(part);
+    if (devices.size() < parts) { return {}; }
+    std::vector<std::vector<int>> gpus(parts);
+    for (Size d = 0; d < devices.size(); ++d) { gpus[d % parts].push_back(devices[d]); }
+    return gpus;
+  }
+
+  void VerSEAlgorithm::indexPartsBeside_(SearchContext& ctx, const Param& parameters, const std::vector<std::vector<int>>& gpus, const size_t part_memory,
+                                         const Size files, const std::string& reason) const
+  {
+    const Size parts = gpus.size();
+    ctx.part_size = database_chunk_size_;
+    ctx.other_parts.resize(parts - 1);
+    for (Size p = 0; p < parts; ++p) { ctx.indexOfPart(p).clear(); } // (a rebuild: the memory of all first)
+    // Until the repeated ones are removed, the peptides of a part take a multiple of their memory
+    const size_t available = VerSEResources::availableMemory(); // (0: unknown)
+    const Size at_a_time = std::clamp<Size>((available - VerSEResources::reserve(available)) / std::max<size_t>(1, 2 * part_memory), 1, parts);
+    int threads = 1;
+#ifdef _OPENMP
+    threads = std::max(1, omp_get_max_threads() / static_cast<int>(at_a_time));
+#endif
+    std::atomic<Size> next {0};
+    std::vector<std::exception_ptr> errors(parts);
+    const auto build = [&]()
+    {
+      setThreadsOfHelper(threads);
+      for (Size p = next++; p < parts; p = next++)
+      {
+        try
+        {
+          FragmentIndex& index = ctx.indexOfPart(p);
+          index.shareGPUs(FragmentIndex::claimGPUs(gpus[p]));
+          index.keepGPUs();
+          index.setNumFiles(files);
+          index.setParameters(parameters);
+          index.replanIfGPULost(true); // (the search starts again then, with one part after the other)
+          index.buildPart(ctx.proteinsOfPart(p));
+          index.keepParts();
+        }
+        catch (...)
+        {
+          errors[p] = std::current_exception();
+          next = parts; // (no further part)
+        }
+      }
+    };
+    {
+      std::vector<OmpRootThread> workers;
+      const OnScopeExit join([&workers]() { for (OmpRootThread& worker : workers) { worker.join(); } });
+      workers.reserve(at_a_time);
+      workers.emplace_back(build, threads);
+      try { while (workers.size() < at_a_time) { workers.emplace_back(build, threads); } }
+      catch (const std::system_error&) {} // (no more threads: fewer at a time)
+    }
+    for (const std::exception_ptr& error : errors) { if (error) { std::rethrow_exception(error); } }
+    for (Size p = 0; p < parts; ++p)
+    {
+      logPlan_(ctx.indexOfPart(p), "part " + StringUtils::toStr(p + 1) + "/" + StringUtils::toStr(parts) + " of the database of " + StringUtils::toStr(ctx.db.size())
+               + " proteins (incl. decoys), each on devices of its own for " + StringUtils::toStr(files) + " files (" + reason + ")");
+    }
+  }
 } // namespace OpenMS

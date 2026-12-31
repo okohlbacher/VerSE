@@ -18,6 +18,10 @@ directory of this repository.
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #ifdef MADV_HUGEPAGE
 #define MZPEAK_HUGE_PAGES 1
 #endif
@@ -430,10 +434,31 @@ int64_t DecodePool::bytes_cached() const
 }
 
 /******************************************************************************/
+namespace {
+
+constexpr unsigned kPools = 8; ///< more NUMA nodes share them
+
+DecodePool* decode_pools()
+{
+  static DecodePool* pools = new DecodePool[kPools];
+  return pools;
+}
+
+} // namespace
+
 DecodePool& decode_pool()
 {
-  static DecodePool* pool = new DecodePool;
-  return *pool;
+  unsigned node = 0;
+#ifdef __linux__
+  if (syscall(SYS_getcpu, nullptr, &node, nullptr) != 0) node = 0;
+#endif
+  return decode_pools()[node % kPools];
+}
+
+/******************************************************************************/
+void release_decode_pools()
+{
+  for (unsigned k = 0; k < kPools; ++k) decode_pools()[k].ReleaseUnused();
 }
 
 } // namespace MzPeak::Util

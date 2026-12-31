@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,6 +25,8 @@
 namespace OpenMS::Internal::GPU
 {
   class Devices; // DeviceClaim.h
+  struct Peptide;
+  struct PeptideModel;
 
   /// Layout of FragmentIndex::Fragment
   struct Fragment
@@ -80,8 +83,33 @@ namespace OpenMS::Internal::GPU
     /// For every query its @p top_n best candidates with at least @p min_count (>= 1) matches, by descending count, then
     /// ascending peptide: candidates[q * top_n ...], the slots that remain have count 0. Unit tests only: @p failing, from 1 on,
     /// is a command buffer of the counting that fails (Metal).
+    /// @p scoring (CUDA, after holdPeptides()): if it can be done, the candidates are scored as well, and what remains of them is there
+    /// (Scoring::scored) instead of in @p candidates.
+    struct Scoring;
     void count(const std::vector<Query>& queries, const std::vector<MzWindow>& windows, uint32_t top_n, uint32_t min_count,
-               std::vector<Candidate>& candidates, size_t failing = 0);
+               std::vector<Candidate>& candidates, size_t failing = 0, Scoring* scoring = nullptr);
+
+    /// The candidates of a batch as PeptideCounter::stageScoring() takes and gives them
+    struct Scoring
+    {
+      const ScoreModel* model = nullptr;
+      std::vector<ScoredSpectrum> spectra;
+      std::vector<uint32_t> ranks; ///< queryRank() of every query
+      std::vector<double> mz;      ///< the peaks of the spectra one after the other
+      std::vector<float> intensity;
+      bool give_every = false;     ///< the score of every candidate, too
+      // of count():
+      bool scored = false;
+      std::vector<SpectrumScores> scores;    ///< of each spectrum
+      std::vector<RankedCandidate> ranked;   ///< and its candidates, top_n places each
+      std::vector<CandidateScore> every;     ///< with give_every, of each candidate
+    };
+
+    /// Puts the peptides of the index on the device, for the scoring (the parameters: PeptideCounter). False without the memory for them
+    /// beside the batches, or without a kernel for the scoring (Metal): count() does not score then. Before the first count().
+    bool holdPeptides(const Peptide* peptides, size_t num_peptides, const std::vector<char>& residues,
+                      const std::vector<uint32_t>& protein_start, const PeptideModel& model, const ResidueWeights& weights);
+    bool holdsPeptides() const;
 
     /// The devices of the backend, for the claims of the searches (DeviceClaim.h)
     static Devices& devices();
@@ -161,6 +189,10 @@ namespace OpenMS::Internal::GPU
     uint32_t top_n = 0;      ///< candidates per query the search asks for (CUDA: a counter that cannot select so many is not made)
     size_t most_fragments = SIZE_MAX; ///< at most so many fragments (CUDA: the records stay from the start if they fit beside them)
     size_t keep_free = 0;    ///< device memory the index leaves free (for the buffers of the batches)
+    /// The peptides are still being made, at most as many as the counter is given: made(n) waits until the first n are at their place and
+    /// returns the number of all, or SIZE_MAX while that is not known (never with fewer than n). It throws if they are given up.
+    /// Empty: all are there. (CUDA only)
+    std::function<size_t(size_t)> made;
     uint32_t threads = 1;    ///< that the loops of the backend on the host take at most (Metal; those of CUDA ask OpenMP)
     std::string unsuited;    ///< why an index does not suit the search, on any device (empty: it does)
     // Unit tests only (FragmentIndex's GPU test hooks):

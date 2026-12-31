@@ -536,6 +536,15 @@ function(openms_install_vendored_licenses)
   if(_mimalloc_active)
     _openms_install_vendored_license(mimalloc "${mimalloc_SOURCE_DIR}/LICENSE")
   endif()
+  ## jemalloc, linked statically into VerSE where it is installed (src/topp/CMakeLists.txt).
+  get_property(_jemalloc_active GLOBAL PROPERTY OPENMS_JEMALLOC_ACTIVE)
+  if(_jemalloc_active)
+    _openms_install_vendored_license(jemalloc "${_texts}/jemalloc/COPYING")
+  endif()
+  ## libdeflate, part of libOpenMS if its static library was found (cmake_findExternalLibs.cmake).
+  if(TARGET OpenMS_libdeflate AND OPENMS_LIBDEFLATE_LIBRARY MATCHES "\\.(a|lib)$")
+    _openms_install_vendored_license(libdeflate "${_texts}/libdeflate/COPYING")
+  endif()
   ## ips4o, header-only in FragmentIndex.cpp where its atomics link (src/openms/CMakeLists.txt).
   get_property(_ips4o_active GLOBAL PROPERTY OPENMS_IPS4O_ACTIVE)
   if(_ips4o_active)

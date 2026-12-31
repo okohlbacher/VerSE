@@ -2651,7 +2651,7 @@ START_SECTION(([EXTRA] querySpectraOnGPU() in an open search: the hits of queryS
   FragmentIndex fi;
   fi.setParameters(p);
   fi.build(db); // (without a device an error of the first query)
-  MSExperiment spectra; // more than one batch (2048 spectra); the precursor is shifted as by an unknown modification
+  MSExperiment spectra; // the precursor is shifted as by an unknown modification
   TheoreticalSpectrumGenerator tsg;
   const Size num_spectra = 2500;
   for (Size i = 0; i < num_spectra; ++i)
@@ -2687,6 +2687,82 @@ START_SECTION(([EXTRA] querySpectraOnGPU() in an open search: the hits of queryS
   }
   TEST_EQUAL(differ, 0)
   TEST_EQUAL(num_hits > num_spectra, true)
+  // With the scoring of the candidates: the pool of HyperScore::computeMassAccuracy(), and every hit that can be the best one or the runner-up
+  auto model = std::make_shared<Internal::GPU::ScoreModel>();
+  model->series[0][0] = {Residue::getInternalToBIon().getMonoWeight(), 1.0f, 1};
+  model->series[0][1] = {Residue::getInternalToYIon().getMonoWeight(), 1.0f, 0};
+  model->num_series[0] = 2;
+  for (int charge = 0; charge <= 8; ++charge) model->protons[charge] = Constants::PROTON_MASS_U * charge;
+  model->mass_error_sd = 7.0;
+  model->tolerance = 20.0f / 1e6f;
+  model->ppm = 1;
+  model->min_matched_ions = 4;
+  model->keep = 2;
+  for (int charge = 0; charge < 256; ++charge) model->max_ion_charge[charge] = uint8_t(std::clamp(charge - 1, 1, 3));
+  FragmentIndex::CandidateScoring scoring;
+  scoring.spectra = &spectra;
+  scoring.model = model;
+  for (const bool every : {false, true})
+  {
+    FragmentIndex scores; // (the device takes the peptides with the first query that asks for scores)
+    scores.setParameters(p);
+    scores.build(db);
+    scoring.every = every;
+    TEST_EQUAL(scores.querySpectraOnGPU(spectra, db, std::vector<char>(num_spectra, 0), sms, done, {}, &scoring), num_spectra)
+    Size scored = 0;
+    differ = 0;
+    for (Size i = 0; i < num_spectra; ++i)
+    {
+      FragmentIndex::SpectrumMatchesTopN expected;
+      scores.querySpectrum(spectra[i], db, expected, false);
+      double sum = 0.0, sumsq = 0.0;
+      std::vector<double> own, reported;
+      std::vector<char> can_report;
+      for (const auto& hit : expected.hits_)
+      {
+        PeakSpectrum theo;
+        std::vector<uint8_t> series;
+        HyperScore::PSMDetail detail;
+        tsg.getIonSeriesSpectrum(theo, series, scores.reconstructModifiedSequence(scores.getPeptides()[hit.peptide_idx_], db), 1, model->max_ion_charge[hit.precursor_charge_]);
+        own.push_back(HyperScore::computeMassAccuracy(20.0, true, spectra[i], theo, series, 7.0, detail));
+        can_report.push_back(detail.matched_prefix_ions + detail.matched_suffix_ions >= Size(model->min_matched_ions));
+        if (can_report.back()) reported.push_back(own.back());
+        sum += own.back();
+        sumsq += own.back() * own.back();
+      }
+      if (every)
+      {
+        scored += !scoring.scores[i].empty();
+#ifdef __APPLE__
+        differ += sms[i].hits_.size() != expected.hits_.size() || !scoring.scores[i].empty(); // (no kernel: the CPU scores)
+#else
+        differ += sms[i].hits_.size() != expected.hits_.size() || scoring.scores[i].size() != own.size();
+#endif
+        for (Size k = 0; k < std::min(scoring.scores[i].size(), own.size()); ++k)
+        {
+          differ += !std::isnan(scoring.scores[i][k].score) && !(std::fabs(scoring.scores[i][k].score - own[k]) <= Internal::GPU::IonScorer::error(own[k], scoring.scores[i][k].ions));
+        }
+        continue;
+      }
+      if (done[i] != FragmentIndex::CandidateScoring::SCORED) continue;
+      ++scored;
+      differ += scoring.pools[i].count != own.size() || std::fabs(scoring.pools[i].sum - sum) > 1e-10 * sum || std::fabs(scoring.pools[i].sumsq - sumsq) > 1e-10 * sumsq;
+      std::sort(reported.rbegin(), reported.rend());
+      const double last = reported.empty() ? 0.0 : reported[std::min<Size>(reported.size(), 2) - 1];
+      for (Size k = 0; k < own.size(); ++k)
+      {
+        if (!can_report[k] || own[k] < last) continue;
+        differ += std::none_of(sms[i].hits_.begin(), sms[i].hits_.end(), [&](const auto& hit)
+        {
+          return hit.peptide_idx_ == expected.hits_[k].peptide_idx_ && hit.precursor_charge_ == expected.hits_[k].precursor_charge_ && hit.num_matched_ == expected.hits_[k].num_matched_;
+        });
+      }
+    }
+    TEST_EQUAL(differ, 0)
+#ifndef __APPLE__
+    TEST_EQUAL(scored > num_spectra / 2, true)
+#endif
+  }
   ++sections_on_device;
 }
 END_SECTION

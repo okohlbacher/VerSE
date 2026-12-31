@@ -253,13 +253,21 @@ namespace OpenMS
     const std::vector<float>& list = mz_[index];
     if (list.empty()) return -1;
     // as MSSpectrum::findNearest: the first peak at or above mz, or the one before it if that is nearer
-    const auto it = std::lower_bound(list.begin(), list.end(), mz, [](float peak, double value) { return static_cast<double>(peak) < value; });
+    // (std::lower_bound without a branch on the peaks, which goes either way as often)
+    const float* const peaks = list.data();
+    Size right = 0;
+    for (Size length = list.size(); length > 1;)
+    {
+      const Size half = length / 2;
+      right += static_cast<double>(peaks[right + half - 1]) < mz ? half : 0;
+      length -= half;
+    }
+    right += static_cast<double>(peaks[right]) < mz ? 1 : 0;
     Size nearest;
-    if (it == list.begin()) { nearest = 0; }
-    else if (it == list.end()) { nearest = list.size() - 1; }
+    if (right == 0) { nearest = 0; }
+    else if (right == list.size()) { nearest = right - 1; }
     else
     {
-      const Size right = static_cast<Size>(it - list.begin());
       nearest = std::fabs(static_cast<double>(list[right]) - mz) < std::fabs(static_cast<double>(list[right - 1]) - mz) ? right : right - 1;
     }
     const double found = list[nearest];

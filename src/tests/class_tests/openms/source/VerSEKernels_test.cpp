@@ -95,6 +95,7 @@ static void onDevice(const KernelInput& in, const std::string& name, const Hits&
     KernelIndex::hooks().device_index = way.device_index;
     KernelIndex::hooks().index_streamed = way.streamed;
     KernelIndex::hooks().batch_fault_every = in.batch_fault_every;
+    if (in.batch_fault_every > 0) { KernelIndex::hooks().open_batch = 2048; } // (as the spectra of the cases are counted)
     KernelIndex::hooks().open_buffer_fault = in.open_buffer_fault;
     const LogText log({&getGlobalLogWarn(), &getGlobalLogDebug()});
     std::string plan;

@@ -882,6 +882,42 @@ START_SECTION([EXTRA] load - a large file is read the same with one and with sev
 }
 END_SECTION
 
+START_SECTION([EXTRA] store - the protein references of a peptide with many evidences)
+{
+  // more evidences than are looked up at a time; accession 5 has two protein hits (the last one is referenced), some evidences have no accession
+  std::vector<ProteinIdentification> prots(1);
+  prots[0].setIdentifier("runMany");
+  for (Size i = 0; i < 20000; ++i) { prots[0].insertHit(ProteinHit(0.0, 1, "ACC" + StringUtils::toStr(i), "")); }
+  prots[0].insertHit(ProteinHit(0.0, 1, "ACC5", ""));
+  PeptideHit hit(1.0, 0, 2, AASequence::fromString("PEPTIDE"));
+  std::string expected = "protein_refs=\"";
+  for (Size k = 0; k < 75; ++k)
+  {
+    const Size protein = k == 40 ? 5 : (k * 6841) % 20000;
+    hit.addPeptideEvidence(PeptideEvidence(k % 30 == 7 ? "" : "ACC" + StringUtils::toStr(protein), 1, 7, 'K', 'R'));
+    if (k % 30 != 7) { expected += (k == 0 ? "PH_" : " PH_") + StringUtils::toStr(protein == 5 ? 20000 : protein); }
+  }
+  expected += '"';
+  PeptideIdentificationList peps(1);
+  peps[0].setIdentifier("runMany");
+  peps[0].insertHit(hit);
+  for (const int threads : {1, 4})
+  {
+    SysInfo::setOmpThreadsOfThisThread(threads);
+    std::string file;
+    NEW_TMP_FILE(file)
+    IdXMLFile().store(file, prots, peps);
+    TEST_TRUE(slurp4b(file).find(expected) != std::string::npos)
+    // an accession without a protein hit, among those looked up last
+    PeptideIdentificationList unknown = peps;
+    unknown[0].getHits()[0].addPeptideEvidence(PeptideEvidence("ACC20000", 1, 7, 'K', 'R'));
+    TEST_EXCEPTION(Exception::ElementNotFound, IdXMLFile().store(file, prots, unknown))
+    File::remove(file); // the partial file (see store())
+  }
+  SysInfo::setOmpThreadsOfThisThread(0);
+}
+END_SECTION
+
 START_SECTION([EXTRA] store - many peptide identifications are written in input order with any number of threads and the first error is reported)
 {
   // more peptide identifications than one block of the parallel writer, in two runs; hits not in score order

@@ -65,18 +65,46 @@ namespace OpenMS
   {
     // The peaks of @p s corrected by @p model (an MzRecalibration_::AtRT), each at the m/z it was measured at: a deisotoped
     // peak of charge z > 1 (@p charges, aligned with the peaks; empty: every peak as measured) holds the m/z of its singly
-    // charged ion, z mz - (z - 1) proton (Deisotoper::deisotopeAndSingleCharge()), and keeps it
+    // charged ion, z mz - (z - 1) proton (Deisotoper::deisotopeAndSingleCharge()), and keeps it. Returns whether the peaks
+    // are in the same order as before (peaks of different charge may change places)
     template <class Model>
-    void correctAtMeasuredMZ(MSSpectrum& s, const Model& model, const std::vector<std::uint8_t>& charges)
+    bool correctAtMeasuredMZ(MSSpectrum& s, const Model& model, const std::vector<std::uint8_t>& charges)
     {
-      const double proton = Constants::PROTON_MASS_U;
-      for (Size k = 0; k < s.size(); ++k)
+      const auto correct = [&](const auto& one)
       {
-        const double z = charges.empty() ? 1.0 : static_cast<double>(std::max<std::uint8_t>(1, charges[k]));
-        const double mz = s[k].getMZ();
-        s[k].setMZ(z == 1.0 ? model.correct(mz) : model.correct((mz + (z - 1.0) * proton) / z) * z - (z - 1.0) * proton);
+        Peak1D* const peaks = s.data();
+        const Size n = s.size();
+        if (charges.empty()) { for (Size k = 0; k < n; ++k) { peaks[k].setMZ(one.correct(peaks[k].getMZ())); } }
+        else
+        {
+          const std::uint8_t* const z_of = charges.data();
+          for (Size k = 0; k < n; ++k)
+          {
+            const double z = static_cast<double>(std::max<int>(1, z_of[k])), protons = (z - 1.0) * Constants::PROTON_MASS_U; // (z = 1: exactly the m/z itself)
+            peaks[k].setMZ(one.correct((peaks[k].getMZ() + protons) / z) * z - protons);
+          }
+        }
+      };
+      // the usual model, the curve of one chunk, without its tests in the loops (by value: they hold numbers only)
+      if (model.ppm && model.hi == nullptr && model.lo != nullptr && model.lo->s_hi > 0.0)
+      {
+        struct Curve
+        {
+          double intercept, slope, c2, c3, s_lo, s_hi;
+          double correct(const double mz) const // AtRT::correct()
+          {
+            const double t = 2.0 * (std::clamp(std::sqrt(mz), s_lo, s_hi) - s_lo) / (s_hi - s_lo) - 1.0;
+            const double e = intercept + t * (slope + t * (c2 + t * c3));
+            return mz - e * 1e-6 * mz;
+          }
+        };
+        const auto& c = *model.lo;
+        correct(Curve{c.intercept, c.slope, c.c2, c.c3, c.s_lo, c.s_hi});
       }
-      if (!s.isSorted()) { s.sortByPosition(); } // (peaks of different charge may change places)
+      else { correct(model); }
+      if (s.isSorted()) { return true; }
+      s.sortByPosition();
+      return false;
     }
   }
 
@@ -1824,6 +1852,19 @@ namespace OpenMS
     return model;
   }
 
+  void VerSEAlgorithm::MzRecalibration_::AtRT::correct(MSSpectrum& spectrum) const
+  {
+    // The model at the spectrum's RT once, per peak only its arithmetic (the chunk lookup per peak was a third of the
+    // time of applyRecalibration_() in stack samples of a 27-run search)
+    if (ppm && constant()) // (the arithmetic of correct(), the error taken out of the loop)
+    {
+      const double e = error(0.0) * 1e-6;
+      for (Peak1D& p : spectrum) { p.setMZ(p.getMZ() - e * p.getMZ()); }
+      return;
+    }
+    for (Peak1D& p : spectrum) { p.setMZ(correct(p.getMZ())); }
+  }
+
   void VerSEAlgorithm::applyRecalibration_(const CalibrationResult_& cal, PeakMap& spectra, PeakMap* query_spectra,
                                            PeakMap* evidence_spectra, FragmentIonLikelihoodModel::PeakLists* ion_evidence,
                                            PeakCharges_* charges) const
@@ -1837,18 +1878,6 @@ namespace OpenMS
     // process), from the same survey scans as the selected precursor: corrected by its model
     const UInt coisolated_key = registry.getIndex(CoIsolationDetector::META_MZ);
     const UInt observed_coisolated_key = coisolated_key != UInt(-1) ? registry.registerName(OBSERVED_COISOLATED_MZ) : UInt(-1);
-    // The model at the spectrum's RT once, per peak only its arithmetic (the chunk lookup per peak was a third of the
-    // time of this function in stack samples of a 27-run search)
-    const auto correct_peaks = [](MSSpectrum& s, const MzRecalibration_::AtRT& model)
-    {
-      if (model.ppm && model.constant()) // (the arithmetic of correct(), the error taken out of the loop)
-      {
-        const double e = model.error(0.0) * 1e-6;
-        for (Peak1D& p : s) { p.setMZ(p.getMZ() - e * p.getMZ()); }
-        return;
-      }
-      for (Peak1D& p : s) { p.setMZ(model.correct(p.getMZ())); } // (monotone for any sane model: the order stays)
-    };
     // 'curve' gives the error at the m/z a peak was measured at, which a deisotoped peak no longer has (its m/z is that
     // of the singly charged ion): each peak is corrected at its measured m/z (in place, below), or, without the charges
     // of the peaks, the searched spectra are made again from the corrected peaks as measured (a curve is only fitted with
@@ -1889,12 +1918,24 @@ namespace OpenMS
       if (fragment_model.active())
       {
         const MzRecalibration_::AtRT model = fragment_model.at(rt);
-        if (query_spectra != nullptr) { correct_peaks((*query_spectra)[i], model); }
+        // (the peaks as measured are read again for a rebuild and for the retrieval of the candidates only)
+        if (query_spectra != nullptr && (!in_place || query_raw_spectrum_)) { model.correct((*query_spectra)[i]); }
         if (in_place)
         {
-          correctAtMeasuredMZ(s, model, charges->searched[i]);
-          if (evidence_spectra != nullptr) { correctAtMeasuredMZ((*evidence_spectra)[i], model, charges->deisotoped[i]); }
-          if (ion_lists != nullptr) { ion_lists->assign(i, ion_prior_scored_peaks_ ? s : (*evidence_spectra)[i]); }
+          bool in_order = correctAtMeasuredMZ(s, model, charges->searched[i]);
+          if (evidence_spectra != nullptr)
+          {
+            const bool all_in_order = correctAtMeasuredMZ((*evidence_spectra)[i], model, charges->deisotoped[i]);
+            if (!ion_prior_scored_peaks_) { in_order = all_in_order; }
+          }
+          if (ion_lists != nullptr)
+          {
+            // the list holds these peaks: in the same order they keep their intensity ranks
+            const MSSpectrum& peaks = ion_prior_scored_peaks_ ? s : (*evidence_spectra)[i];
+            std::vector<float>& list = ion_lists->mz_[i];
+            if (in_order && list.size() == peaks.size()) { for (Size k = 0; k < list.size(); ++k) { list[k] = static_cast<float>(peaks[k].getMZ()); } }
+            else { ion_lists->assign(i, peaks); }
+          }
         }
         else if (rebuild)
         {
@@ -1906,8 +1947,8 @@ namespace OpenMS
         }
         else
         {
-          correct_peaks(s, model);
-          if (evidence_spectra != nullptr) { correct_peaks((*evidence_spectra)[i], model); }
+          model.correct(s);
+          if (evidence_spectra != nullptr) { model.correct((*evidence_spectra)[i]); }
           if (ion_lists != nullptr) { for (float& mz : ion_lists->mz_[i]) { mz = static_cast<float>(model.correct(mz)); } }
         }
         peaks += s.size();

@@ -13,6 +13,7 @@ top-level directory of this repository.
 #include <algorithm>
 #include <arrow/record_batch.h>
 #include <bit>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <parquet/arrow/reader.h>
@@ -27,11 +28,43 @@ top-level directory of this repository.
 
 namespace MzPeak::Data {
 
+namespace {
+
+// points(): whether a member allows it, the struct column of the points and
+// its m/z and intensity children, the leaf of the index column, and that
+// column's first and last value in every row group.
+struct Points {
+  std::once_flag once;
+  bool allowed = false;
+  std::size_t top = 0, mz = 0, intensity = 0;
+  int32_t leaf = -1;
+  std::vector<uint64_t> first, last;
+};
+
+// The Points of a member, one object for all of its readers, which share the
+// parsed footer (Manager::parquet()): the statistics of every row group, read
+// once per reader, were a third of the CPU time of reading a run of 10 GB with
+// a reader on each of 128 threads (OpenMS change).
+std::shared_ptr<Points> points_of(const Util::Parquet::file_metadata_t& footer)
+{
+  static std::mutex mutex;
+  static std::map<std::weak_ptr<parquet::FileMetaData>, std::weak_ptr<Points>, std::owner_less<>> known;
+  std::lock_guard<std::mutex> guard(mutex);
+  std::erase_if(known, [](const auto& k) { return k.second.expired(); });
+  std::weak_ptr<Points>& slot = known[footer];
+  std::shared_ptr<Points> points = slot.lock();
+  if (!points) slot = points = std::make_shared<Points>();
+  return points;
+}
+
+} // namespace
+
 /******************************************************************************/
 struct Signals::Impl {
   Impl(std::unique_ptr<Util::Parquet> parquet)
       : parquet_(std::move(parquet))
       , array_index_(parse_array_index())
+      , points_(points_of(parquet_->file_metadata()))
   {
   }
 
@@ -44,14 +77,7 @@ struct Signals::Impl {
   std::once_flag dims_once_;
   std::shared_ptr<const std::vector<ArrayIndex::Dimension>> dims_;
 
-  // points(): whether the file allows it, the struct column of the points
-  // and its m/z and intensity children, the leaf of the index column, and
-  // that column's first and last value in every row group.
-  std::once_flag points_once_;
-  bool points_ = false;
-  std::size_t top_ = 0, mz_ = 0, intensity_ = 0;
-  int32_t leaf_ = -1;
-  std::vector<uint64_t> first_, last_;
+  std::shared_ptr<Points> points_; // points()
 };
 
 /******************************************************************************/
@@ -127,9 +153,10 @@ bool Signals::points(uint64_t index,
 {
   // Whether the file allows it, decided once.  An error here leaves the
   // answer at "no": select() then reports it as it always did.
-  std::call_once(impl_->points_once_, [this] {
+  Points& p = *impl_->points_;
+  std::call_once(p.once, [this, &p] {
     try {
-      Impl& s = *impl_;
+      const Impl& s = *impl_;
       const auto& dims = *peak_dimensions();
       if (s.array_index_->layout() != ArrayIndex::Layout::Point || dims.size() != 2) {
         return;
@@ -154,10 +181,10 @@ bool Signals::points(uint64_t index,
           columns[0]->first->index() != columns[1]->first->index()) {
         return;
       }
-      s.top_ = static_cast<std::size_t>(columns[0]->first->index());
-      s.mz_ = static_cast<std::size_t>(columns[0]->second->relative_index());
-      s.intensity_ = static_cast<std::size_t>(columns[1]->second->relative_index());
-      s.leaf_ = key->second->absolute_index();
+      p.top = static_cast<std::size_t>(columns[0]->first->index());
+      p.mz = static_cast<std::size_t>(columns[0]->second->relative_index());
+      p.intensity = static_cast<std::size_t>(columns[1]->second->relative_index());
+      p.leaf = key->second->absolute_index();
 
       // The row groups an index can be in come from the statistics, as the
       // planner takes them: sorted within every group, and no group starting
@@ -165,8 +192,8 @@ bool Signals::points(uint64_t index,
       std::vector<uint64_t> first, last;
       const auto fmd = s.parquet_->file_metadata();
       for (int g = 0; g < fmd->num_row_groups(); ++g) {
-        const auto chunk = fmd->RowGroup(g)->ColumnChunk(s.leaf_);
-        if (!s.parquet_->sorted_ascending(g, s.leaf_) || !chunk->is_stats_set()) return;
+        const auto chunk = fmd->RowGroup(g)->ColumnChunk(p.leaf);
+        if (!s.parquet_->sorted_ascending(g, p.leaf) || !chunk->is_stats_set()) return;
         const auto stats = chunk->statistics();
         if (!stats || !stats->HasMinMax() ||
             stats->physical_type() != parquet::Type::INT64) {
@@ -180,15 +207,14 @@ bool Signals::points(uint64_t index,
         first.push_back(static_cast<uint64_t>(typed->min()));
         last.push_back(static_cast<uint64_t>(typed->max()));
       }
-      s.first_ = std::move(first);
-      s.last_ = std::move(last);
-      s.points_ = true;
+      p.first = std::move(first);
+      p.last = std::move(last);
+      p.allowed = true;
     } catch (...) {
     }
   });
 
-  const Impl& s = *impl_;
-  if (!s.points_) return false;
+  if (!p.allowed) return false;
 
   const std::size_t had_mz = mz.size(), had_intensity = intensity.size();
   const auto undo = [&] {
@@ -201,12 +227,12 @@ bool Signals::points(uint64_t index,
   // in the next group), and in each the batches of its run of rows: the walk
   // of Executor::execute() for a group held as key runs.
   for (auto g = static_cast<std::size_t>(
-           std::lower_bound(s.last_.begin(), s.last_.end(), index) - s.last_.begin());
-       g < s.first_.size() && s.first_[g] <= index; ++g) {
-    const auto group = s.parquet_->row_group(static_cast<int32_t>(g));
+           std::lower_bound(p.last.begin(), p.last.end(), index) - p.last.begin());
+       g < p.first.size() && p.first[g] <= index; ++g) {
+    const auto group = impl_->parquet_->row_group(static_cast<int32_t>(g));
     const Util::KeyRuns* runs = group->key_runs.get();
-    if (runs == nullptr || runs->leaf != s.leaf_) return undo();
-    // (index <= last_[g], which is not negative as int64)
+    if (runs == nullptr || runs->leaf != p.leaf) return undo();
+    // (index <= p.last[g], which is not negative as int64)
     const auto rows = runs->is_unsigned ? runs->rows(index)
                                         : runs->rows(static_cast<int64_t>(index));
     if (!rows) return undo();
@@ -220,10 +246,10 @@ bool Signals::points(uint64_t index,
       const int64_t lo = std::max<int64_t>(first - offsets[b], 0);
       const int64_t hi = std::min(last - offsets[b], batch.num_rows());
       if (hi <= lo) continue;
-      const arrow::ArrayData& top = *batch.column_data()[s.top_];
+      const arrow::ArrayData& top = *batch.column_data()[p.top];
       if (top.type->id() != arrow::Type::STRUCT || top.GetNullCount() != 0) return undo();
-      const arrow::ArrayData& m = *top.child_data[s.mz_];
-      const arrow::ArrayData& i = *top.child_data[s.intensity_];
+      const arrow::ArrayData& m = *top.child_data[p.mz];
+      const arrow::ArrayData& i = *top.child_data[p.intensity];
       if (m.type->id() != arrow::Type::DOUBLE || i.type->id() != arrow::Type::FLOAT ||
           m.GetNullCount() != 0 || i.GetNullCount() != 0) {
         return undo();

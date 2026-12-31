@@ -36,6 +36,14 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+#ifdef __linux__
+#include <cerrno>
+#include <cstddef>
+#include <dlfcn.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 
 namespace OpenMS::Internal::GPU
 {
@@ -1765,8 +1773,8 @@ namespace OpenMS::Internal::GPU
       check(cudaMemset(sizes.data, 0, sizeof(unsigned long long)), "memset");
     }
 
-    /// After it: the top_n of every query
-    void finish(uint32_t num_queries, size_t capacity, uint32_t top_n, uint32_t min_count, std::vector<Candidate>& candidates)
+    /// After it: the top_n of every query, in out
+    void finish(uint32_t num_queries, size_t capacity, uint32_t top_n, uint32_t min_count)
     {
       unsigned long long reserved = 0;
       waitFor(nullptr, "fragment counting");
@@ -1786,12 +1794,10 @@ namespace OpenMS::Internal::GPU
       check(cub::DeviceRadixSort::SortKeys(temp.need(bytes), bytes, sorted, uint32_t(n)), "sort");
       gatherKernel<<<blocksFor(num_queries, 256), 256>>>(sorted.Current(), uint32_t(n), num_queries, top_n, out.data);
       check(cudaGetLastError(), "gather");
-      waitFor(nullptr, "gather");
-      check(cudaMemcpy(candidates.data(), out.data, candidates.size() * sizeof(Candidate), cudaMemcpyDeviceToHost), "download");
     }
 
     /// Copy through the pinned staging buffer, filled by the OpenMP threads: several times the rate of a pageable copy
-    void upload(void* to, const void* from, size_t bytes)
+    void upload(void* to, const void* from, size_t bytes, cudaStream_t stream = nullptr)
     {
       constexpr size_t chunk = size_t(64) << 20;
       char* pinned = staging.need(std::min(std::max<size_t>(bytes, size_t(1) << 20), chunk));
@@ -1805,8 +1811,8 @@ namespace OpenMS::Internal::GPU
         {
           std::memcpy(pinned + p * piece, source + p * piece, std::min<size_t>(piece, n - p * piece));
         }
-        check(cudaMemcpyAsync(static_cast<char*>(to) + done, pinned, n, cudaMemcpyHostToDevice, nullptr), "upload");
-        waitFor(nullptr, "upload");
+        check(cudaMemcpyAsync(static_cast<char*>(to) + done, pinned, n, cudaMemcpyHostToDevice, stream), "upload");
+        waitFor(stream, "upload");
       }
     }
   };
@@ -1825,6 +1831,75 @@ namespace OpenMS::Internal::GPU
     Buffer<Visit> visits;
     Buffer<Job> jobs;
     std::vector<Job> host_jobs;
+    // The peptides (holdPeptides()), and the scoring of a batch with them
+    PeptideData data{};
+    Buffer<Peptide> peptides;
+    Buffer<char> residues;
+    Buffer<uint32_t> protein_start;
+    Buffer<PeptideModel> model;
+    Buffer<ResidueWeights> weights;
+    Buffer<ScoreModel> score_model;
+    Buffer<ScoredSpectrum> spectra;
+    Buffer<uint32_t> ranks;
+    Buffer<double> mz;
+    Buffer<float> intensity;
+    Buffer<SpectrumScores> scores;
+    Buffer<RankedCandidate> ranked;
+    Buffer<CandidateScore> every;
+    cudaStream_t beside = nullptr; ///< of the uploads for the scoring; does not wait for the default stream
+
+    ~Impl() { if (beside != nullptr && !stuck(device)) cudaStreamDestroy(beside); }
+
+    /// The memory for the scoring of a batch; false: it is not there, the CPU scores the batch
+    bool scoringFits(const Scoring& s, uint32_t top_n)
+    {
+      if (data.peptides == nullptr || s.spectra.empty() || top_n > ScoreModel::MAX_CANDIDATES) return false;
+      try
+      {
+        const size_t num_ranked = s.spectra.size() * top_n;
+        score_model.need(1);
+        spectra.need(s.spectra.size());
+        ranks.need(s.ranks.size());
+        mz.need(s.mz.size());
+        intensity.need(s.intensity.size());
+        scores.need(s.spectra.size());
+        ranked.need(num_ranked);
+        if (s.give_every) every.need(num_ranked);
+      }
+      catch (const OutOfMemory&) { return false; }
+      return true;
+    }
+
+    /// What the scoring needs, while the device counts the batch
+    void uploadScoring(const Scoring& s)
+    {
+      upload(score_model.data, s.model, sizeof(ScoreModel), beside);
+      upload(spectra.data, s.spectra.data(), s.spectra.size() * sizeof(ScoredSpectrum), beside);
+      upload(ranks.data, s.ranks.data(), s.ranks.size() * sizeof(uint32_t), beside);
+      upload(mz.data, s.mz.data(), s.mz.size() * sizeof(double), beside);
+      upload(intensity.data, s.intensity.data(), s.intensity.size() * sizeof(float), beside);
+    }
+
+    /// After finish()
+    void score(Scoring& s, uint32_t top_n)
+    {
+      const ScoringInput input{score_model.data, spectra.data, ranks.data, mz.data, intensity.data};
+      scoreKernel<<<uint32_t(s.spectra.size()), SCORE_BLOCK>>>(data, weights.data, input, out.data, top_n, scores.data, ranked.data,
+                                                               s.give_every ? every.data : nullptr);
+      check(cudaGetLastError(), "scoring");
+      waitFor(nullptr, "scoring");
+      const size_t num_ranked = s.spectra.size() * top_n;
+      s.scores.resize(s.spectra.size());
+      s.ranked.resize(num_ranked);
+      check(cudaMemcpy(s.scores.data(), scores.data, s.scores.size() * sizeof(SpectrumScores), cudaMemcpyDeviceToHost), "download");
+      check(cudaMemcpy(s.ranked.data(), ranked.data, num_ranked * sizeof(RankedCandidate), cudaMemcpyDeviceToHost), "download");
+      if (s.give_every)
+      {
+        s.every.resize(num_ranked);
+        check(cudaMemcpy(s.every.data(), every.data, num_ranked * sizeof(CandidateScore), cudaMemcpyDeviceToHost), "download");
+      }
+      s.scored = true;
+    }
   };
 
   namespace
@@ -1841,8 +1916,79 @@ namespace OpenMS::Internal::GPU
 #endif
     }
 
+#ifdef __linux__
+    /// The devices of the machine that nobody uses, by the names that CUDA_VISIBLE_DEVICES takes, and the total memory of the smallest of all.
+    /// NVML tells them without a start of the driver. Empty if they are not @p number, or if it fails.
+    std::vector<std::string> unusedDevices(const size_t number, size_t& total)
+    {
+      std::vector<std::string> unused;
+      void* const library = dlopen("libnvidia-ml.so.1", RTLD_NOW);
+      if (library == nullptr) return unused;
+      struct Memory { unsigned long long total, free, used; };
+      const auto init = reinterpret_cast<int (*)()>(dlsym(library, "nvmlInit_v2"));
+      const auto shutdown = reinterpret_cast<int (*)()>(dlsym(library, "nvmlShutdown"));
+      const auto count = reinterpret_cast<int (*)(unsigned int*)>(dlsym(library, "nvmlDeviceGetCount_v2"));
+      const auto get = reinterpret_cast<int (*)(unsigned int, void**)>(dlsym(library, "nvmlDeviceGetHandleByIndex_v2"));
+      const auto get_memory = reinterpret_cast<int (*)(void*, Memory*)>(dlsym(library, "nvmlDeviceGetMemoryInfo"));
+      const auto get_name = reinterpret_cast<int (*)(void*, char*, unsigned int)>(dlsym(library, "nvmlDeviceGetUUID"));
+      if (init != nullptr && shutdown != nullptr && count != nullptr && get != nullptr && get_memory != nullptr && get_name != nullptr && init() == 0)
+      {
+        unsigned int devices = 0;
+        bool good = count(&devices) == 0 && devices == number;
+        total = SIZE_MAX;
+        for (unsigned int d = 0; good && d < devices; ++d)
+        {
+          void* device = nullptr;
+          Memory memory{};
+          char name[96] = "";
+          good = get(d, &device) == 0 && get_memory(device, &memory) == 0 && get_name(device, name, sizeof(name)) == 0;
+          total = std::min<size_t>(total, memory.total);
+          if (idle(memory.free, memory.total, 1)) unused.push_back(name);
+        }
+        if (!good) unused.clear();
+        shutdown();
+      }
+      dlclose(library);
+      return unused;
+    }
+
+    /// Whether this process gets @p device before all others that ask here, until it ends. (A name in the abstract namespace of the sockets: no
+    /// file, and it goes with the process. NVML does not show a device as used before the other process has its index there.)
+    bool takeDevice(const std::string& device)
+    {
+      sockaddr_un address{};
+      address.sun_family = AF_UNIX;
+      const std::string name = "verse-" + device;
+      if (name.size() >= sizeof(address.sun_path)) return true;
+      std::memcpy(address.sun_path + 1, name.data(), name.size());
+      const int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      if (s < 0) return true; // (no sockets here: as without others)
+      if (bind(s, reinterpret_cast<const sockaddr*>(&address), socklen_t(offsetof(sockaddr_un, sun_path) + 1 + name.size())) == 0) return true; // (stays open)
+      const bool taken = errno == EADDRINUSE;
+      close(s);
+      return !taken;
+    }
+#endif
+
     struct CudaDriver : DeviceDriver
     {
+      /// Only where CUDA_VISIBLE_DEVICES names all devices of the machine. The driver starts all that it sees, 0.3 s each on a machine with eight H200.
+      void hideUnneeded([[maybe_unused]] const Needed& needed) override
+      {
+#ifdef __linux__
+        const char* const visible = std::getenv("CUDA_VISIBLE_DEVICES");
+        const size_t number = visible == nullptr ? 0 : devicesNamed(visible);
+        if (number < 2) return;
+        size_t total = 0;
+        const std::vector<std::string> unused = unusedDevices(number, total);
+        const size_t enough = unused.empty() ? number : needed(total);
+        if (enough >= unused.size()) return;
+        std::string names;
+        for (const std::string& name : devicesToStart(unused, enough, takeDevice)) names += (names.empty() ? "" : ",") + name;
+        setenv("CUDA_VISIBLE_DEVICES", names.c_str(), 1);
+#endif
+      }
+
       std::vector<size_t> totalMemory() override
       {
         int devices = 0; // (this starts the driver, without a context)
@@ -1940,10 +2086,12 @@ namespace OpenMS::Internal::GPU
   }
 
   void FragmentCounter::count(const std::vector<Query>& queries, const std::vector<MzWindow>& windows, uint32_t top_n, uint32_t min_count,
-                              std::vector<Candidate>& candidates, size_t /*failing*/)
+                              std::vector<Candidate>& candidates, size_t /*failing*/, Scoring* scoring)
   {
-    candidates.assign(queries.size() * top_n, Candidate{0, 0});
-    if (queries.empty() || windows.empty() || top_n == 0) return;
+    if (scoring != nullptr) scoring->scored = false;
+    candidates.clear();
+    const auto none = [&]() { candidates.assign(queries.size() * top_n, Candidate{0, 0}); };
+    if (queries.empty() || windows.empty() || top_n == 0) return none();
     if (queries.size() > MAX_QUERIES) throw std::runtime_error("Too many queries in one GPU batch.");
     min_count = std::max(min_count, 1u);
     if (min_count >= BINS - 1) throw std::runtime_error("fragment:min_matched_ions is too large for the GPU search.");
@@ -1956,7 +2104,8 @@ namespace OpenMS::Internal::GPU
       if (queries[q].first >= queries[q].last || queries[q].window_begin >= queries[q].window_end) continue;
       for (uint32_t t = queries[q].first >> TILE_BITS; t <= (queries[q].last - 1) >> TILE_BITS; ++t) d.host_jobs.push_back({q, t});
     }
-    if (d.host_jobs.empty()) return;
+    if (d.host_jobs.empty()) return none();
+    const bool to_score = scoring != nullptr && d.scoringFits(*scoring, top_n); // (while the device is idle: a buffer that grows frees its old block)
     const size_t num_jobs = d.host_jobs.size();
     const uint32_t num_queries = uint32_t(queries.size());
     const uint32_t num_windows = uint32_t(windows.size());
@@ -1988,7 +2137,52 @@ namespace OpenMS::Internal::GPU
     d.prepare(num_queries, capacity, top_n);
     countKernel<<<uint32_t(num_jobs), BLOCK, COUNTER_BYTES>>>(d.index, d.jobs.data, d.queries.data, visit_start, d.visits.data, top_n, min_count,
                                               d.histograms.data, d.keys.data, d.sizes.data, uint32_t(capacity));
-    d.finish(num_queries, capacity, top_n, min_count, candidates);
+    if (to_score) d.uploadScoring(*scoring);
+    d.finish(num_queries, capacity, top_n, min_count);
+    if (to_score)
+    {
+      d.score(*scoring, top_n);
+      return;
+    }
+    waitFor(nullptr, "gather");
+    candidates.resize(size_t(num_queries) * top_n);
+    check(cudaMemcpy(candidates.data(), d.out.data, candidates.size() * sizeof(Candidate), cudaMemcpyDeviceToHost), "download");
+  }
+
+  bool FragmentCounter::holdsPeptides() const { return impl_->data.peptides != nullptr; }
+
+  bool FragmentCounter::holdPeptides(const Peptide* peptides, size_t num_peptides, const std::vector<char>& residues,
+                                     const std::vector<uint32_t>& protein_start, const PeptideModel& model, const ResidueWeights& weights)
+  {
+    Impl& d = *impl_;
+    d.select();
+    if (freeMemory(d.device) < closedSearchMemory(num_peptides, residues.size() + protein_start.size() * sizeof(uint32_t), MEMORY_RESERVE)) return false;
+    try
+    {
+      d.upload(d.peptides.need(num_peptides), peptides, num_peptides * sizeof(Peptide));
+      d.upload(d.residues.need(residues.size() + 8), residues.data(), residues.size());
+      d.upload(d.protein_start.need(protein_start.size()), protein_start.data(), protein_start.size() * sizeof(uint32_t));
+      d.upload(d.model.need(1), &model, sizeof(model));
+      d.upload(d.weights.need(1), &weights, sizeof(weights));
+    }
+    catch (const OutOfMemory&) // (another process took it)
+    {
+      d.residues.release();
+      d.peptides.release();
+      return false;
+    }
+    check(cudaStreamCreateWithFlags(&d.beside, cudaStreamNonBlocking), "stream");
+    PeptideData data{};
+    data.peptides = d.peptides.data;
+    data.residues = d.residues.data;
+    data.protein_start = d.protein_start.data;
+    data.model = d.model.data;
+    check(cudaMemset(d.sizes.data, 0, sizeof(unsigned long long)), "memset"); // (counts the peptides that do not fit: the CPU scores those)
+    decodeKernel<<<blocksFor(num_peptides, 256), 256>>>(data, d.peptides.data, num_peptides, d.sizes.data);
+    check(cudaGetLastError(), "modification decoding");
+    waitFor(nullptr, "modification decoding");
+    d.data = data;
+    return true;
   }
 
   size_t FragmentCounter::requiredMemory(size_t num_fragments, size_t num_buckets, size_t num_peptides)
@@ -2072,7 +2266,8 @@ namespace OpenMS::Internal::GPU
     size_t counted_blocks[6] = {};
 
     const Peptide* host_peptides = nullptr; ///< the caller's (for the build and for an upload after the constructor: setPeptides())
-    size_t num_peptides = 0;
+    size_t num_peptides = 0;             ///< at most so many while made is set
+    std::function<size_t(size_t)> made;  ///< IndexRequest::made, until all peptides are there
 
     /// The fragment index, as the build allocated it
     struct DeviceIndex
@@ -2182,9 +2377,17 @@ namespace OpenMS::Internal::GPU
       s.small_windows = launches.small_windows;
     }
 
+    /// Waits until all peptides are there
+    void awaitPeptides()
+    {
+      if (made) num_peptides = made(SIZE_MAX);
+      made = nullptr;
+    }
+
     /// The peptide records on the device for the counting kernel, their modifications decoded
     void uploadRecords()
     {
+      awaitPeptides();
       if (upload_fault) throw OutOfMemory("injected failure");
       if (!records_uploaded) upload(peptides.need(num_peptides), host_peptides, num_peptides * sizeof(Peptide));
       records_uploaded = true;
@@ -2303,9 +2506,8 @@ namespace OpenMS::Internal::GPU
         return unused(format("the fragment m/z range %g to %g has %u bins, more than the %u the build scans", model.min_mz, model.max_mz,
                              v.num_bins, MAX_GROUPS * GROUP - 1));
       }
-      const uint32_t num_slices = uint32_t(chunksOf(num_peptides, SLICE));
       v.first_slice = 0;
-      v.last_slice = num_slices;
+      v.last_slice = uint32_t(chunksOf(num_peptides, SLICE));
 
       // The module with the build kernels, loaded (and compiled by the driver from the PTX) before the build. A failure of
       // the index's kernels (e.g. of their JIT, which lazy loading leaves to their first use) leaves the counting kernel.
@@ -2389,6 +2591,7 @@ namespace OpenMS::Internal::GPU
       }
       index_end = BUILT;
       const DeviceIndex& x = *index;
+      const uint32_t num_slices = x.view.last_slice;
       indexed = x.num_entries;
       const size_t bytes = x.num_entries * sizeof(uint32_t) + size_t(num_slices) * (v.bin_row * sizeof(uint16_t) + v.num_groups * sizeof(uint32_t));
       index_state = format("GPU fragment index: %u slices of %u peptides, %zu fragments, %.2f GiB, %.1f GiB free after the build; peptide "
@@ -2398,11 +2601,14 @@ namespace OpenMS::Internal::GPU
     }
 
     /// The build of the slices [v.first_slice, v.last_slice) into index, in chunks of CHUNK_SLICES: the records of a chunk
-    /// are streamed into one of two device buffers by a staging thread while the passes run on the other one. Throws
-    /// IndexAbort or std::runtime_error (the caller frees the index).
+    /// are streamed into one of two device buffers by a staging thread while the passes run on the other one. With peptides that
+    /// are still being made, for as many slices as they can fill, if the records go straight to their place; the last slices may
+    /// remain empty and are left out then. Throws IndexAbort or std::runtime_error (the caller frees the index).
     void buildSlices(IndexView v, const uint32_t range_groups, const size_t fragments)
     {
-      const uint32_t first = v.first_slice, last = v.last_slice, n = last - first;
+      v.last_slice = std::min(v.last_slice, uint32_t(chunksOf(num_peptides, SLICE)));
+      const uint32_t first = v.first_slice, n = v.last_slice - first;
+      uint32_t last = v.last_slice;
       const size_t first_peptide = size_t(first) << SLICE_BITS;
       const size_t end_peptide = std::min(num_peptides, size_t(last) << SLICE_BITS);
       const size_t chunk_peptides = std::min(size_t(CHUNK_SLICES) << SLICE_BITS, end_peptide - first_peptide);
@@ -2411,6 +2617,14 @@ namespace OpenMS::Internal::GPU
                                        + sizeof(uint32_t*));
       const size_t buffers = 2 * chunk_peptides * sizeof(Peptide);
       const size_t free0 = freeMemory();
+      // The records straight to their place, or through two buffers
+      const size_t all_records = num_peptides * sizeof(Peptide);
+      const bool in_place = n == chunksOf(num_peptides, SLICE) && Plan::recordsInPlace(free0, meta + buffers, all_records, keep_free, fragments);
+      if (made && !in_place) // (short of memory: with the numbers of the peptides that there are)
+      {
+        awaitPeptides();
+        return buildSlices(v, range_groups, fragments);
+      }
       if (meta + buffers + keep_free > free0)
       {
         throw IndexAbort{"memory", format("%.2f GiB of offsets and %.2f GiB of record buffers, %.1f GiB free, %.1f GiB to keep", gib(meta),
@@ -2432,9 +2646,6 @@ namespace OpenMS::Internal::GPU
       x.view = v;
       x.counts.assign(n, 0);
       x.entries.assign(n, nullptr);
-      // The records straight to their place, or through two buffers
-      const size_t all_records = num_peptides * sizeof(Peptide);
-      const bool in_place = n == chunksOf(num_peptides, SLICE) && Plan::recordsInPlace(free0, meta + buffers, all_records, keep_free, fragments);
       Buffer<uint4> records[2];
       if (in_place) allocate(peptides, num_peptides, "records");
       else for (Buffer<uint4>& r : records) allocate(r, chunk_peptides, "record buffers");
@@ -2444,7 +2655,7 @@ namespace OpenMS::Internal::GPU
       };
       Buffer<uint32_t> error;
       allocate(error, 1, "error word");
-      constexpr size_t PIECE = size_t(64) << 20; // of the staging thread's copies through pinned memory
+      constexpr size_t PIECE = size_t(16) << 20; // of the staging thread's copies through pinned memory (to pin 128 MB takes 70 ms)
       Buffer<char, true> staging;
       allocate(staging, 2 * PIECE, "pinned staging");
       Buffer<uint32_t, true> host_counts; // of a chunk, and the error word behind them
@@ -2489,6 +2700,7 @@ namespace OpenMS::Internal::GPU
         std::mutex mutex;
         std::condition_variable changed;
         size_t staged = 0, filled = 0; ///< chunks whose copy, and whose pass 2, is queued
+        size_t all = SIZE_MAX;         ///< the number of all peptides once it is known to be less than num_peptides
         bool stop = false;
         std::exception_ptr error;
         std::thread thread;
@@ -2503,7 +2715,7 @@ namespace OpenMS::Internal::GPU
         }
       } stager;
 #ifdef _OPENMP
-      const int threads = omp_get_max_threads();
+      const int threads = made ? std::min(omp_get_max_threads(), 16) : omp_get_max_threads(); // (the others are making the peptides)
 #endif
       stager.thread = std::thread([&]()
       {
@@ -2524,11 +2736,18 @@ namespace OpenMS::Internal::GPU
             }
             if (j >= 2) check(cudaStreamWaitEvent(copy, filled[j % 2], 0), "event");
             const size_t begin = size_t(first + j * CHUNK_SLICES) << SLICE_BITS;
-            const size_t bytes = (std::min(end_peptide, begin + (size_t(CHUNK_SLICES) << SLICE_BITS)) - begin) * sizeof(Peptide);
+            size_t bytes = (std::min(end_peptide, begin + (size_t(CHUNK_SLICES) << SLICE_BITS)) - begin) * sizeof(Peptide);
+            size_t all = SIZE_MAX;
             const char* from = reinterpret_cast<const char*>(host_peptides + begin);
             char* to = reinterpret_cast<char*>(recordsOf(j));
             for (size_t done = 0; done < bytes; done += PIECE, ++piece)
             {
+              if (made)
+              {
+                all = made(begin + std::min(bytes, done + PIECE) / sizeof(Peptide));
+                bytes = std::min(bytes, (std::max(all, begin) - begin) * sizeof(Peptide));
+                if (done >= bytes) break;
+              }
               const size_t size = std::min(PIECE, bytes - done);
               char* pinned = staging.data + (piece % 2) * PIECE;
               if (pieces[piece % 2]) pieces[piece % 2]->wait("record upload");
@@ -2544,9 +2763,11 @@ namespace OpenMS::Internal::GPU
             check(cudaEventRecord(copied[j % 2], copy), "event");
             {
               const std::lock_guard<std::mutex> lock(stager.mutex);
-              ++stager.staged;
+              stager.all = all;
+              stager.staged = bytes == 0 ? num_chunks : j + 1;
             }
             stager.changed.notify_all();
+            if (bytes == 0) return;
           }
         }
         catch (...)
@@ -2562,12 +2783,15 @@ namespace OpenMS::Internal::GPU
       size_t peptides_done = 0;
       for (size_t k = 0; k < num_chunks; ++k)
       {
-        const uint32_t s0 = first + uint32_t(k) * CHUNK_SLICES, s1 = std::min(last, s0 + CHUNK_SLICES), ns = s1 - s0;
         {
           std::unique_lock<std::mutex> lock(stager.mutex);
           stager.changed.wait(lock, [&]() { return stager.error || stager.staged > k; });
           if (stager.error) std::rethrow_exception(stager.error);
+          num_peptides = std::min(num_peptides, stager.all);
+          last = std::min(last, uint32_t(chunksOf(num_peptides, SLICE)));
         }
+        const uint32_t s0 = first + uint32_t(k) * CHUNK_SLICES, s1 = std::min(last, s0 + CHUNK_SLICES), ns = s1 - s0;
+        if (s0 >= last) break;
         check(cudaStreamWaitEvent(build, copied[k % 2], 0), "event");
         for (uint32_t g = 0; g < v.num_groups; g += range_groups)
         {
@@ -2628,6 +2852,8 @@ namespace OpenMS::Internal::GPU
       stager.thread.join();
       if (stager.error) std::rethrow_exception(stager.error);
       records_uploaded = in_place;
+      x.view.last_slice = last;
+      made = nullptr;
     }
 
     /**
@@ -2794,6 +3020,7 @@ namespace OpenMS::Internal::GPU
     }
     d.host_peptides = peptides;
     d.num_peptides = num_peptides;
+    d.made = index.made;
     d.upload(d.residues.need(residues.size() + 8), residues.data(), residues.size());
     d.upload(d.protein_start.need(protein_start.size()), protein_start.data(), protein_start.size() * sizeof(uint32_t));
     d.upload(d.model.need(1), &model, sizeof(model));

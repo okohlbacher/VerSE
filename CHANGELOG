@@ -16,6 +16,34 @@ PR - Pull Request (on GitHub), i.e. integration of a new feature or bugfix
 ----                                OpenMS 3.7.0     (under development)              ----
 ------------------------------------------------------------------------------------------
 
+VerSE 1.0.4, changes since VerSE 1.0.3:
+
+ The hits, scores and q-values are those of VerSE 1.0.3. This version is faster.
+
+ All searches:
+  - Linux: VerSE allocates its memory through jemalloc, with transparent large pages where the machine has them free, and gives
+    free memory back to the system on several threads. The released packages contain jemalloc; a build of your own uses it if its
+    static library is installed
+  - mzML files are unpacked with libdeflate where it is installed, as in the Linux packages (the same data)
+  - Reading mzPeak files is faster, above all with many threads
+  - The fragment index is built faster, and the GPU takes the peptides of an index while the last ones are still made
+  - On x86-64, the peaks of high-resolution spectra are prepared with AVX2 or AVX-512 where the processor has them
+  - idXML files of searches against large databases are written faster (the same bytes)
+  - A search no longer waits for the writers of the results or for the return of memory
+  - Where several files are in work on a computer with several processors, each file stays on one of them
+
+ Open searches:
+  - An NVIDIA GPU also scores the candidates, which the CPU did before
+  - A search uses as many of the GPUs named in CUDA_VISIBLE_DEVICES as its number of spectra is worth, since each further GPU
+    takes time to set up, and keeps them busy. The analysis of the modifications uses several threads
+
+ GPUs:
+  - The GPU driver is started while the database and the first file are read
+  - A closed search whose fragment index fits on a GPU uses only as many of the GPUs named in CUDA_VISIBLE_DEVICES as the CPU
+    cores can keep busy (about one for each 32 cores)
+  - With as many GPUs as parts of the database, each part stays on its own GPU, if this holds the fragment index of the part
+  - A database that the main memory holds only in parts is searched on all GPUs
+
 VerSE 1.0.3, changes since VerSE 1.0.2:
 
  The filtered peaks are the default for the search of the fragment index, which changes the results:

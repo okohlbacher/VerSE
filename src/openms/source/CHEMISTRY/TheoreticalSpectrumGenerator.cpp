@@ -471,17 +471,22 @@ namespace OpenMS
         {
           if (chunk[k].first.getMZ() < chunk[k - 1].first.getMZ()) return false; // not a sorted chunk
         }
-        // stable merge: on equal m/z, the peak of the earlier chunk comes first
-        scratch.clear();
-        auto left = merged.cbegin();
-        auto right = chunk.cbegin();
-        while (left != merged.cend() && right != chunk.cend())
+        // stable merge: on equal m/z, the peak of the earlier chunk comes first (no branch on the m/z: either is as likely)
+        scratch.resize(merged.size() + chunk.size());
+        Ion* to = scratch.data();
+        const Ion* left = merged.data();
+        const Ion* const left_end = left + merged.size();
+        const Ion* right = chunk.data();
+        const Ion* const right_end = right + chunk.size();
+        while (left != left_end && right != right_end)
         {
-          if (right->first.getMZ() < left->first.getMZ()) scratch.push_back(*right++);
-          else scratch.push_back(*left++);
+          const bool take_right = right->first.getMZ() < left->first.getMZ();
+          *to++ = *(take_right ? right : left);
+          right += take_right;
+          left += !take_right;
         }
-        scratch.insert(scratch.end(), left, merged.cend());
-        scratch.insert(scratch.end(), right, chunk.cend());
+        to = std::copy(left, left_end, to);
+        std::copy(right, right_end, to);
         merged.swap(scratch);
       }
     }

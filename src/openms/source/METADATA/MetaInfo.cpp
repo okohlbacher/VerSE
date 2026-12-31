@@ -115,10 +115,12 @@ namespace OpenMS
   void MetaInfo::setValue(UInt index, const DataValue& value)
   {
     // @TODO: check if that index is registered in MetaInfoRegistry?
-    auto it = find_(index);
-    if (it != index_to_value_.end())
+    // (one search only, and none for an index behind all others: values are mostly added in the order of their indices)
+    const auto pos = index_to_value_.empty() || index_to_value_.back().first < index ? index_to_value_.end()
+      : std::lower_bound(index_to_value_.begin(), index_to_value_.end(), index, [](const auto& entry, UInt key) { return entry.first < key; });
+    if (pos != index_to_value_.end() && pos->first == index)
     {
-      it->second = value;
+      pos->second = value;
     }
     else
     {
@@ -126,8 +128,6 @@ namespace OpenMS
       // The underlying sorted vector invalidates references to it if inserting
       // an element leads to relocation (e.g, in constructs like: m.insert(1, m[2]));)
       DataValue tmp = value;
-      auto pos
-        = std::lower_bound(index_to_value_.begin(), index_to_value_.end(), index, [](const auto& entry, UInt key) { return entry.first < key; });
       index_to_value_.insert(pos, std::make_pair(index, std::move(tmp)));
     }
   }

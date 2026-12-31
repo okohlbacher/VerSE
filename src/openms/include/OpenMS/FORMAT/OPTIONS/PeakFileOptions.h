@@ -289,6 +289,10 @@ public:
     /// [mzPeak only!] Whether the centroids of a spectrum that is stored as profile and centroids are read
     bool getPreferCentroids() const;
 
+    /// [mzPeak only!] Whether MSExperiment::updateRanges() is called for the data read, a pass over all peaks (default), or left to the caller
+    void setUpdateRanges(bool update);
+    bool getUpdateRanges() const;
+
     /// [mzML and mzPeak only!] The spectra for which @p condition returns false are read without their peaks and data arrays,
     /// which are not decoded either. It is called with the metadata of a spectrum, by several threads at a time. Default
     /// (empty): all spectra are read with their peaks. SRM spectra always are, as they become chromatograms.
@@ -357,6 +361,7 @@ private:
     bool precursor_mz_selected_ion_ = true;
     bool skip_chromatograms_ = false;
     bool prefer_centroids_ = false;
+    bool update_ranges_ = true;
     std::function<bool(const MSSpectrum&)> read_peaks_if_{}; ///< (empty: of all spectra)
     SampledNoise sampled_noise_ = SampledNoise::FORMAT_DEFAULT;
   };

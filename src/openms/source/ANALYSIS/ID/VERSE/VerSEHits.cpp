@@ -342,7 +342,8 @@ namespace OpenMS
         const PeakMap* evidence_spectra,
         const std::vector<Size>* evidence_parent,
         bool defer_peak_annotations,
-        const MzRecalibration_* fragment_recalibration) const
+        const MzRecalibration_* fragment_recalibration,
+        const MzRecalibration_* evidence_recalibration) const
   {
     // Candidate-pool features (delta score, z-score, candidate count) are derived
     // from @p pool_stats rather than from @p annotated_hits: scoreSpectraAgainstIndex_
@@ -601,9 +602,18 @@ namespace OpenMS
         // computed once here rather than per hit.
         const double spectrum_tic =
           annotation_matched_ion_current_fraction ? spec.calculateTIC() : 0.0;
-        const MSSpectrum& evidence_spec = !annotation_local_evidence ? spec
-          : (*evidence_spectra)[static_cast<Size>(scan_index) < n_evidence ? static_cast<Size>(scan_index)
-                                                                           : (*evidence_parent)[scan_index - n_evidence]];
+        const Size evidence_index = !annotation_local_evidence || static_cast<Size>(scan_index) < n_evidence ? static_cast<Size>(scan_index)
+                                                                                                             : (*evidence_parent)[scan_index - n_evidence];
+        thread_local MSSpectrum corrected_evidence; // (this thread's copy, reused)
+        const bool correct_evidence = annotation_local_evidence && evidence_recalibration != nullptr && exp[evidence_index].getMSLevel() == 2;
+        if (correct_evidence)
+        {
+          const MSSpectrum& peaks = (*evidence_spectra)[evidence_index];
+          corrected_evidence.clear(false);
+          corrected_evidence.insert(corrected_evidence.end(), peaks.begin(), peaks.end());
+          evidence_recalibration->at(exp[evidence_index].getRT()).correct(corrected_evidence);
+        }
+        const MSSpectrum& evidence_spec = !annotation_local_evidence ? spec : correct_evidence ? corrected_evidence : (*evidence_spectra)[evidence_index];
         const std::vector<double> local_densities; // (none: localFragmentEvidence_() takes those of the matched peaks)
 
         // create full peptide hit structure from annotated hits (their sequences are moved: the hits are freed after
@@ -1162,7 +1172,8 @@ namespace OpenMS
   void VerSEAlgorithm::annotateIonPriors_(const PeakMap& spectra,
                                           const FragmentIonLikelihoodModel::PeakLists& evidence,
                                           std::vector<ProteinIdentification>& protein_ids,
-                                          PeptideIdentificationList& peptide_ids) const
+                                          PeptideIdentificationList& peptide_ids,
+                                          const MzRecalibration_* evidence_recalibration) const
   {
     if (!self_trained_ion_priors_) return;
     StopWatch sw_train, sw_annotate;
@@ -1186,19 +1197,36 @@ namespace OpenMS
       std::vector<UInt> ordinals;
       std::vector<Int> charges;
       std::vector<Residue::ResidueType> types;
+      FragmentIonLikelihoodModel::PeakLists corrected; // the list of spectrum corrected_scan alone (evidence_recalibration)
+      Size corrected_scan = std::numeric_limits<Size>::max();
     };
     const auto match_ions = [&](const FragmentIonLikelihoodModel& model, const TheoreticalSpectrumGenerator& tsg, Size scan,
                                 const AASequence& sequence, int charge, IonScratch& scratch, std::vector<FragmentIonLikelihoodModel::Ion>& ions)
     {
+      const bool correct = evidence_recalibration != nullptr && spectra[scan].getMSLevel() == 2;
+      if (correct && scratch.corrected_scan != scan)
+      {
+        if (scratch.corrected.size() == 0) { scratch.corrected.reset(1); }
+        std::vector<float>& mz = scratch.corrected.mz_[0];
+        mz = evidence.mz_[scan];
+        scratch.corrected.rank_bins_[0] = evidence.rank_bins_[scan];
+        const MzRecalibration_::AtRT model = evidence_recalibration->at(spectra[scan].getRT());
+        const double e = model.error(0.0) * 1e-6;
+        if (model.ppm && model.constant()) { for (float& m : mz) { m = static_cast<float>(m - e * m); } } // (the arithmetic of correct())
+        else { for (float& m : mz) { m = static_cast<float>(model.correct(m)); } }
+        scratch.corrected_scan = scan;
+      }
+      const FragmentIonLikelihoodModel::PeakLists& lists = correct ? scratch.corrected : evidence;
+      const Size list = correct ? 0 : scan;
       if (tsg.getIonSeriesSpectrum(scratch.theo, scratch.series, scratch.ordinals, scratch.charges, scratch.types, sequence, 1,
                                    fragment_charges(charge)))
       {
-        model.matchIons(evidence, scan, scratch.theo, scratch.types, scratch.ordinals, scratch.charges, sequence, charge, tolerance, ppm, ions);
+        model.matchIons(lists, list, scratch.theo, scratch.types, scratch.ordinals, scratch.charges, sequence, charge, tolerance, ppm, ions);
         return;
       }
       scratch.theo.clear(true);
       tsg.getSpectrum(scratch.theo, sequence, 1, fragment_charges(charge));
-      model.matchIons(evidence, scan, scratch.theo, sequence, charge, tolerance, ppm, ions);
+      model.matchIons(lists, list, scratch.theo, sequence, charge, tolerance, ppm, ions);
     };
 
     // 1. The spectrum of every PSM (scan_index of postProcessHits_); -1 if it has no peaks to match. In parallel, with

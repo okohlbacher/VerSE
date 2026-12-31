@@ -14,10 +14,15 @@
 #include <OpenMS/SYSTEM/PathUtils.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <exception>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <mutex>
 #include <numeric>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -99,48 +104,140 @@ namespace OpenMS
       }
       return joined;
     }
+
+    /// Runs @p work(i) for every i below @p n in parallel, in portions of @p chunk; rethrows the first exception
+    template <typename Work>
+    void inParallel_(const Size n, [[maybe_unused]] const int chunk, const Work& work)
+    {
+      std::exception_ptr error;
+#pragma omp parallel for schedule(dynamic, chunk)
+      for (SignedSize i = 0; i < static_cast<SignedSize>(n); ++i)
+      {
+        try { work(static_cast<Size>(i)); }
+        catch (...)
+        {
+#pragma omp critical (OpenSearchModificationAnalysis_error)
+          if (!error) { error = std::current_exception(); }
+        }
+      }
+      if (error) { std::rethrow_exception(error); }
+    }
+
+    const std::string UNKNOWN_PTM = "Unknown", NO_PTM;
   } // namespace
+
+  /// A hit as the statistics need it
+  struct OpenSearchModificationAnalysis::Psm_
+  {
+    const PeptideHit* hit = nullptr;
+    double delta_mass = 0.0;            ///< (with has_delta_mass)
+    const std::string* ptm = &NO_PTM;   ///< its modification; empty: none
+    int charge = 0;
+    bool decoy = false;
+    bool has_delta_mass = false;
+    bool modified() const { return has_delta_mass && !isUnmodified(delta_mass); }
+  };
+
+  /// The modifications that a delta mass can be named after
+  struct OpenSearchModificationAnalysis::KnownMasses_
+  {
+    Size modifications = 0;                                                             ///< in the database when this was made
+    std::map<double, std::string, FuzzyDoubleComparator> single;                        ///< buildModificationMassLookup_()
+    std::vector<std::string> names;                                                     ///< of single, in its order
+    std::map<double, std::pair<UInt32, UInt32>, FuzzyDoubleComparator> sums; ///< of two of them: their positions in names
+  };
+
+  std::shared_ptr<const OpenSearchModificationAnalysis::KnownMasses_> OpenSearchModificationAnalysis::knownMasses_() const
+  {
+    static std::mutex mutex; // (the analyses of several files may need them at once: one makes them)
+    static std::shared_ptr<const KnownMasses_> known;
+    const std::lock_guard<std::mutex> lock(mutex);
+    const Size modifications = ModificationsDB::getInstance()->getNumberOfModifications(); // (none is ever removed)
+    if (known && known->modifications == modifications) { return known; }
+    auto made = std::make_shared<KnownMasses_>();
+    made->modifications = modifications;
+    made->single = buildModificationMassLookup_();
+    for (const auto& entry : made->single) { made->names.push_back(entry.second); }
+    // Only the pair of positions in names is stored; the combined name is assembled on demand for an actual
+    // match, since almost none of the ~n^2/2 combinations is ever looked up.
+    UInt32 index1 = 0;
+    for (auto it1 = made->single.begin(); it1 != made->single.end(); ++it1, ++index1)
+    {
+      UInt32 index2 = index1;
+      for (auto it2 = it1; it2 != made->single.end(); ++it2, ++index2) { made->sums[it1->first + it2->first] = {index1, index2}; }
+    }
+    known = std::move(made);
+    return known;
+  }
+
+  std::vector<OpenSearchModificationAnalysis::Psm_>
+  OpenSearchModificationAnalysis::psmsOf_(const std::vector<const PeptideIdentificationList*>& lists)
+  {
+    constexpr Size block = 4096;
+    std::vector<std::pair<const PeptideIdentificationList*, Size>> blocks; // (list, first spectrum)
+    for (const PeptideIdentificationList* list : lists)
+    {
+      for (Size first = 0; first < list->size(); first += block) { blocks.emplace_back(list, first); }
+    }
+    std::vector<std::vector<Psm_>> of_block(blocks.size());
+    inParallel_(blocks.size(), 1, [&](const Size b)
+    {
+      const auto& [list, first] = blocks[b];
+      for (Size i = first; i < std::min(first + block, list->size()); ++i)
+      {
+        for (const PeptideHit& hit : (*list)[i].getHits())
+        {
+          Psm_& psm = of_block[b].emplace_back();
+          psm.hit = &hit;
+          psm.charge = hit.getCharge();
+          psm.decoy = hit.isDecoy();
+          psm.has_delta_mass = hit.metaValueExists("DeltaMass");
+          if (psm.has_delta_mass) { psm.delta_mass = static_cast<double>(hit.getMetaValue("DeltaMass")); }
+        }
+      }
+    });
+    std::vector<Psm_> psms;
+    for (std::vector<Psm_>& of : of_block)
+    {
+      psms.insert(psms.end(), of.begin(), of.end());
+      of = {};
+    }
+    return psms;
+  }
 
   std::pair<OpenSearchModificationAnalysis::DeltaMassHistogram, OpenSearchModificationAnalysis::DeltaMassToChargeCount>
   OpenSearchModificationAnalysis::analyzeDeltaMassPatterns(const PeptideIdentificationList& peptide_ids, 
                                                           bool use_smoothing, 
                                                           bool /*debug*/) const
   {
+    return deltaMassPatterns_(psmsOf_({&peptide_ids}), use_smoothing);
+  }
+
+  std::pair<OpenSearchModificationAnalysis::DeltaMassHistogram, OpenSearchModificationAnalysis::DeltaMassToChargeCount>
+  OpenSearchModificationAnalysis::deltaMassPatterns_(const std::vector<Psm_>& psms, bool use_smoothing)
+  {
 
     // Data structures to store histogram and charge states
     DeltaMassHistogram histogram(FuzzyDoubleComparator(1e-9));
     DeltaMassToChargeCount charge_counts(FuzzyDoubleComparator(1e-9));
-    std::unordered_map<double, std::unordered_set<int>> charge_states;
 
-    // Process each peptide identification
-    for (const auto& peptide_id : peptide_ids)
+    // The target hits with a delta mass not close to zero, in bins of similar masses
+    std::vector<std::pair<Int64, int>> bins; // (bin, charge)
+    for (const Psm_& psm : psms)
     {
-      const auto& hits = peptide_id.getHits();
-      for (const auto& hit : hits)
+      if (psm.modified() && !psm.decoy) { bins.emplace_back(deltaMassBin_(psm.delta_mass), psm.charge); }
+    }
+    std::sort(bins.begin(), bins.end());
+    for (Size first = 0, end = 0; first < bins.size(); first = end)
+    {
+      int charges = 0; // unique ones
+      for (; end < bins.size() && bins[end].first == bins[first].first; ++end)
       {
-        // Retrieve delta mass and charge (of the target hits)
-        if (!hit.metaValueExists("DeltaMass") || hit.isDecoy())
-          continue;
-
-        double delta_mass = (double)hit.getMetaValue("DeltaMass");
-        int charge = hit.getCharge();
-
-        // Ignore delta masses close to zero
-        if (isUnmodified(delta_mass))
-          continue;
-
-        // Round delta mass to bin similar values
-        double rounded_mass = static_cast<double>(deltaMassBin_(delta_mass)) * DELTA_MASS_BIN_WIDTH_;
-
-        // Update histogram count
-        histogram[rounded_mass] += 1.0;
-
-        // Update unique charge count
-        if (charge_states[rounded_mass].insert(charge).second)
-        {
-          charge_counts[rounded_mass] += 1;
-        }
+        charges += end == first || bins[end].second != bins[end - 1].second;
       }
+      const double rounded_mass = static_cast<double>(bins[first].first) * DELTA_MASS_BIN_WIDTH_;
+      histogram.emplace_hint(histogram.end(), rounded_mass, static_cast<double>(end - first));
+      charge_counts.emplace_hint(charge_counts.end(), rounded_mass, charges);
     }
 
     // Prepare results
@@ -174,48 +271,36 @@ namespace OpenMS
                                                                bool precursor_mass_tolerance_unit_ppm,
                                                                const std::string& output_file) const
   {
-    std::map<double, std::string, FuzzyDoubleComparator> mass_to_modification(FuzzyDoubleComparator(1e-9));
+    std::map<double, std::string> found;
+    std::vector<ModificationSummary> modification_summaries =
+      nameDeltaMasses_(delta_mass_histogram, charge_histogram, precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm, found);
+
+    // Add modifications to peptide identifications
+    std::vector<Psm_> psms = psmsOf_({&peptide_ids});
+    assignPTMs_(psms, found, precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm);
+    annotatePTMs_(psms);
+
+    // Write modification summary table if output file is specified
+    if (!output_file.empty())
+    {
+      writeModificationSummary_(modification_summaries, output_file);
+    }
+
+    return modification_summaries;
+  }
+
+  std::vector<OpenSearchModificationAnalysis::ModificationSummary>
+  OpenSearchModificationAnalysis::nameDeltaMasses_(const DeltaMassHistogram& delta_mass_histogram,
+                                                   const DeltaMassToChargeCount& charge_histogram,
+                                                   double precursor_mass_tolerance,
+                                                   bool precursor_mass_tolerance_unit_ppm,
+                                                   std::map<double, std::string>& histogram_found) const
+  {
+    const std::shared_ptr<const KnownMasses_> known = knownMasses_();
+    const auto& mass_to_modification = known->single;
+    const auto& single_mod_names = known->names;
+    const auto& combo_modifications = known->sums;
     std::map<std::string, ModificationPattern> modifications;
-    std::map<double, std::string> histogram_found;
-
-    // Load modifications from the database
-    std::vector<std::string> modification_names;
-    const ModificationsDB* mod_db = ModificationsDB::getInstance();
-    mod_db->getAllSearchModifications(modification_names);
-    
-    for (const std::string& mod_name : modification_names)
-    {
-      const ResidueModification* residue = mod_db->getModification(mod_name);
-      std::string full_name = residue->getFullName();
-      double diff_mono_mass = residue->getDiffMonoMass();
-      
-      if (!full_name.contains("substitution"))
-      {
-        mass_to_modification[diff_mono_mass] = full_name;
-      }
-    }
-
-    // Names of the single modifications, in the order in which they are combined below
-    std::vector<std::string> single_mod_names;
-    single_mod_names.reserve(mass_to_modification.size());
-    for (const auto& mod_entry : mass_to_modification)
-    {
-      single_mod_names.push_back(mod_entry.second);
-    }
-
-    // Generate combinations of modifications. Only the pair of indices into
-    // single_mod_names is stored; the combined name is assembled on demand for an actual
-    // match, since almost none of the ~n^2/2 combinations is ever looked up.
-    std::map<double, std::pair<UInt32, UInt32>, FuzzyDoubleComparator> combo_modifications(FuzzyDoubleComparator(1e-9));
-    UInt32 index1 = 0;
-    for (auto it1 = mass_to_modification.begin(); it1 != mass_to_modification.end(); ++it1, ++index1)
-    {
-      UInt32 index2 = index1;
-      for (auto it2 = it1; it2 != mass_to_modification.end(); ++it2, ++index2)
-      {
-        combo_modifications[it1->first + it2->first] = {index1, index2};
-      }
-    }
 
     // Helper function to add or update modifications
     auto addOrUpdateModification = [&](const std::string& mod_name, double mass, double count, int num_charges)
@@ -235,14 +320,7 @@ namespace OpenMS
       }
     };
 
-    // Compute effective tolerance for matching delta masses to known modifications.
-    // Cap at MAX_MOD_MAPPING_TOL_ to prevent overly broad matching in open search
-    // (where precursor tolerance can be e.g. 500 Da).
-    // For ppm mode, use the cap directly (ppm→Da requires a per-mass reference
-    // which is not meaningful for a single tolerance value).
-    const double effective_tol = precursor_mass_tolerance_unit_ppm
-      ? MAX_MOD_MAPPING_TOL_
-      : std::min(precursor_mass_tolerance, MAX_MOD_MAPPING_TOL_);
+    const double effective_tol = mappingTolerance_(precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm);
 
     // Map delta masses to modifications
     for (const auto& hist_entry : delta_mass_histogram)
@@ -358,52 +436,45 @@ namespace OpenMS
                 return (a.num_charge_states + a.count) > (b.num_charge_states + b.count);
               });
 
-    // Add modifications to peptide identifications
-    for (auto& peptide_id : peptide_ids)
-    {
-      auto& hits = peptide_id.getHits();
-      for (auto& hit : hits)
-      {
-        if (!hit.metaValueExists("DeltaMass"))
-          continue;
-          
-        double delta_mass = (double)hit.getMetaValue("DeltaMass");
-        std::string ptm;
-
-        // Check if too close to zero
-        if (std::abs(delta_mass) < DELTA_MASS_ZERO_THRESHOLD_)
-        {
-          hit.setMetaValue("PTM", ptm);
-          continue;
-        }
-
-        bool found = false;
-        // Check with error tolerance if already present in histogram: the entry nearest to delta_mass
-        // is the one, if it is within effective_tol.
-        const auto entry = nearestEntry_(histogram_found, delta_mass);
-        if (entry != histogram_found.end() && std::abs(delta_mass - entry->first) < effective_tol)
-        {
-          ptm = entry->second;
-          found = true;
-        }
-
-        // Otherwise assign unknown
-        if (!found)
-        {
-          ptm = "Unknown" + StringUtils::toStr(delta_mass);
-        }
-        
-        hit.setMetaValue("PTM", ptm);
-      }
-    }
-
-    // Write modification summary table if output file is specified
-    if (!output_file.empty())
-    {
-      writeModificationSummary_(modification_summaries, output_file);
-    }
-
     return modification_summaries;
+  }
+
+  double OpenSearchModificationAnalysis::mappingTolerance_(double precursor_mass_tolerance, bool precursor_mass_tolerance_unit_ppm)
+  {
+    // Compute effective tolerance for matching delta masses to known modifications.
+    // Cap at MAX_MOD_MAPPING_TOL_ to prevent overly broad matching in open search
+    // (where precursor tolerance can be e.g. 500 Da).
+    // For ppm mode, use the cap directly (ppm→Da requires a per-mass reference
+    // which is not meaningful for a single tolerance value).
+    return precursor_mass_tolerance_unit_ppm ? MAX_MOD_MAPPING_TOL_ : std::min(precursor_mass_tolerance, MAX_MOD_MAPPING_TOL_);
+  }
+
+  void OpenSearchModificationAnalysis::assignPTMs_(std::vector<Psm_>& psms, const std::map<double, std::string>& found,
+                                                   double precursor_mass_tolerance, bool precursor_mass_tolerance_unit_ppm)
+  {
+    const double effective_tol = mappingTolerance_(precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm);
+    inParallel_(psms.size(), 4096, [&](const Size i)
+    {
+      Psm_& psm = psms[i];
+      if (!psm.has_delta_mass || std::abs(psm.delta_mass) < DELTA_MASS_ZERO_THRESHOLD_) { return; } // (too close to zero: none)
+      // Check with error tolerance if already present in histogram: the entry nearest to delta_mass
+      // is the one, if it is within effective_tol.
+      const auto entry = nearestEntry_(found, psm.delta_mass);
+      psm.ptm = entry != found.end() && std::abs(psm.delta_mass - entry->first) < effective_tol ? &entry->second : &UNKNOWN_PTM;
+    });
+  }
+
+  void OpenSearchModificationAnalysis::annotatePTMs_(const std::vector<Psm_>& psms)
+  {
+    if (std::none_of(psms.begin(), psms.end(), [](const Psm_& psm) { return psm.has_delta_mass; })) { return; }
+    const UInt index = MetaInfoInterface::metaRegistry().registerName("PTM"); // (on this thread, before the others use it)
+    inParallel_(psms.size(), 4096, [&](const Size i)
+    {
+      const Psm_& psm = psms[i];
+      if (!psm.has_delta_mass) { return; }
+      // (the caller's list is not const)
+      const_cast<PeptideHit*>(psm.hit)->setMetaValue(index, psm.ptm == &UNKNOWN_PTM ? UNKNOWN_PTM + StringUtils::toStr(psm.delta_mass) : *psm.ptm);
+    });
   }
 
   std::vector<OpenSearchModificationAnalysis::ModificationSummary>
@@ -595,20 +666,48 @@ namespace OpenMS
                                                                      bool use_smoothing,
                                                                      const std::string& output_file) const
   {
+    std::vector<Psm_> psms = psmsOf_({&peptide_ids});
+    std::map<double, std::string> found; // (psms refer to its names)
+    OpenSearchAnalysisResult result = analyze_(psms, precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm, use_smoothing, output_file, found);
+    annotatePTMs_(psms);
+    return result;
+  }
+
+  OpenSearchModificationAnalysis::OpenSearchAnalysisResult
+  OpenSearchModificationAnalysis::analyzeModificationsTogether(const std::vector<const PeptideIdentificationList*>& lists,
+                                                               double precursor_mass_tolerance,
+                                                               bool precursor_mass_tolerance_unit_ppm,
+                                                               bool use_smoothing,
+                                                               const std::string& output_file) const
+  {
+    std::vector<Psm_> psms = psmsOf_(lists);
+    std::map<double, std::string> found;
+    return analyze_(psms, precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm, use_smoothing, output_file, found);
+  }
+
+  OpenSearchModificationAnalysis::OpenSearchAnalysisResult
+  OpenSearchModificationAnalysis::analyze_(std::vector<Psm_>& psms,
+                                           double precursor_mass_tolerance,
+                                           bool precursor_mass_tolerance_unit_ppm,
+                                           bool use_smoothing,
+                                           const std::string& output_file,
+                                           std::map<double, std::string>& found) const
+  {
     OpenSearchAnalysisResult result;
 
     // Analyze delta mass patterns
-    auto [histogram, charge_counts] = analyzeDeltaMassPatterns(peptide_ids, use_smoothing, false);
+    auto [histogram, charge_counts] = deltaMassPatterns_(psms, use_smoothing);
 
-    // Map to modifications and annotate peptides (also fills legacy summaries)
-    result.summaries = mapDeltaMassesToModifications(histogram, charge_counts, peptide_ids,
-                                                     precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm);
+    // Map to modifications and assign them to the PSMs (also fills legacy summaries)
+    result.summaries = nameDeltaMasses_(histogram, charge_counts, precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm, found);
+    assignPTMs_(psms, found, precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm);
 
     // Generate structured statistics tables
-    result.delta_mass_stats = generateDeltaMassStatistics(histogram, charge_counts, peptide_ids,
-                                                          precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm);
+    const std::vector<std::string> sequences = sequencesOf_(psms);
+    result.delta_mass_stats = deltaMassStatistics_(histogram, charge_counts, psms, sequences,
+                                                   precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm);
 
-    result.ptm_stats = generatePTMStatistics(peptide_ids, precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm);
+    result.ptm_stats = ptmStatistics_(psms, sequences);
 
     // Write statistics tables if output file is specified
     if (!output_file.empty())
@@ -633,50 +732,76 @@ namespace OpenMS
                                                               double precursor_mass_tolerance,
                                                               bool precursor_mass_tolerance_unit_ppm) const
   {
+    const std::vector<Psm_> psms = psmsOf_({&peptide_ids});
+    return deltaMassStatistics_(histogram, charge_histogram, psms, sequencesOf_(psms), precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm);
+  }
+
+  std::vector<std::string> OpenSearchModificationAnalysis::sequencesOf_(const std::vector<Psm_>& psms)
+  {
+    std::vector<std::string> sequences(psms.size());
+    inParallel_(psms.size(), 1024, [&](const Size i)
+    {
+      if (!psms[i].decoy && (psms[i].modified() || !psms[i].ptm->empty())) { sequences[i] = psms[i].hit->getSequence().toString(); }
+    });
+    return sequences;
+  }
+
+  OpenSearchModificationAnalysis::DeltaMassStatistics
+  OpenSearchModificationAnalysis::deltaMassStatistics_(const DeltaMassHistogram& histogram,
+                                                       const DeltaMassToChargeCount& charge_histogram,
+                                                       const std::vector<Psm_>& psms,
+                                                       const std::vector<std::string>& sequences,
+                                                       double precursor_mass_tolerance,
+                                                       bool precursor_mass_tolerance_unit_ppm) const
+  {
     DeltaMassStatistics stats;
 
     // Effective tolerance for modification mass matching (capped for open search)
-    const double mod_tol = precursor_mass_tolerance_unit_ppm
-      ? MAX_MOD_MAPPING_TOL_
-      : std::min(precursor_mass_tolerance, MAX_MOD_MAPPING_TOL_);
+    const double mod_tol = mappingTolerance_(precursor_mass_tolerance, precursor_mass_tolerance_unit_ppm);
 
-    // Build modification lookup
-    auto mod_lookup = buildModificationMassLookup_();
+    const std::shared_ptr<const KnownMasses_> known = knownMasses_();
+    const auto& mod_lookup = known->single;
 
-    // Count the target PSMs (decoys only counted) and, in the same pass, collect the (histogram bin, sequence) of each
+    // Count the target PSMs (decoys only counted) and, in the same pass, collect the histogram bin of each
     // modified target hit, for the unique peptide counts of the bins below.
-    std::vector<std::pair<Int64, std::string>> bin_sequences;
-    for (const auto& peptide_id : peptide_ids)
+    std::vector<std::pair<Int64, Size>> bins; // (bin, PSM)
+    for (Size i = 0; i < psms.size(); ++i)
     {
-      for (const auto& hit : peptide_id.getHits())
+      const Psm_& psm = psms[i];
+      if (psm.decoy)
       {
-        if (hit.isDecoy())
-        {
-          stats.decoy_psms++;
-          continue;
-        }
-        stats.total_psms++;
-        if (hit.metaValueExists("DeltaMass"))
-        {
-          double delta_mass = (double)hit.getMetaValue("DeltaMass");
-          if (isUnmodified(delta_mass))
-          {
-            stats.unmodified_psms++; // (in no bin of the histogram)
-          }
-          else
-          {
-            stats.modified_psms++;
-            bin_sequences.emplace_back(deltaMassBin_(delta_mass), hit.getSequence().toString());
-          }
-        }
+        stats.decoy_psms++;
+        continue;
+      }
+      stats.total_psms++;
+      if (!psm.has_delta_mass) { continue; }
+      if (psm.modified())
+      {
+        stats.modified_psms++;
+        bins.emplace_back(deltaMassBin_(psm.delta_mass), i);
+      }
+      else
+      {
+        stats.unmodified_psms++; // (in no bin of the histogram)
       }
     }
     // The distinct sequences per bin
-    std::sort(bin_sequences.begin(), bin_sequences.end());
-    bin_sequences.erase(std::unique(bin_sequences.begin(), bin_sequences.end()), bin_sequences.end());
+    std::sort(bins.begin(), bins.end());
+    std::vector<Size> first_of_bin; // in bins
+    for (Size i = 0; i < bins.size(); ++i)
+    {
+      if (i == 0 || bins[i].first != bins[i - 1].first) { first_of_bin.push_back(i); }
+    }
+    std::vector<int> distinct(first_of_bin.size());
+    inParallel_(first_of_bin.size(), 256, [&](const Size b)
+    {
+      const Size end = b + 1 < first_of_bin.size() ? first_of_bin[b + 1] : bins.size();
+      std::unordered_set<std::string_view> of_bin;
+      for (Size i = first_of_bin[b]; i < end; ++i) { of_bin.insert(sequences[bins[i].second]); }
+      distinct[b] = static_cast<int>(of_bin.size());
+    });
     std::unordered_map<Int64, int> unique_peptides_of_bin;
-    for (const auto& [bin, sequence] : bin_sequences) { ++unique_peptides_of_bin[bin]; }
-    bin_sequences = {};
+    for (Size b = 0; b < first_of_bin.size(); ++b) { unique_peptides_of_bin[bins[first_of_bin[b]].first] = distinct[b]; }
 
     // Collect delta masses for median calculation
     std::vector<double> all_delta_masses;
@@ -755,100 +880,101 @@ namespace OpenMS
     // Note: tolerance parameters are part of the API for consistency but not used here.
     // PTM annotations are already assigned by mapDeltaMassesToModifications() which applies the tolerance.
     // This function only aggregates statistics from existing PTM meta values.
+    std::vector<Psm_> psms = psmsOf_({&peptide_ids});
+    std::vector<std::string> names(psms.size());
+    for (Size i = 0; i < psms.size(); ++i)
+    {
+      if (!psms[i].hit->metaValueExists("PTM")) { continue; }
+      names[i] = StringUtils::toStr(psms[i].hit->getMetaValue("PTM"));
+      psms[i].ptm = &names[i];
+    }
+    return ptmStatistics_(psms, sequencesOf_(psms));
+  }
 
+  OpenSearchModificationAnalysis::PTMStatistics
+  OpenSearchModificationAnalysis::ptmStatistics_(const std::vector<Psm_>& psms, const std::vector<std::string>& sequences) const
+  {
     PTMStatistics stats;
 
     // Map to collect PTM data
     std::map<std::string, PTMEntry> ptm_map;
-    std::map<std::string, std::unordered_set<std::string>> ptm_unique_peptides;
-    std::map<std::string, std::unordered_set<int>> ptm_unique_charges;
+    std::map<std::string, std::vector<Size>> psms_of_ptm; // in their order
 
-    // Build modification lookup for theoretical masses
-    auto mod_lookup = buildModificationMassLookup_();
+    // Theoretical masses
+    const std::shared_ptr<const KnownMasses_> known = knownMasses_();
     std::map<std::string, double> name_to_mass;
-    for (const auto& [mass, name] : mod_lookup)
+    for (const auto& [mass, name] : known->single)
     {
       name_to_mass[name] = mass;
     }
 
-    // Process all peptide identifications
-    for (const auto& peptide_id : peptide_ids)
+    for (Size i = 0; i < psms.size(); ++i)
     {
-      for (const auto& hit : peptide_id.getHits())
+      if (psms[i].decoy || psms[i].ptm->empty()) { continue; } // (of the target hits)
+
+      // Check if unknown modification
+      if (StringUtils::hasPrefix(*psms[i].ptm, UNKNOWN_PTM))
       {
-        if (!hit.metaValueExists("PTM") || hit.isDecoy()) // (of the target hits)
-          continue;
+        stats.unknown_modification_psms++;
+        continue;
+      }
 
-        std::string ptm_name = StringUtils::toStr(hit.getMetaValue("PTM"));
-        if (ptm_name.empty())
-        {
-          continue;
-        }
+      stats.total_modified_psms++;
+      psms_of_ptm[*psms[i].ptm].push_back(i);
+    }
 
-        // Check if unknown modification
-        if (StringUtils::hasPrefix(ptm_name, "Unknown"))
-        {
-          stats.unknown_modification_psms++;
-          continue;
-        }
+    std::vector<std::pair<PTMEntry*, const std::vector<Size>*>> to_count;
+    for (const auto& [ptm_name, of_ptm] : psms_of_ptm)
+    {
+      PTMEntry& entry = ptm_map[ptm_name];
+      entry.name = ptm_name;
 
-        stats.total_modified_psms++;
+      // Get theoretical mass
+      if (name_to_mass.contains(ptm_name))
+      {
+        entry.theoretical_mass = name_to_mass[ptm_name];
+      }
 
-        // Get or create PTM entry
-        if (!ptm_map.contains(ptm_name))
-        {
-          PTMEntry entry;
-          entry.name = ptm_name;
-
-          // Get theoretical mass
-          if (name_to_mass.contains(ptm_name))
-          {
-            entry.theoretical_mass = name_to_mass[ptm_name];
-          }
-
-          // Get target residues
-          entry.target_residues = getTargetResidues_(ptm_name);
-
-          ptm_map[ptm_name] = entry;
-        }
-
-        PTMEntry& entry = ptm_map[ptm_name];
+      // Get target residues
+      entry.target_residues = getTargetResidues_(ptm_name);
+      to_count.emplace_back(&entry, &of_ptm);
+    }
+    inParallel_(to_count.size(), 1, [&](const Size k)
+    {
+      PTMEntry& entry = *to_count[k].first;
+      std::unordered_set<std::string_view> unique_peptides;
+      std::unordered_set<int> unique_charges;
+      std::array<int, 256> residue_counts {};
+      for (const Size i : *to_count[k].second)
+      {
+        const Psm_& psm = psms[i];
         entry.count++;
-
-        // Track unique peptides
-        std::string seq_str = hit.getSequence().toString();
-        if (ptm_unique_peptides[ptm_name].insert(seq_str).second)
-        {
-          entry.unique_peptides++;
-        }
-
-        // Track unique charge states per PTM
-        ptm_unique_charges[ptm_name].insert(hit.getCharge());
+        unique_peptides.insert(sequences[i]);
+        unique_charges.insert(psm.charge);
 
         // Analyze observed mass and residue frequency if available
-        if (hit.metaValueExists("DeltaMass"))
-        {
-          double obs_mass = (double)hit.getMetaValue("DeltaMass");
-          // Running average for observed mass
-          entry.observed_mass = ((entry.observed_mass * (entry.count - 1)) + obs_mass) / entry.count;
+        if (!psm.has_delta_mass) { continue; }
+        // Running average for observed mass
+        entry.observed_mass = ((entry.observed_mass * (entry.count - 1)) + psm.delta_mass) / entry.count;
 
-          // Count all residues in this peptide for residue frequency analysis
-          const AASequence& seq = hit.getSequence();
-          for (Size i = 0; i < seq.size(); ++i)
-          {
-            char residue = seq[i].getOneLetterCode()[0];
-            entry.residue_counts[residue]++;
-          }
+        // Count all residues in this peptide for residue frequency analysis
+        const AASequence& seq = psm.hit->getSequence();
+        for (Size aa = 0; aa < seq.size(); ++aa)
+        {
+          residue_counts[static_cast<unsigned char>(seq[aa].getOneLetterCode()[0])]++;
         }
       }
-    }
+      entry.unique_peptides = static_cast<int>(unique_peptides.size());
+      entry.num_charge_states = static_cast<int>(unique_charges.size());
+      for (Size aa = 0; aa < residue_counts.size(); ++aa)
+      {
+        if (residue_counts[aa] > 0) { entry.residue_counts[static_cast<char>(aa)] = residue_counts[aa]; }
+      }
+    });
 
     // Convert map to vector and calculate derived statistics
     for (auto& [name, entry] : ptm_map)
     {
-      // Set charge state count from tracked unique charges
-      entry.num_charge_states = static_cast<int>(ptm_unique_charges[name].size());
-
       // Calculate mass deviation
       if (entry.theoretical_mass != 0.0)
       {

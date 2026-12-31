@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -22,10 +23,26 @@
 
 namespace OpenMS::Internal::GPU
 {
+  /// The devices that the driver is to start, of those that nobody uses, in the order in which a search asks them: as many as are @p needed, each
+  /// if @p take gets it for this process (another one that starts at the same time may have it), and one more, in place of one that fails
+  /// or that is in use after all.
+  inline std::vector<std::string> devicesToStart(const std::vector<std::string>& unused, const size_t needed, const std::function<bool(const std::string&)>& take)
+  {
+    std::vector<std::string> start, others;
+    for (const std::string& device : unused) (start.size() < needed && take(device) ? start : others).push_back(device);
+    // (from the end: the first ones may be those of other processes)
+    for (; start.size() <= needed && !others.empty(); others.pop_back()) start.push_back(others.back());
+    return start;
+  }
+
   /// The calls of a driver that a claim needs. None throws, any may hang.
   struct DeviceDriver
   {
     virtual ~DeviceDriver() = default;
+    /// The number of devices that a search needs, from the total memory of each
+    using Needed = std::function<size_t(size_t)>;
+    /// Before its first other call: keeps the driver from starting devices that are not needed (devicesToStart()), for the whole process
+    virtual void hideUnneeded(const Needed&) {}
     /// The total memory in bytes of each device (0: the driver does not tell); makes no context
     virtual std::vector<size_t> totalMemory() = 0;
     /// Whether the process has the context of @p device, made by any part of it (in doubt: yes)
@@ -47,6 +64,16 @@ namespace OpenMS::Internal::GPU
   public:
     explicit Devices(std::shared_ptr<DeviceDriver> driver, int time_limit = int(TIMEOUT_S)) : driver_(std::move(driver)), time_limit_(time_limit) {}
 
+    /// Asks the driver for the devices on a thread of its own, once in a process: its start takes 0.2 to 0.7 s, and who asks next waits for the rest
+    void start() { std::call_once(start_once_, [this]() { beside([this]() { number(); }); }); }
+
+    /// Runs @p work with the devices on a thread of its own, after that of the call before. (Without a thread for it, not at all)
+    void beside(std::function<void()> work)
+    {
+      try { beside_ = std::async(std::launch::async, std::move(work)); }
+      catch (...) {}
+    }
+
     int number()
     {
       const std::lock_guard<std::mutex> lock(mutex_);
@@ -54,11 +81,12 @@ namespace OpenMS::Internal::GPU
       return int(cards_.size());
     }
 
-    /// The total memory in bytes of the largest device (0: none, or the driver does not tell); makes no context
-    size_t mostMemory()
+    /// The total memory in bytes of the largest device (0: none, or the driver does not tell); makes no context. The first call of the driver
+    /// leaves out the devices that are not @p needed.
+    size_t mostMemory(const DeviceDriver::Needed& needed = {})
     {
       const std::lock_guard<std::mutex> lock(mutex_);
-      list();
+      list(needed);
       size_t most = 0;
       for (const auto& card : cards_) most = std::max(most, card->total);
       return most;
@@ -82,6 +110,7 @@ namespace OpenMS::Internal::GPU
     /// another thread asks the devices: the end of the process releases them then)
     void releaseAll()
     {
+      if (beside_.valid()) beside_.wait_for(std::chrono::seconds(10)); // (the process is not to end in a call of the driver)
       const std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
       for (int d = 0; lock.owns_lock() && d < int(cards_.size()); ++d) destroy(d);
     }
@@ -142,11 +171,16 @@ namespace OpenMS::Internal::GPU
     }
 
     /// The devices, once the driver has told them
-    void list()
+    void list(const DeviceDriver::Needed& needed = {})
     {
       if (!cards_.empty()) return;
       const auto total = std::make_shared<std::vector<size_t>>();
-      if (!answers(listing_, "the GPU", [total](DeviceDriver& driver) { *total = driver.totalMemory(); })) return;
+      const auto ask = [total, needed](DeviceDriver& driver)
+      {
+        if (needed) driver.hideUnneeded(needed);
+        *total = driver.totalMemory();
+      };
+      if (!answers(listing_, "the GPU", ask)) return;
       std::vector<std::shared_ptr<Card>> cards;
       for (const size_t bytes : *total)
       {
@@ -186,6 +220,8 @@ namespace OpenMS::Internal::GPU
     std::mutex mutex_; ///< of all below, also while the driver is asked: no other claim destroys a context then
     std::vector<std::shared_ptr<Card>> cards_;
     std::shared_ptr<Call> listing_;
+    std::once_flag start_once_;
+    std::future<void> beside_; ///< the last one of beside()
   };
 
   /**
@@ -196,7 +232,21 @@ namespace OpenMS::Internal::GPU
   class DeviceClaim
   {
   public:
-    explicit DeviceClaim(Devices& devices) : devices_(devices) {}
+    /// @p only: of these devices (none given: of all)
+    explicit DeviceClaim(Devices& devices, std::vector<int> only = {}) : devices_(devices), only_(std::move(only)) {}
+
+    /// Before the first choose(): with its several, it claims @p most devices that nobody else uses. The others get no context, unless one is lost.
+    void limit(const size_t most)
+    {
+      const std::lock_guard<std::mutex> lock(devices_.mutex_);
+      most_ = most;
+    }
+
+    size_t limit()
+    {
+      const std::lock_guard<std::mutex> lock(devices_.mutex_);
+      return most_;
+    }
 
     /**
       @brief The claimed device with the most free memory if it has @p required bytes, else -1
@@ -217,9 +267,35 @@ namespace OpenMS::Internal::GPU
       return device;
     }
 
+    /// The first choose() of a search that takes up to @p most devices nobody else uses: it asks one, the others are claimed on a thread of
+    /// their own (a context each, one after the other)
+    int chooseAhead(std::vector<size_t>& free, const size_t most)
+    {
+      limit(1);
+      const int device = choose(0, free, true);
+      limit(std::numeric_limits<size_t>::max());
+      if (device < 0 || rest_.valid()) return device;
+      const auto claim_rest = [this, most]()
+      {
+        for (size_t d = 0;; ++d)
+        {
+          const std::lock_guard<std::mutex> lock(devices_.mutex_);
+          if (d >= cards_.size()) return;
+          if (size_t(std::count_if(cards_.begin(), cards_.end(), [](const Card& card) { return card.use && !card.lost; })) >= most) return;
+          if (cards_[d].use || cards_[d].lost || cards_[d].free < devices_.cards_[d]->total / 10 * 9) continue; // (the last: choose() found it in use)
+          cards_[d].free = devices_.freeMemory(int(d));
+          cards_[d].use = devices_.cards_[d]->use;
+          if (!idle(cards_[d].free, devices_.cards_[d]->total, 1)) leave(int(d));
+        }
+      };
+      rest_ = std::async(std::launch::async, claim_rest).share();
+      return device;
+    }
+
     /// The other claimed devices that can search now: nobody else uses them, and they have @p required bytes
     std::vector<int> others(const int device, const size_t required)
     {
+      if (rest_.valid()) rest_.wait();
       const std::lock_guard<std::mutex> lock(devices_.mutex_);
       std::vector<int> found;
       for (int d = 0; d < int(cards_.size()); ++d)
@@ -248,6 +324,7 @@ namespace OpenMS::Internal::GPU
     /// The search stays on the CPU: destroys the contexts that nobody else uses, and returns their devices
     std::vector<int> giveBack()
     {
+      if (rest_.valid()) rest_.wait();
       const std::lock_guard<std::mutex> lock(devices_.mutex_);
       std::vector<int> gone;
       for (int d = 0; d < int(cards_.size()); ++d)
@@ -272,7 +349,7 @@ namespace OpenMS::Internal::GPU
       {
         if (cards_[d].lost) leave(d);
         if (cards_[d].use) cards_[d].free = devices_.freeMemory(d);
-        else further.push_back(d);
+        else if (only_.empty() || std::count(only_.begin(), only_.end(), d) > 0) further.push_back(d);
       }
       const auto most = [&]()
       {
@@ -285,18 +362,19 @@ namespace OpenMS::Internal::GPU
 
       const auto total = [this](const int d) { return devices_.cards_[d]->total > 0 ? devices_.cards_[d]->total : std::numeric_limits<size_t>::max(); };
       std::stable_sort(further.begin(), further.end(), [&](int a, int b) { return total(a) > total(b); });
-      size_t found = 0;
+      size_t found = 0, unused = 0;
       for (const bool lost : {false, true})
       {
         if (device >= 0) break;
         for (const int d : further)
         {
           Card& card = cards_[d];
-          if (card.lost != lost || total(d) < required || (!several && total(d) <= found)) continue; // (no context for a device that cannot be the one)
+          if (card.lost != lost || total(d) < required || (several ? unused >= most_ : total(d) <= found)) continue; // (no context for a device that cannot be the one)
           card.free = devices_.freeMemory(d);
           card.use = devices_.cards_[d]->use;
           card.lost = false;
           found = std::max(found, card.free);
+          unused += idle(card.free, devices_.cards_[d]->total, required);
         }
         device = most();
       }
@@ -317,5 +395,8 @@ namespace OpenMS::Internal::GPU
 
     Devices& devices_;
     std::vector<Card> cards_; ///< (Devices::mutex_)
+    const std::vector<int> only_;
+    size_t most_ = std::numeric_limits<size_t>::max(); ///< limit()
+    std::shared_future<void> rest_; ///< chooseAhead(); its end is waited for before the rest goes
   };
 }

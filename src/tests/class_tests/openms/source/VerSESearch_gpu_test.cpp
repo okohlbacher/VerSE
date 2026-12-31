@@ -448,19 +448,19 @@ START_SECTION((1, 2, 4 and 8 devices, the database whole or in 3 parts: the resu
       Hooks::Values& hooks = Hooks::set();
       hooks.gpus = &devices;
       hooks.total_memory = 0; // (the plan asks for the free memory)
-      const auto searched = [&](const std::string& what, const VerSETest::Values& values, const Searched& on_cpu, const std::string& first, const std::string& others)
+      const auto searched = [&](const std::string& what, const VerSETest::Values& values, const Searched& on_cpu, const std::string& first, const std::string& others) // (of the first four devices, of the others)
       {
         const Searched on_devices = search(files, db, changed(values, {{"gpu", "always"}, {"database:chunk_size", size}}));
         cases.check(name + what + ": spectra on the devices", on_devices.on_device, "all");
         cases.check(name + what + ": the results of the CPU", on_devices.files == on_cpu.files, true);
         std::string contexts = first;
-        for (int d = 1; d < n; ++d) { contexts += " " + others; }
+        for (int d = 1; d < n; ++d) { contexts += " " + (d < 4 ? first : others); }
         cases.check(name + what + ": contexts", cards->contexts(), contexts);
       };
       searched("", {}, closed_on_cpu, "1/0", "1/0");
       searched(", next search", {}, closed_on_cpu, "1/0", "1/0");
       FragmentIndex::releaseGPUs();
-      searched(", open", open_search, open_on_cpu, "2/1", "2/1");
+      searched(", open", open_search, open_on_cpu, "2/1", "1/1"); // (two files: no more than four contexts ahead)
     }
   }
   TEST_STRING_EQUAL(cases.failed, "")
@@ -480,7 +480,7 @@ START_SECTION((open searches of one file and of nine on 1, 2, 4 and 8 devices: t
   int in_flight = 0; // (the most: how many there are at a time depends on the threads)
   for (const int n : {1, 2, 4, 8})
   {
-    for (const int batch : {5, 64})
+    for (const int batch : {1, 64})
     {
       const OpenDevices devices(vector<double>(n, 139), batch);
       for (const bool nine : {false, true})
@@ -490,8 +490,9 @@ START_SECTION((open searches of one file and of nine on 1, 2, 4 and 8 devices: t
         const Searched on_devices = search(nine ? files : one, db, changed(open_search, {{"gpu", "always"}}));
         cases.check(name + ": spectra on the devices", on_devices.on_device, "all");
         cases.check(name + ": the results of the CPU", on_devices.files == (nine ? nine_on_cpu : one_on_cpu).files, true);
-        // (batches of 64: 4 for one file, 36 for nine)
-        cases.check(name + ": devices with work", working(log.str()), batch == 5 ? n : nine ? min(n, 7) : 1);
+        // (250 batches for one file and 2,250 for nine, but 4 and 36 of 64 spectra. For nine files, only four devices are claimed ahead: as many
+        // as files of 90 batches each are worth)
+        cases.check(name + ": devices with work", working(log.str()), batch == 1 ? min(n, nine ? 4 : 2) : 1);
       }
       std::atomic<int> now{0}, most{0};
       VerSEAlgorithm algo;
@@ -559,13 +560,13 @@ START_SECTION((open searches on 4 devices with a database in 3 parts and co-isol
   const struct { std::string name; vector<std::string> files; VerSETest::Values values; std::string on_device; } rows[] = {
     {"3 parts", files, changed(open_search, {{"database:chunk_size", 40}}), "all"}, // (60 proteins and their decoys)
     {"peptide-mass index", files, changed(open_search, {{"low_memory", "true"}, {"peptide:enzyme_specificity", "none"}, {"peptide:max_size", 12}}), "none"},
-    {"co-isolated precursors", {mixed, mixed}, changed(open_search, {{"chimeric:enabled", "true"}}), "all"}};
+    {"co-isolated precursors", {mixed, mixed, mixed, mixed}, changed(open_search, {{"chimeric:enabled", "true"}}), "all"}};
   Cases cases;
   for (const auto& row : rows)
   {
     const ScopedThreads threads(12);
     const Searched on_cpu = search(row.files, db, row.values);
-    const OpenDevices devices({139, 139, 139, 139}, 5);
+    const OpenDevices devices({139, 139, 139, 139}, 1);
     const LogText log({&getGlobalLogDebug()});
     const Searched on_devices = search(row.files, db, changed(row.values, {{"gpu", "auto"}}));
     cases.check(row.name + ": spectra on the devices", on_devices.on_device, row.on_device);
@@ -586,13 +587,15 @@ START_SECTION((an open search with a device that fails or that somebody else use
   vector<std::string> files(9);
   for (Size f = 0; f < files.size(); ++f) { NEW_TMP_FILE_EXT(files[f], "_" + to_string(f) + ".mzML") }
   storeNine(db, files);
-  const vector<std::string> one{files[1]};
+  vector<std::string> one(1); // (its 700 batches are work for four devices)
+  NEW_TMP_FILE_EXT(one[0], ".mzML")
+  FileHandler().storeExperiment(one[0], run(Peptides(db), 560, 140, 50), {FileTypes::MZML});
   const struct { std::string name; int device_fault, batch_fault_every; double free; Size others_go_on, cpu_goes_on; int working; } rows[] = {
     {"one fails", 1, 0, 139, 1, 0, 4},
     {"all fail", -1, 1, 139, 3, 1, 4},
-    // (of the 50 batches of a file, the 12th and the 36th fail once, the 24th and the 48th twice: with nine files, a device has more than two
-    // of the latter, but so far apart that it counts others in between. Every third batch: it can have three in a row)
-    {"every 12th batch fails", -1, 12, 139, 0, 0, 4},
+    // (of the 250 batches of a file, the 60th and the 180th fail once, the 120th and the 240th twice: with nine files, a device has more than
+    // two of the latter, but so far apart that it counts others in between. Every third batch: it can have three in a row)
+    {"every 60th batch fails", -1, 60, 139, 0, 0, 4},
     {"one is in use", -1, 0, 60, 0, 0, 3}};
   Cases cases;
   for (const bool nine : {false, true})
@@ -604,7 +607,7 @@ START_SECTION((an open search with a device that fails or that somebody else use
       for (const auto& row : rows)
       {
         const std::string name = row.name + (nine ? ", nine files" : ", one file") + (parts > 1 ? ", 3 parts" : "");
-        const OpenDevices devices({139, 139, row.free, 139}, 5);
+        const OpenDevices devices({139, 139, row.free, 139}, 1);
         devices.hooks.device_fault = row.device_fault;
         devices.hooks.batch_fault_every = row.batch_fault_every;
         const LogText log;
@@ -614,12 +617,12 @@ START_SECTION((an open search with a device that fails or that somebody else use
         cases.check(name + ": the others go on", count(log.str(), "continuing on the devices other than "), row.others_go_on * parts);
         cases.check(name + ": the CPU goes on", count(log.str(), "continuing on the CPU"), row.cpu_goes_on * parts);
         // (not of nine files in parts: a thread searches several of them, and the log joins equal lines of a thread)
-        if (row.batch_fault_every > 1 && !(nine && parts > 1)) { cases.check(name + ": batches left to the CPU", count(log.str(), "searching them on the CPU: "), (nine ? 16 : 2) * parts); }
+        if (row.batch_fault_every > 1 && !(nine && parts > 1)) { cases.check(name + ": batches left to the CPU", count(log.str(), "searching them on the CPU: "), (nine ? 16 : 5) * parts); }
         cases.check(name + ": devices with work", working(log.str()), row.working);
       }
     }
   }
-  // Four batches are work for one device only: when it fails on three, another one counts the last
+  // Eleven batches are work for one device only: when it fails on three, another one counts the others
   {
     OpenDevices devices({139, 139, 139, 139}, 64);
     devices.hooks.device_fault = 0;

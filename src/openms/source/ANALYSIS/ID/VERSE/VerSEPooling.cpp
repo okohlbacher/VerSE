@@ -388,6 +388,45 @@ namespace OpenMS
       }
     };
 
+    // adopt() for @p files, with the PSMs in @p parts (per file of the search) and the @p warning of each.
+    // The files up to the first one with PSMs one after another: that one registers the names of the meta values, whose
+    // order is that of the output. The others set the same names, so they share the threads (one after another they
+    // took 0.5 s for ten files and 1.9 s for twenty). Not in an open search: its modification analysis writes its
+    // files and its log in file order.
+    const auto adopt_all = [&](const std::vector<Size>& files, std::vector<PeptideIdentificationList>& parts, const auto& warning, const bool used_default_direction)
+    {
+      Size next = 0;
+      for (bool names_set = false; next < files.size() && !names_set; ++next)
+      {
+        const Size i = files[next];
+        names_set = !isOpenSearchMode_() && hasPSMs_(parts[i]);
+        adopt(i, std::move(parts[i]), warning(i), used_default_direction);
+      }
+      std::vector<std::exception_ptr> errors(files.size());
+      bool in_parallel = false; // (a single file left keeps the threads for the loops inside)
+#ifdef _OPENMP
+      in_parallel = files.size() - next > 1 && omp_get_max_threads() > 1;
+#endif
+      const UInt names_before = Internal::metaNameCounts().first;
+#pragma omp parallel for schedule(dynamic, 1) if (in_parallel)
+      for (SignedSize k = static_cast<SignedSize>(next); k < static_cast<SignedSize>(files.size()); ++k)
+      {
+        try { adopt(files[k], std::move(parts[files[k]]), warning(files[k]), used_default_direction); }
+        catch (...) { errors[k] = std::current_exception(); }
+      }
+      for (const std::exception_ptr& error : errors)
+      {
+        if (error) { std::rethrow_exception(error); }
+      }
+      // No test within one process sees the order of the names (the registry is the process's, and filled by then): if a
+      // file of the parallel part set a name that the files before it did not, the log says so.
+      if (in_parallel && Internal::metaNameCounts().first != names_before)
+      {
+        OPENMS_LOG_WARN << "[VerSE] Meta value names were registered while the files took their rescored PSMs in parallel: the order of "
+                        << "the UserParams in the output can differ from that of a run with one thread." << std::endl;
+      }
+    };
+
     // Percolator gets the first rescoring:top_hits hits of a spectrum, as for a file rescored on its own (the copies
     // before the rescoring may hold more, for a .pin with report:top_hits above it; see applyPsmFDR_())
     const Size rescored_hits = rescore_top_hits_ > 0 ? rescoreTopHits_() : std::numeric_limits<Size>::max();
@@ -536,15 +575,20 @@ namespace OpenMS
         cut_to_rescored(ids);
         dropDecoyTwins_(ids);
         perc.scorePSMs(ids, model, training, feature_set, enzyme, min_charge, max_charge, "svm", &training_rows);
-        IDFilter::keepNBestHits(ids, 1);
+        // (as IDFilter::keepNBestHits(ids, 1), whose one thread took 0.4 s for 226,000 PSMs)
+#pragma omp parallel for schedule(static)
+        for (SignedSize k = 0; k < static_cast<SignedSize>(ids.size()); ++k)
+        {
+          ids[k].sort();
+          if (ids[k].getHits().size() > 1) { ids[k].getHits().resize(1); }
+        }
         std::vector<PeptideIdentificationList> parts(mfres.per_file.size());
         for (Size k = 0; k < ids.size(); ++k) { parts[file_of[k]].push_back(std::move(ids[k])); }
         ids = PeptideIdentificationList();
-        for (Size i : alone)
+        adopt_all(alone, parts, [&](const Size i)
         {
-          adopt(i, std::move(parts[i]), "Percolator could not rescore this input on its own ("
-                                        + reason(mfres.per_file[i].percolator) + "): " + transferred, perc.rejectedLearnedModel());
-        }
+          return "Percolator could not rescore this input on its own (" + reason(mfres.per_file[i].percolator) + "): " + transferred;
+        }, perc.rejectedLearnedModel());
       }
       catch (const Exception::BaseException& e)
       {
@@ -650,40 +694,7 @@ namespace OpenMS
     }
     // Warn once for the pool, but preserve the warning on every input for machine-readable exports.
     if (mfres.pooled_psm_fdr && !scope_warning.empty()) { OPENMS_LOG_WARN << "[VerSE] " << scope_warning << std::endl; }
-    // The files up to the first one with PSMs one after another: that one registers the names of the meta values, whose
-    // order is that of the output. The others set the same names, so they share the threads (one after another they
-    // took 0.5 s of this step's 1.4 s for ten files). Not in an open search: its modification analysis writes its
-    // files and its log in file order.
-    Size next = 0;
-    for (bool names_set = false; next < searched.size() && !names_set; ++next)
-    {
-      const Size i = searched[next];
-      names_set = !isOpenSearchMode_() && hasPSMs_(parts[i]);
-      adopt(i, std::move(parts[i]), scope_warning, outcome.used_default_direction);
-    }
-    std::vector<std::exception_ptr> errors(searched.size());
-    bool in_parallel = false; // (a single file left keeps the threads for the loops inside)
-#ifdef _OPENMP
-    in_parallel = searched.size() - next > 1 && omp_get_max_threads() > 1;
-#endif
-    const UInt names_before = Internal::metaNameCounts().first;
-#pragma omp parallel for schedule(dynamic, 1) if (in_parallel)
-    for (SignedSize k = static_cast<SignedSize>(next); k < static_cast<SignedSize>(searched.size()); ++k)
-    {
-      try { adopt(searched[k], std::move(parts[searched[k]]), scope_warning, outcome.used_default_direction); }
-      catch (...) { errors[k] = std::current_exception(); }
-    }
-    for (const std::exception_ptr& error : errors)
-    {
-      if (error) { std::rethrow_exception(error); }
-    }
-    // No test within one process sees the order of the names (the registry is the process's, and filled by then): if a
-    // file of the parallel part set a name that the files before it did not, the log says so.
-    if (in_parallel && Internal::metaNameCounts().first != names_before)
-    {
-      OPENMS_LOG_WARN << "[VerSE] Meta value names were registered while the files took their rescored PSMs in parallel: the order of "
-                      << "the UserParams in the output can differ from that of a run with one thread." << std::endl;
-    }
+    adopt_all(searched, parts, [&scope_warning](Size) { return scope_warning; }, outcome.used_default_direction);
     finish_all();
   }
 

@@ -76,6 +76,19 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND OPENMP_FOUND AND NOT PYOPENMS AND N
   endforeach(i)
 endif()
 
+# On Linux, VerSE allocates through jemalloc if its static library is installed (its options, and why: VerSE.cpp). In the executable, its malloc
+# is that of all libraries of the process, too; libOpenMS itself is not linked to it, as Python and the other tools load that.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ADDRESS_SANITIZER AND TARGET VerSE)
+  find_library(JEMALLOC_STATIC_LIBRARY NAMES libjemalloc_pic.a libjemalloc.a)
+  mark_as_advanced(JEMALLOC_STATIC_LIBRARY)
+  if(JEMALLOC_STATIC_LIBRARY)
+    message(STATUS "VerSE allocates through jemalloc (${JEMALLOC_STATIC_LIBRARY})")
+    target_link_libraries(VerSE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${JEMALLOC_STATIC_LIBRARY}>")
+    target_compile_definitions(VerSE PRIVATE VERSE_JEMALLOC)
+    set_property(GLOBAL PROPERTY OPENMS_JEMALLOC_ACTIVE TRUE) # its license (cmake/third_party_licenses.cmake)
+  endif()
+endif()
+
 # special requirements of some tools
 # FuzzyDiff wraps the FuzzyStringComparator, which lives in the (static) class-test framework library
 target_link_libraries(FuzzyDiff OpenMSTestFramework)

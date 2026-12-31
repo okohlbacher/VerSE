@@ -505,7 +505,7 @@ namespace OpenMS
       // The rest in parallel, also with the threads of a thread that waits for the spectra: the spectra are put into
       // their places in the list, in retention time order as MSExperiment::sortSpectra(false) puts them (equal ones in
       // file order), unless a retention time is NaN (then in file order: the order of sortSpectra() depends on its sort,
-      // which loadMS2Spectra() then runs), and MSExperiment::updateRanges(). (A list in file order, sorted afterwards,
+      // which loadMS2Spectra() then runs). (A list in file order, sorted afterwards,
       // took 0.29 s on one thread for the 619,000 spectra of a timsTOF HeLa run, which are not in retention time order:
       // 0.2 s to move them along the cycles of the permutation.)
 #ifdef _OPENMP
@@ -551,7 +551,6 @@ namespace OpenMS
       exp.setChromatograms(std::move(chromatograms));
       exp.setLoadedFileType(filename);
       exp.setLoadedFilePath(filename);
-      exp.updateRanges();
       return true;
     }
   }
@@ -561,6 +560,7 @@ namespace OpenMS
     // The MS2 spectra (and those of the MS levels of @p options, see VerSEAlgorithm::readOptions_()) of a spectrum file (mzML, mzPeak, Bruker .d or Thermo .raw), sorted by RT, read with
     // @p threads OpenMP threads: an mzML file in chunks parsed in parallel (loadMzMLChunked) with two
     // or more (or @p chunk_threads of two or more, with a helper: @p help, see ChunkHelp), otherwise with FileHandler.
+    // The ranges of mzML and mzPeak data are not calculated: nothing reads them, and it takes a pass over all peaks.
     // With @p keep only the spectra it accepts (see VerSEAlgorithm::loadSpectra()).
     PeakMap loadMS2Spectra(const std::string& filename, int threads, ChunkHelp* help, int chunk_threads,
                            const PeakFileOptions& options, const std::function<bool(const MSSpectrum&)>& keep)
@@ -572,7 +572,10 @@ namespace OpenMS
       FileHandler f;
       f.getOptions() = options;
       f.getOptions().addMSLevel(2);
+      f.getOptions().setUpdateRanges(false);
       f.getOptions().setPreferCentroids(true); // (an mzPeak file may hold profile data and centroids of a spectrum)
+      const bool sorts = type == FileTypes::MZPEAK; // the reader sorts the peaks of a spectrum by m/z when it has decoded them
+      if (sorts) { f.getOptions().setSortSpectraByMZ(true); }
       // MzMLHandler decodes the spectra in a parallel region every maxDataPoolSize spectra (100 by
       // default): with several threads, fewer and larger regions
       if (threads > 1) { f.getOptions().setMaxDataPoolSize(1000); }
@@ -605,10 +608,10 @@ namespace OpenMS
       // their spectra on their threads (11 ms on one thread for the 16 million peaks of an Astral run); spectra listed in
       // retention time order (as mzML files usually list them) are not sorted again (see inRetentionTimeOrder())
       if (!inRetentionTimeOrder(spectra)) { spectra.sortSpectra(false); }
-      if (!chunked)
+      if (!chunked && !sorts)
       {
         // (each spectrum on its own, with the threads of this reader: the peaks are nearly always in order, but to see that
-        // takes a pass over all of them, about 1 s on one thread for a large mzPeak file)
+        // takes a pass over all of them)
         FirstError error; // (an allocation failure)
 #pragma omp parallel for schedule(dynamic, 64) num_threads(threads)
         for (SignedSize i = 0; i < static_cast<SignedSize>(spectra.size()); ++i)

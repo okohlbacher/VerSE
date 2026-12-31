@@ -417,9 +417,17 @@ namespace OpenMS::Internal::GPU
 
   FragmentCounter::~FragmentCounter() = default;
 
-  void FragmentCounter::count(const std::vector<Query>& queries, const std::vector<MzWindow>& windows, uint32_t top_n, uint32_t min_count,
-                              std::vector<Candidate>& candidates, size_t failing)
+  bool FragmentCounter::holdPeptides(const Peptide*, size_t, const std::vector<char>&, const std::vector<uint32_t>&, const PeptideModel&, const ResidueWeights&)
   {
+    return false; // (no kernel for the scoring)
+  }
+
+  bool FragmentCounter::holdsPeptides() const { return false; }
+
+  void FragmentCounter::count(const std::vector<Query>& queries, const std::vector<MzWindow>& windows, uint32_t top_n, uint32_t min_count,
+                              std::vector<Candidate>& candidates, size_t failing, Scoring* scoring)
+  {
+    if (scoring != nullptr) scoring->scored = false; // (no kernel for it)
     candidates.assign(queries.size() * top_n, Candidate{0, 0});
     if (queries.empty() || windows.empty() || top_n == 0) return;
     if (queries.size() > MAX_QUERIES) throw std::runtime_error("Too many queries in one GPU batch.");

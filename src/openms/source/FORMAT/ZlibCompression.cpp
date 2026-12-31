@@ -11,7 +11,11 @@
 #include <OpenMS/CONCEPT/LogStream.h>
 
 #include <array>
+#include <memory>
 #include <zlib.h>
+#ifdef OPENMS_WITH_LIBDEFLATE
+  #include <libdeflate.h>
+#endif
 
 using namespace std;
 
@@ -117,8 +121,41 @@ namespace OpenMS
     inflateEnd(&strm);
   }
 
+#ifdef OPENMS_WITH_LIBDEFLATE
+  /// Unpacks the zlib stream with libdeflate, which takes about half of zlib's time for the arrays of a spectrum (the same bytes). False if it cannot,
+  /// or not to @p output_size bytes (0: unknown): then zlib does it, or tells why not
+  bool uncompressWithLibdeflate___(const void* compressed_data, size_t nr_bytes, std::string& raw_data, size_t output_size)
+  {
+    thread_local const std::unique_ptr<libdeflate_decompressor, decltype(&libdeflate_free_decompressor)> decompressor(libdeflate_alloc_decompressor(), &libdeflate_free_decompressor);
+    if (decompressor == nullptr) { return false; }
+    // (unknown: most arrays shrink to more than a quarter; no stream unpacks to more than 1032 times its size)
+    for (size_t room = output_size > 0 ? output_size : 4 * nr_bytes + 1024; room / 4096 <= nr_bytes; room *= 4)
+    {
+      size_t unpacked = 0;
+      libdeflate_result result = LIBDEFLATE_BAD_DATA;
+      const auto unpack = [&](char* out, const size_t size)
+      {
+        result = libdeflate_zlib_decompress(decompressor.get(), compressed_data, nr_bytes, out, size, &unpacked);
+        return result == LIBDEFLATE_SUCCESS ? unpacked : 0;
+      };
+#ifdef __cpp_lib_string_resize_and_overwrite
+      raw_data.resize_and_overwrite(room, unpack); // (the bytes are not set to 0 first)
+#else
+      raw_data.resize(room);
+      raw_data.resize(unpack(raw_data.data(), room));
+#endif
+      if (result == LIBDEFLATE_SUCCESS) { return output_size == 0 || unpacked == output_size; }
+      if (result != LIBDEFLATE_INSUFFICIENT_SPACE || output_size > 0) { return false; }
+    }
+    return false;
+  }
+#endif
+
   void ZlibCompression::uncompressData(const void* compressed_data, size_t nr_bytes, std::string& raw_data, size_t output_size)
   {
+#ifdef OPENMS_WITH_LIBDEFLATE
+    if (uncompressWithLibdeflate___(compressed_data, nr_bytes, raw_data, output_size)) { return; }
+#endif
     if (output_size == 0)
     { // unknown output size - decompress chunk by chunk
       uncompressStringIterative___(compressed_data, nr_bytes, raw_data);

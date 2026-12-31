@@ -142,6 +142,8 @@ the OpenMS interface.
 - `DecodePool::Reallocate()` (`src/util/decode_pool.cpp`, `include/mzpeak/util/decode_pool.h`): on Linux a block of
   2 MB or more that changes class is resized with `mremap()` (grown with `MREMAP_MAYMOVE`, the kernel picks the
   place) instead of being copied into a new block; the copy stays as the fallback and on other systems.
+- `decode_pool()` (`src/util/decode_pool.cpp`, `include/mzpeak/util/decode_pool.h`): on Linux a pool per NUMA node, that of
+  the node the calling thread runs on; `release_decode_pools()` (new) releases what all of them keep.
 - `src/boost_json_src.cpp` (new): Boost.JSON compiled header-only, so libOpenMS links no
   compiled Boost library.
 - `#include <cstdint>` in the 18 headers under `include/mzpeak/` that use the fixed-width integer types
@@ -162,6 +164,9 @@ the OpenMS interface.
   Otherwise it returns false and appends nothing, and `Spectrum::decode_()` reads the spectrum with `select()` as
   before (chunked layout, ion mobility, other value types, nulls, unsorted files). Same peaks. Not in the fork yet:
   to be proposed there; drop this entry when an update brings it.
+- One reading of the row group statistics for all readers of a member (`src/data/signals.cpp`): the readers of an archive
+  share the footer, and with it what `Signals::points()` takes from it (`Points`). Each reader, one per thread, read the
+  statistics of every row group itself: a third of the CPU time of a 10 GB run read with 128 threads.
 - Reader, array index of the current specification (`src/data/array_index.cpp`): an entry with the buffer format
   `index` (the column of the spectrum index) is skipped, `unit` may be null or missing, and the sorting ranks are
   counted from the lowest one, because the index column takes rank 0 there and `needs_delta_model()` looks for the

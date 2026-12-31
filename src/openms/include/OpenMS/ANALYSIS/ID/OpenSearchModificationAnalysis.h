@@ -13,6 +13,7 @@
 
 #include <cmath>
 #include <map>
+#include <memory>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -221,6 +222,19 @@ namespace OpenMS
                                        const std::string& output_file = "") const;
 
     /**
+     * @brief analyzeModificationsWithStatistics() of the PSMs of several lists together, e.g. of all files of a search
+     *
+     * The result is that of one list which holds the PSMs of all of them in the order of @p lists. The PSMs stay as they
+     * are (no PTM annotations).
+     */
+    OpenSearchAnalysisResult
+    analyzeModificationsTogether(const std::vector<const PeptideIdentificationList*>& lists,
+                                 double precursor_mass_tolerance = 5.0,
+                                 bool precursor_mass_tolerance_unit_ppm = true,
+                                 bool use_smoothing = false,
+                                 const std::string& output_file = "") const;
+
+    /**
      * @brief Generate delta mass statistics table from histogram data
      *
      * Converts the raw delta mass histogram into a structured statistics table
@@ -326,6 +340,47 @@ namespace OpenMS
     {
       return static_cast<Int64>(std::llround(delta_mass / DELTA_MASS_BIN_WIDTH_));
     }
+
+    struct Psm_;
+    struct KnownMasses_;
+
+    /// The modifications of ModificationsDB by mass, and the sums of two of them; made once
+    std::shared_ptr<const KnownMasses_> knownMasses_() const;
+
+    /// The hits of @p lists in their order
+    static std::vector<Psm_> psmsOf_(const std::vector<const PeptideIdentificationList*>& lists);
+
+    /// The sequences of the target hits of @p psms that have a delta mass or a PTM (else empty)
+    static std::vector<std::string> sequencesOf_(const std::vector<Psm_>& psms);
+
+    /// analyzeDeltaMassPatterns()
+    static std::pair<DeltaMassHistogram, DeltaMassToChargeCount> deltaMassPatterns_(const std::vector<Psm_>& psms, bool use_smoothing);
+
+    /// The summaries of mapDeltaMassesToModifications(); @p found receives the masses found, with the names for the hits near them
+    std::vector<ModificationSummary>
+    nameDeltaMasses_(const DeltaMassHistogram& delta_mass_histogram, const DeltaMassToChargeCount& charge_histogram,
+                     double precursor_mass_tolerance, bool precursor_mass_tolerance_unit_ppm, std::map<double, std::string>& found) const;
+
+    /// The tolerance for matching a delta mass to a modification
+    static double mappingTolerance_(double precursor_mass_tolerance, bool precursor_mass_tolerance_unit_ppm);
+
+    /// Sets the PTM of each PSM, a name of @p found
+    static void assignPTMs_(std::vector<Psm_>& psms, const std::map<double, std::string>& found,
+                            double precursor_mass_tolerance, bool precursor_mass_tolerance_unit_ppm);
+
+    /// Writes the PTM of each PSM to its hit (meta value 'PTM')
+    static void annotatePTMs_(const std::vector<Psm_>& psms);
+
+    /// generateDeltaMassStatistics() and generatePTMStatistics(), with the sequencesOf_() the PSMs
+    DeltaMassStatistics
+    deltaMassStatistics_(const DeltaMassHistogram& histogram, const DeltaMassToChargeCount& charge_histogram, const std::vector<Psm_>& psms,
+                         const std::vector<std::string>& sequences, double precursor_mass_tolerance, bool precursor_mass_tolerance_unit_ppm) const;
+    PTMStatistics ptmStatistics_(const std::vector<Psm_>& psms, const std::vector<std::string>& sequences) const;
+
+    /// The analysis of @p psms, whose PTM it sets to a name of @p found
+    OpenSearchAnalysisResult
+    analyze_(std::vector<Psm_>& psms, double precursor_mass_tolerance, bool precursor_mass_tolerance_unit_ppm, bool use_smoothing,
+             const std::string& output_file, std::map<double, std::string>& found) const;
 
     /// Gaussian function for smoothing
     static double gaussian_(double x, double sigma);

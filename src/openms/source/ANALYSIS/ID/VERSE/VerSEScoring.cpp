@@ -1676,7 +1676,8 @@ namespace OpenMS
         "Candidate-retrieval spectra must hold one entry per scoring spectrum.");
     }
     startProgress(0, spectra.size(), progress_label);
-    // incremented by every thread and read by the master thread for the progress display: atomic for both
+    // incremented by every thread and read by the master thread for the progress display: atomic for both (once per chunk, as all threads
+    // have its cache line)
     std::atomic<Size> count_spectra{0};
     std::atomic<int> scoring_threads{0}; // the team of the first region, for the log (see the end)
     const double proton_mass_u = Constants::PROTON_MASS_U;
@@ -1720,8 +1721,6 @@ namespace OpenMS
       if (scan_index >= first_failed.load(std::memory_order_relaxed)) return;
       try
       {
-      count_spectra.fetch_add(1, std::memory_order_relaxed);
-
       const MSSpectrum& exp_spectrum = spectra[scan_index];
       const TheoreticalSpectrumGenerator& spectrum_generator = generators.forSpectrum(exp_spectrum);
       ScoringScratch_& scratch = scoringScratch_();
@@ -2010,7 +2009,7 @@ namespace OpenMS
     const int chunk = fi.isPeptideMassMode() ? 1 : static_cast<int>(std::clamp<SignedSize>(
       (slice_end - slice_begin) / (SignedSize(fine ? 16 : 8) * team), 1, fine ? 16 : most));
 #else
-    [[maybe_unused]] const int chunk = 1; // (only the OpenMP directive uses it)
+    const int chunk = 1;
 #endif
     // (No default(none) in the lambda: GCC then demands 'this' in the list, which Clang rejects.)
 #pragma omp parallel for schedule(dynamic, chunk) num_threads(team)
@@ -2024,6 +2023,8 @@ namespace OpenMS
 #endif
       }
       score_one(order[position], position);
+      const SignedSize in_chunk = (position - slice_begin) % chunk + 1;
+      if (in_chunk == chunk || position + 1 == slice_end) { count_spectra.fetch_add(in_chunk, std::memory_order_relaxed); }
     }
     }
     };
@@ -2130,7 +2131,11 @@ namespace OpenMS
                   if (first == last) break; // (none is left)
                   taken = true;
                 }
-                if (shared->claim(--last)) score_one(order[last]);
+                if (shared->claim(--last))
+                {
+                  score_one(order[last]);
+                  count_spectra.fetch_add(1, std::memory_order_relaxed);
+                }
               }
               if (taken && thread == 0) staged = true;
             }

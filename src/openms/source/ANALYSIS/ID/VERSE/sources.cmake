@@ -3,6 +3,7 @@ set(directory source/ANALYSIS/ID/VERSE)
 
 ### list all filenames of the directory here
 set(sources_list
+PeakPreparation.cpp
 VerSEAlgorithm.cpp
 VerSEHits.cpp
 VerSELoading.cpp
@@ -26,7 +27,7 @@ endforeach(i)
 set(OpenMS_sources ${OpenMS_sources} ${sources})
 
 ### private (non-installed) headers of this directory
-list(APPEND OpenMS_private_headers ${directory}/OmpRootThread.h ${directory}/SpectrumGenerators.h ${directory}/VerSEImpl.h)
+list(APPEND OpenMS_private_headers ${directory}/OmpRootThread.h ${directory}/PeakPreparation.h ${directory}/PeakPreparationKernels.h ${directory}/SpectrumGenerators.h ${directory}/VerSEImpl.h)
 
 ### source group definition
 source_group("Source Files\\ANALYSIS\\ID\\VERSE" FILES ${sources})

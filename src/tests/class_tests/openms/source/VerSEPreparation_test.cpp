@@ -63,6 +63,7 @@ public:
   using VerSEAlgorithm::DeisotopingSettings_;
   using VerSEAlgorithm::last_calibration_result_;
   using VerSEAlgorithm::mass_accuracy_score_;
+  using VerSEAlgorithm::PeakCharges_;
   using VerSEAlgorithm::preprocessSearchedSpectra_;
   using VerSEAlgorithm::preprocessSpectra_;
   using VerSEAlgorithm::query_raw_spectrum_;
@@ -712,6 +713,80 @@ START_SECTION(([EXTRA] preprocessSpectra_: data arrays do not change the peaks a
         cases.check(name + ": storage", peaks.capacity(), peaks.size());
       }
       cases.check(name + ": storage of the numbers", floats.capacity(), floats.size());
+    }
+  }
+  TEST_STRING_EQUAL(cases.failed, "")
+}
+END_SECTION
+
+START_SECTION(([EXTRA] preprocessSpectra_: spectra are prepared on arrays as they are step by step))
+{
+  // A spectrum with a data array is prepared step by step: peaks, copies, lists and charges have to be the same to the last bit
+  VerSETest::Cases cases;
+  VerSETest::Random random(69);
+  PeakMap plain;
+  for (Size s = 0; s < 400; ++s)
+  {
+    // up to 600 peaks, half of them in isotope envelopes, with intensities of a few steps in each second spectrum
+    const Size n = 1 + random.below(600), steps = s % 2 == 0 ? 1000000 : 1 + random.below(30);
+    Peaks peaks;
+    while (peaks.size() < n)
+    {
+      const double mz = 100.0 + 1e-6 * double(random.below(1500000000));
+      const Size charge = 1 + random.below(4), isotopes = random.below(2) * random.below(5);
+      double intensity = double(1 + random.below(steps));
+      for (Size i = 0; i <= isotopes; ++i)
+      {
+        peaks.emplace_back(mz * (1.0 + 1e-6 * (double(random.below(41)) - 20.0)) + double(i) * Constants::C13C12_MASSDIFF_U / double(charge), float(intensity));
+        intensity = std::max(1.0, std::floor(intensity * double(random.below(12)) / 10.0));
+      }
+    }
+    MSSpectrum spectrum = spectrumOf(peaks);
+    spectrum.sortByPosition();
+    Precursor precursor;
+    precursor.setMZ(200.0 + double(random.below(1000)));
+    precursor.setCharge(Int(random.below(5)));
+    spectrum.setPrecursors({precursor});
+    plain.addSpectrum(spectrum);
+  }
+  PeakMap arrays = plain;
+  for (MSSpectrum& spectrum : arrays)
+  {
+    spectrum.getIntegerDataArrays().resize(1);
+    spectrum.getIntegerDataArrays()[0].assign(spectrum.size(), 0);
+  }
+  for (const auto& [tolerance, ppm] : vector<pair<double, bool>>{{20.0, true}, {5.0, true}, {0.02, false}})
+  {
+    for (const int keep_n : {0, 60})
+    {
+      for (const int window_top : {20, 3})
+      {
+        PeakMap spectra[2] = {plain, arrays}, evidence[2], query[2];
+        FragmentIonLikelihoodModel::PeakLists ions[2];
+        Search::PeakCharges_ charges[2];
+        for (const int i : {0, 1})
+        {
+          Search::preprocessSpectra_(spectra[i], tolerance, ppm, true, Size(keep_n), window_top, "auto", Search::DeisotopingSettings_{2, true, true}, &ions[i], false,
+                                     &evidence[i], &query[i], &charges[i]);
+        }
+        const std::string name = std::to_string(tolerance) + (ppm ? " ppm, " : " Da, ") + std::to_string(keep_n) + " peaks, " + std::to_string(window_top) + " per window";
+        Size wrong_peaks = 0, wrong_copies = 0, wrong_ions = 0, kept = 0;
+        const auto differ = [](const MSSpectrum& a, const MSSpectrum& b) { return !std::equal(a.begin(), a.end(), b.begin(), b.end()); };
+        for (Size s = 0; s < plain.size(); ++s)
+        {
+          kept += spectra[0][s].size();
+          wrong_peaks += differ(spectra[0][s], spectra[1][s]);
+          wrong_copies += differ(evidence[0][s], evidence[1][s]) || differ(query[0][s], query[1][s]);
+          bool same = ions[0].peaks(s) == ions[1].peaks(s);
+          for (Size i = 0; same && i < ions[0].peaks(s); ++i) { same = ions[0].mz(s, i) == ions[1].mz(s, i) && ions[0].rankBin(s, i) == ions[1].rankBin(s, i); }
+          wrong_ions += !same;
+        }
+        cases.check(name + ": spectra with peaks", kept > plain.size(), true);
+        cases.check(name + ": other peaks", wrong_peaks, 0);
+        cases.check(name + ": other copies", wrong_copies, 0);
+        cases.check(name + ": other lists for the ion priors", wrong_ions, 0);
+        cases.check(name + ": charges", charges[0].searched == charges[1].searched && charges[0].deisotoped == charges[1].deisotoped, true);
+      }
     }
   }
   TEST_STRING_EQUAL(cases.failed, "")

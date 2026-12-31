@@ -87,6 +87,11 @@ namespace OpenMS
     /// The OpenMP threads that feed the GPU for one of the files, of the @p threads of its search: the loops of a batch are short
     static int feederThreads(int threads);
 
+    /// How many files a GPU search with @p threads threads hands to the consumer of the results (the idXML writer) at a time, on helpers with
+    /// up to four threads each: the results of a group of files come within seconds of each other
+    static constexpr int writers(const Size threads) { return threads < 48 ? 2 : threads < 16 * MOST_WRITERS ? static_cast<int>(threads / 16) : MOST_WRITERS; }
+    static constexpr int MOST_WRITERS = 8;
+
     /// The files of a search of several files that are in memory at the same time
     struct FilesInFlight
     {
@@ -231,6 +236,15 @@ namespace OpenMS
     static constexpr Size CORES_FIRST = 48;
     static constexpr Size CORES_FIRST_FILES = 10;
     static constexpr size_t CORES_FIRST_GPU = size_t(24) << 30;
+
+    /// The GPUs that a closed search keeps busy with @p cores cores, which prepare and rescore the spectra, if each GPU has @p total memory and holds
+    /// the fragment index of the whole database, @p index bytes: one for each CORES_PER_GPU cores if the index fills it, fewer the less it takes, and
+    /// more for windows wider than two of +/- 20 ppm (@p window: Da at 1000 Da, the isotope errors together). A GPU more costs a copy of the index.
+    ///
+    /// Measured with 64 cores (90 HLA files, class II, calibrated): one H200, 42 % of its memory taken, was busy for 32 to 36 % of the time, and further ones
+    /// only took time (15.0, 15.4, 16.8 and 20.1 s with one, two, four and eight). One A30, 60 % taken, was busy for 44 to 50 %, and a second one saved 0.5 of 14 s.
+    static Size gpusForCores(size_t index, size_t total, double window, Size cores);
+    static constexpr Size CORES_PER_GPU = 32;
 
     /// Whether more parts than the memory asks for, so that the GPU holds the fragment index of each, are faster than fewer without one, where
     /// @p builds indices are made for them (a calibration takes each part but one twice): from three files and a third as many files as builds on.

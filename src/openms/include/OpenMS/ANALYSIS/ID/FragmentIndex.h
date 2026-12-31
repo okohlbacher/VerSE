@@ -652,7 +652,7 @@ namespace OpenMS
                        bool with_electron_ions,
                        const Tolerances* tolerances = nullptr);
 
-    /// Lets querySpectraOnGPU() score the candidates on the device as well (CUDA, without fragments), so that the caller has to score
+    /// Lets querySpectraOnGPU() score the candidates on the device as well (CUDA), so that the caller has to score
     /// only those that can be among the best. For VerSEAlgorithm: the type of @p model is defined in a private header.
     struct CandidateScoring
     {
@@ -731,7 +731,7 @@ namespace OpenMS
      *                                 for the spectra after the device is given up, nor by every path. Called first, on
      *                                 this thread, with the empty range [0, 0) once the query has its first batch on a
      *                                 device, which the queries of other threads may hold until then (a caller may start
-     *                                 other work then). An open search makes that call alone, and only with several devices.
+     *                                 other work then). An open search makes that call alone.
      * @param[in,out] scoring          If set: the candidates are scored on the device where it can
      * @param[in]  tolerances          Those of this query (nullptr: getTolerances()); not used in an open search
      * @param[in,out] shared           If set (without fragments only): the cores search spectra of the query as well. The
@@ -789,9 +789,17 @@ namespace OpenMS
     /// process as that ends, together with the process's memory, which can take seconds.
     static void releaseGPUs();
 
+    /// Starts the GPU driver on a thread of its own, for a search that will ask for the devices (nothing without a GPU backend)
+    /// Not with several of them unless it @p needs_all: a closed search in one index asks later, only for those it needs
+    static void startGPUDriver(bool needs_all);
+
     /// The GPU devices for one search, which its indexes use together (shareGPUs()): chosen once, with their contexts kept to its end.
-    /// nullptr without a backend
-    static std::shared_ptr<Internal::GPU::DeviceClaim> claimGPUs();
+    /// nullptr without a backend. @p only: of these devices (none given: of all)
+    static std::shared_ptr<Internal::GPU::DeviceClaim> claimGPUs(std::vector<int> only = {});
+
+    /// The devices that this process uses alone and that hold the fragment index of a closed search of this size each, if a search may take several
+    /// (numSearchGPUs()); else none. (Without that index a search waits for the GPU, and is as fast with all devices on one part after the other.)
+    std::vector<int> gpusFor(const VerSEResources::SearchSize& part) const;
 
     /// Uses the devices of @p claim, before the first use of the GPU (nullptr, or without this call: a claim of its own)
     void shareGPUs(std::shared_ptr<Internal::GPU::DeviceClaim> claim)
@@ -804,6 +812,10 @@ namespace OpenMS
 
     /// The search stays on the CPU: destroys the GPU contexts made for it that no other search uses
     void giveBackGPUs();
+
+    /// As giveBackGPUs(), on a thread of its own: after the last use of the devices by the only search of a process, which goes on
+    /// meanwhile (0.1 s and more), with those of the search (@p of_search) and of the indices of its @p others. What is still used remains for releaseGPUs()
+    void giveBackGPUsBeside(const std::shared_ptr<Internal::GPU::DeviceClaim>& of_search, const std::vector<FragmentIndex>& others);
 
     /**
       @brief Sets the parameters @p params and claims the GPU devices of the GPU search on a
@@ -1002,7 +1014,9 @@ protected:
      */
     void generatePeptides(std::span<const FASTAFile::FASTAEntry> fasta_entries);
     using DigestBatch = std::vector<std::vector<std::pair<size_t, size_t>>>;
-    void enumerate_(std::span<const FASTAFile::FASTAEntry> fasta_entries, Size first, Size last, const DigestBatch* owners);
+    /// @p unsorted: if given, the peptides may be left in buckets of ascending mass that are not sorted: receives where each starts, and the end
+    /// (empty: the peptides are sorted)
+    void enumerate_(std::span<const FASTAFile::FASTAEntry> fasta_entries, Size first, Size last, const DigestBatch* owners, std::vector<size_t>* unsorted = nullptr);
     void sortGenerated_();
     enum class BuildOf_ { DATABASE, PART, PART_PEPTIDES }; ///< build(), buildPart(), partPeptides()
     void buildImpl_(std::span<const FASTAFile::FASTAEntry> db, const std::function<const MSExperiment*(Size)>& spectra,
@@ -1689,7 +1703,12 @@ private:
     /// before it waits for the context thread of startGPUContext(): a search that stays on the CPU leaves it to give the
     /// contexts up. With @p one_part_by_total (startGPUContext()), it throws GPUMemoryTaken where it would stay on the CPU
     /// for the free memory of the device; after replanIfGPULost(), only if the host does not hold the fragments.
-    bool leaveOutFragments_(size_t num_fragments, size_t one_part_by_total);
+    /// @p later: if given and a device is to be asked, this is left to a second call: true, and @p later is set
+    bool leaveOutFragments_(size_t num_fragments, size_t num_peptides, size_t one_part_by_total, bool* later = nullptr);
+
+    /// The question to VerSEResources::gpusForCores() for a closed search with these parameters, by the memory of the index and the total one of a
+    /// GPU. All GPUs if they hold no fragment index.
+    std::function<size_t(size_t, size_t)> gpusNeeded_() const;
 
     /// Whether the GPU with the most free memory holds a search, by its size; empty if the search of size @p size stays on the CPU.
     /// With @p by_total, a closed search of size @p size that needs at most a quarter of the total memory of the largest GPU
@@ -1699,15 +1718,28 @@ private:
     std::function<bool(const VerSEResources::SearchSize&)> gpuHolds_(const VerSEResources::SearchSize& size, size_t* by_total,
                                                                      std::function<bool(const VerSEResources::SearchSize&)>* index_fits) const;
 
+    /// What the set-up of a device needs to know of fi_peptides_
+    struct PeptidesToCome_
+    {
+      size_t number = 0;  ///< of the peptides, at most
+      size_t longest = 0; ///< the residues of the longest one
+      size_t bonds = 0;   ///< the sum of (length - 1), at most
+      std::function<size_t(size_t)> made; ///< Internal::GPU::IndexRequest::made (empty: all are there, and number is exact)
+    };
+
     /// The device of querySpectraWithoutFragmentsOnGPU_() for the peptides (gpu_index_, without a counter if the device
     /// fails): the error then, else empty. Throws Exception::InvalidParameter instead if parameter gpu is 'always'.
-    std::string setUpWithoutFragments_(std::span<const FASTAFile::FASTAEntry> fasta_entries);
+    std::string setUpWithoutFragments_(std::span<const FASTAFile::FASTAEntry> fasta_entries, const PeptidesToCome_& peptides);
+
+    /// What the devices take of the peptides beside fi_peptides_: for a search without fragments, and for the scoring of an open search
+    struct DevicePeptides_;
+    std::unique_ptr<DevicePeptides_> devicePeptides_(std::span<const FASTAFile::FASTAEntry> fasta_entries) const;
 
     /// build() without fragments: setUpWithoutFragments_().
     /// False if the device failed with parameter gpu 'auto' and the host holds the @p num_fragments (the bound, or the
     /// count): build() indexes the fragments on the CPU then. If it does not, GPUMemoryTaken after replanIfGPULost(), else
     /// the queries search without an index on the CPU.
-    bool setUpDeviceInBuild_(std::span<const FASTAFile::FASTAEntry> fasta_entries, size_t num_fragments);
+    bool setUpDeviceInBuild_(std::span<const FASTAFile::FASTAEntry> fasta_entries, size_t num_fragments, const PeptidesToCome_& peptides);
 
     bool cpu_index_{false}; ///< build() after setUpDeviceInBuild_() failed: the fragments are indexed (leaveOutFragments_())
     size_t one_part_by_total_{0}; ///< startGPUContext(): until the next build() takes it (for leaveOutFragments_())
@@ -1791,7 +1823,7 @@ private:
       size_t* prepared = nullptr; ///< set to the most bytes of queries and windows that a query without fragments made ahead of its batches at a time
       int batch_delay = 0;        ///< a batch is not finished before this many milliseconds after its launch (a slow device)
       int device_fault = -1;      ///< n >= 0: every attempt of every batch on the n-th device of the search fails
-      Size open_batch = 2048;     ///< spectra of a batch of an open search
+      Size open_batch = 8192;     ///< the most spectra of a batch of an open search
       size_t index_keep_free = 0; ///< n > 0: IndexRequest::keep_free
       std::string metal_limits;   ///< "indexKernel=256 memory=10000": the GPU takes at most so many threads per threadgroup of this kernel, and so many bytes of threadgroup memory (Metal)
       uint32_t lanes = std::numeric_limits<uint32_t>::max(); ///< a device gives the queries at most this many of its lanes (two slots each)

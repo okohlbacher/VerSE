@@ -10,6 +10,7 @@
 #include "FragmentCounterCommon.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -57,9 +58,29 @@ namespace OpenMS::Internal::GPU
            + ". To use several, name them in the environment variable CUDA_VISIBLE_DEVICES (e.g. 0,1).";
   }
 
-  /// How many of @p devices an open search of @p batches batches is worth: one per five. An estimate, not measured: to set one up, context and
-  /// index, takes as long as it counts 20 batches, and each is to search for a quarter of that time (the claim has made the contexts of all before)
-  inline size_t openSearchDevices(size_t batches, size_t devices) { return std::clamp<size_t>(batches / 5, 1, std::max<size_t>(devices, 1)); }
+  /// How many devices CUDA_VISIBLE_DEVICES = @p names has, if these are the numbers from 0 on, each once and in any order; else 0 (names of
+  /// devices, or a list that CUDA reads only in part: it ends at the first number that no device has)
+  inline size_t devicesNamed(const std::string& names)
+  {
+    std::vector<size_t> numbers;
+    for (size_t begin = 0, end = 0; begin <= names.size(); begin = end + 1)
+    {
+      end = std::min(names.find(',', begin), names.size());
+      if (end == begin || end - begin > 4 || names.find_first_not_of("0123456789", begin) < end) return 0;
+      numbers.push_back(std::stoul(names.substr(begin, end - begin)));
+    }
+    std::sort(numbers.begin(), numbers.end());
+    for (size_t n = 0; n < numbers.size(); ++n) if (numbers[n] != n) return 0;
+    return numbers.size();
+  }
+
+  /// How many of @p devices an open search of @p batches batches is worth. n devices take batches * b / n + n * s seconds, s to set one up (their
+  /// contexts are made one after the other) and b for a batch: least at n = sqrt(batches * b / s), and s is about 40 b (measured on eight H200:
+  /// 860 batches took 28.8, 17.4, 13.4 and 14.5 s on 1, 2, 4 and 8 of them)
+  inline size_t openSearchDevices(size_t batches, size_t devices)
+  {
+    return std::clamp<size_t>(size_t(std::sqrt(batches / 40.0)), 1, std::max<size_t>(devices, 1));
+  }
 
   /// Whether the 16 bits of the device hold the match counts of a spectrum with @p overlap windows over one m/z, for peptides
   /// of @p max_fragments fragments, and its @p windows (@p max_windows: PeptideCounter::maxWindows()); else it is left to the CPU

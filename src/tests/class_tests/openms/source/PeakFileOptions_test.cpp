@@ -328,6 +328,15 @@ START_SECTION((void setPreferCentroids(bool prefer)))
 }
 END_SECTION
 
+START_SECTION((void setUpdateRanges(bool update)))
+{
+  PeakFileOptions opts;
+  TEST_TRUE(opts.getUpdateRanges())
+  opts.setUpdateRanges(false);
+  TEST_FALSE(opts.getUpdateRanges())
+}
+END_SECTION
+
 START_SECTION((void setReadPeaksIf(std::function<bool(const MSSpectrum&)> condition)))
 {
   PeakFileOptions opts;

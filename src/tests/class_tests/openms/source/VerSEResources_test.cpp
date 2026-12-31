@@ -10,6 +10,7 @@
 #include <OpenMS/test_config.h>
 
 ///////////////////////////
+#include <OpenMS/ANALYSIS/ID/FragmentIndex.h>
 #include <OpenMS/ANALYSIS/ID/VERSE/VerSEResources.h>
 #include "../../../../openms/source/ANALYSIS/ID/GPU/DeviceClaim.h"
 #include "../../../../openms/source/ANALYSIS/ID/GPU/DevicePlan.h"
@@ -340,6 +341,121 @@ START_SECTION((static bool VerSEResources::coresPay(const SearchSize& part, size
 }
 END_SECTION
 
+START_SECTION((static Size VerSEResources::gpusForCores(size_t index, size_t total, double window, Size cores)))
+{
+  const size_t index = R::deviceIndexBuildMemory(HLA);
+  TEST_EQUAL(R::gpusForCores(index, gib(140), 0.08, 64), 1)
+  TEST_EQUAL(R::gpusForCores(index, gib(140), 0.08, 192), 3)
+  TEST_EQUAL(R::gpusForCores(index / 4, gib(24), 0.08, 32), 1)
+  TEST_EQUAL(R::gpusForCores(index / 4, gib(24), 0.08, 64), 2)
+  TEST_EQUAL(R::gpusForCores(index, gib(140), 3.0, 64) > 8, true)
+  TEST_EQUAL(R::gpusForCores(index, 0, 0.0, 1), 1) // (the driver does not tell its memory)
+}
+END_SECTION
+
+START_SECTION(([EXTRA] a search that claims further devices next to its plan))
+{
+  const auto cards = make_shared<FakeCards>(vector<FakeCards::Card>{{140, 20}, {140, 139}, {140, 139}, {140, 30}, {140, 139}});
+  Devices devices(cards);
+  DeviceClaim claim(devices);
+  vector<size_t> free;
+  TEST_EQUAL(claim.chooseAhead(free, 8), 1)
+  TEST_EQUAL(claim.chooseAhead(free, 8), 1)
+  TEST_EQUAL(claim.others(1, gib(30)) == (vector<int>{2, 4}), true)
+  TEST_STRING_EQUAL(cards->contexts(), "1/1 1/0 1/0 1/1 1/0")
+  TEST_EQUAL(claim.giveBack().size(), 3)
+  TEST_STRING_EQUAL(cards->contexts(), "1/1 1/1 1/1 1/1 1/1")
+  DeviceClaim two(devices);
+  TEST_EQUAL(two.chooseAhead(free, 2), 1)
+  TEST_EQUAL(two.others(1, gib(30)) == (vector<int>{2}), true)
+}
+END_SECTION
+
+START_SECTION(([EXTRA] devicesToStart(): one device to spare, and not those of another process))
+{
+  using Names = vector<string>;
+  const auto start = [](const Names& unused, const size_t needed, const Names& of_others)
+  {
+    return Internal::GPU::devicesToStart(unused, needed, [&](const string& name) { return count(of_others.begin(), of_others.end(), name) == 0; });
+  };
+  const Names all{"a", "b", "c", "d"};
+  TEST_EQUAL(start(all, 1, {}) == (Names{"a", "d"}), true)
+  TEST_EQUAL(start(all, 1, {"a"}) == (Names{"b", "d"}), true)
+  TEST_EQUAL(start(all, 2, {"b"}) == (Names{"a", "c", "d"}), true)
+  TEST_EQUAL(start(all, 3, {}) == all, true)
+  TEST_EQUAL(start(all, 1, all) == (Names{"d", "c"}), true)
+}
+END_SECTION
+
+START_SECTION(([EXTRA] devicesNamed(): only a list with every number from 0 on names all devices of a machine))
+{
+  using Internal::GPU::devicesNamed;
+  TEST_EQUAL(devicesNamed("0,1,2,3,4,5,6,7"), 8)
+  TEST_EQUAL(devicesNamed("1,0"), 2)
+  TEST_EQUAL(devicesNamed("0"), 1)
+  for (const char* const names : {"", ",", "0,", "0,,1", "1", "0,0", "0,2", "0,1,9", "0,-1", "0, 1", "0,99999999999999999999",
+                                  "GPU-5ebe9f43,GPU-0f1a", "MIG-GPU-5ebe9f43/1/0,1"})
+  {
+    TEST_EQUAL(devicesNamed(names), 0)
+  }
+}
+END_SECTION
+
+START_SECTION(([EXTRA] a search that needs few of the devices))
+{
+  const auto cards = make_shared<FakeCards>(vector<FakeCards::Card>{{140, 139}, {140, 20}, {140, 139}, {140, 139}, {140, 139}});
+  Devices devices(cards);
+  DeviceClaim claim(devices);
+  claim.limit(2);
+  TEST_STRING_EQUAL(searchParts(claim, true, 2), "0 2 | 0 2 ")
+  TEST_STRING_EQUAL(cards->contexts(), "1/0 1/1 1/0 0/0 0/0")
+  // Others in place of those that are lost
+  claim.lose(0);
+  claim.lose(2);
+  TEST_STRING_EQUAL(searchParts(claim, true, 1), "3 4 ")
+}
+END_SECTION
+
+START_SECTION(([EXTRA] databaseParts(): only a database in one index leaves out devices))
+{
+  struct Index : FragmentIndex
+  {
+    static Devices*& devices() { return gpuTestHooks_().gpus; }
+    static bool backend() // (without one, the devices of the test are not asked)
+    {
+      Devices one(make_shared<FakeCards>(vector<FakeCards::Card>{{140, 139}}));
+      devices() = &one;
+      const bool found = numGPUs() > 0;
+      devices() = nullptr;
+      return found;
+    }
+  };
+  // The parts, and whether the search needs fewer than all devices, with so many times the peptides of HLA and so much main memory
+  const auto plan = [](const Size times, const size_t memory)
+  {
+    const auto cards = make_shared<FakeCards>(vector<FakeCards::Card>(8, {140, 139}));
+    Devices devices(cards);
+    Index::devices() = &devices;
+    FragmentIndex index;
+    Param parameters = index.getParameters();
+    parameters.setValue("gpu", "always");
+    index.setParameters(parameters);
+    size_t index_memory = 0, by_total = 0;
+    const Size parts = index.databaseParts([times](const Size n) { return R::SearchSize{HLA.peptides * times / n, HLA.fragments * times / n, HLA.residues * times / n}; },
+                                           memory, memory, index_memory, &by_total);
+    TEST_EQUAL(by_total > 0, parts == 1)
+    Index::devices() = nullptr;
+    return make_pair(parts > 1, cards->needs < numeric_limits<size_t>::max());
+  };
+  if (!R::GPU_SHARES_MEMORY && Index::backend())
+  {
+    TEST_EQUAL(plan(1, gib(1500)) == make_pair(false, true), true)
+    TEST_EQUAL(plan(1, R::indexMemory(HLA, true) - 1) == make_pair(true, false), true)
+    TEST_EQUAL(plan(6, gib(1500)) == make_pair(true, false), true)
+  }
+}
+END_SECTION
+
 START_SECTION(([EXTRA] the memory that a search needs on a device))
 {
   Cases cases;
@@ -493,11 +609,11 @@ START_SECTION(([EXTRA] CUDA: the counting kernel by the peptides that are not de
 }
 END_SECTION
 
-START_SECTION(([EXTRA] an open search takes no more devices than it has work for: five batches for each))
+START_SECTION(([EXTRA] an open search takes no more devices than it has work for))
 {
   struct Row { size_t batches, devices, expected; };
   Cases cases;
-  for (const Row& row : vector<Row>{{0, 8, 1}, {9, 8, 1}, {10, 8, 2}, {39, 8, 7}, {40, 8, 8}, {4000, 8, 8}, {4000, 1, 1}, {4000, 0, 1}})
+  for (const Row& row : vector<Row>{{0, 8, 1}, {159, 8, 1}, {160, 8, 2}, {860, 8, 4}, {2559, 8, 7}, {2560, 8, 8}, {40000, 8, 8}, {40000, 1, 1}, {40000, 0, 1}})
   {
     cases.check(to_string(row.batches) + " batches, " + to_string(row.devices) + " devices", Internal::GPU::openSearchDevices(row.batches, row.devices), row.expected);
   }
@@ -609,6 +725,16 @@ START_SECTION(([EXTRA] a device that fails, or that another program takes, leave
   TEST_EQUAL(given_back.size(), 1)
   TEST_EQUAL(given_back.at(0), 2)
   TEST_STRING_EQUAL(cards->contexts(), "2/2 1/0 2/2 2/2")
+  // A claim of some devices: only these, also if they fail (a part of a database that keeps its own)
+  const auto four = make_shared<FakeCards>(vector<FakeCards::Card>(4, {140, 139}));
+  Devices devices_of_four(four);
+  DeviceClaim own(devices_of_four, {1, 3});
+  TEST_STRING_EQUAL(searchParts(own, true, 1), "1 3 ")
+  own.lose(1);
+  TEST_STRING_EQUAL(searchParts(own, true, 1), "3 ")
+  own.lose(3);
+  TEST_STRING_EQUAL(searchParts(own, true, 1), "1 3 ")
+  TEST_STRING_EQUAL(four->contexts(), "0/0 2/1 0/0 2/1")
   // A search with one device goes on with another one that has less memory, and with the lost one again only after that
   const auto two = make_shared<FakeCards>(vector<FakeCards::Card>{{140, 139}, {140, 139.5}});
   Devices devices_of_two(two);

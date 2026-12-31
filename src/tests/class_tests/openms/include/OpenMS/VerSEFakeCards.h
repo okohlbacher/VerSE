@@ -31,6 +31,8 @@ namespace OpenMS::VerSETest
 
     explicit FakeCards(std::vector<Card> the_cards) : cards(std::move(the_cards)) {}
 
+    void hideUnneeded(const Needed& needed) override { needs = needed(size_t(cards.at(0).total * double(size_t(1) << 30))); }
+
     std::vector<size_t> totalMemory() override
     {
       std::unique_lock<std::mutex> lock(mutex);
@@ -92,6 +94,7 @@ namespace OpenMS::VerSETest
     std::condition_variable changed;
     std::vector<Card> cards;
     bool tells_total = true; ///< the total memory without a context
+    size_t needs = size_t(-1); ///< the cards that the search needs, as told before the first call (none told: all)
     bool started = false;    ///< a search asked for the devices
     bool hangs_at_start = false; ///< the call for the devices does not return before answer()
   };

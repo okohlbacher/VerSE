@@ -198,10 +198,15 @@ private:
   std::atomic<int64_t> num_allocations_{0};
 };
 
-/// The process-wide DecodePool every Parquet reader decodes into.
+/// The process-wide DecodePool every Parquet reader decodes into.  On Linux
+/// each NUMA node has one, and a thread gets that of the node it runs on: the
+/// blocks of files read on different nodes at a time stay near their readers.
 ///
 /// ponytail: never destroyed.  Decoded buffers can outlive main() in static
 /// objects, and exit reclaims the mappings anyway.
 DecodePool& decode_pool();
+
+/// ReleaseUnused() of the pools of all nodes.
+void release_decode_pools();
 
 } // namespace MzPeak::Util

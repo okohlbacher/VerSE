@@ -7,10 +7,12 @@
 // --------------------------------------------------------------------------
 
 #include <OpenMS/ANALYSIS/ID/VERSE/VerSEAlgorithm.h>
+#include "PeakPreparation.h"
 #include "VerSEImpl.h"
 
 #include <OpenMS/CHEMISTRY/EmpiricalFormula.h>
 #include <OpenMS/CHEMISTRY/TheoreticalSpectrumGenerator.h>
+#include <OpenMS/CONCEPT/Constants.h>
 #include <OpenMS/DATASTRUCTURES/Param.h>
 #include <OpenMS/KERNEL/MSExperiment.h>
 #include <OpenMS/KERNEL/MSSpectrum.h>
@@ -56,6 +58,41 @@ namespace OpenMS
         to.setMSLevel(from.getMSLevel());
         to.setPrecursors(from.getPrecursors());
       }
+    }
+
+    // The m/z and intensities of @p peaks (after deisotoping) into the empty spectrum @p to
+    void writePeaks_(const Internal::PreparedPeaks& peaks, MSSpectrum& to)
+    {
+      to.resize(peaks.size);
+      for (Size i = 0; i < peaks.size; ++i)
+      {
+        to[i].setMZ(peaks.mz[i]);
+        to[i].setIntensity(peaks.intensity[i]);
+      }
+    }
+
+    // The settings of deisotope_() for @p spectrum
+    template <typename Settings>
+    Internal::PeakPreparationRules deisotopingRules_(const MSSpectrum& spectrum, const double tolerance, const bool ppm, const Settings& deisotoping)
+    {
+      Internal::PeakPreparationRules rules;
+      rules.tolerance = tolerance;
+      rules.ppm = ppm;
+      rules.min_peaks = deisotoping.min_peaks;
+      rules.sum_intensity = deisotoping.sum_intensity;
+      const auto& precursors = spectrum.getPrecursors();
+      if (!precursors.empty())
+      {
+        const int charge = precursors[0].getCharge();
+        if (deisotoping.charge_cap_precursor && charge > 0) { rules.max_charge = std::min(rules.max_charge, charge); }
+        if (precursors.size() == 1 && charge != 0) { rules.precursor_mass = (precursors[0].getMZ() * charge) - (Constants::PROTON_MASS_U * charge); }
+      }
+      return rules;
+    }
+
+    bool hasDataArrays_(const MSSpectrum& spectrum)
+    {
+      return !spectrum.getFloatDataArrays().empty() || !spectrum.getStringDataArrays().empty() || !spectrum.getIntegerDataArrays().empty();
     }
   }
 
@@ -423,6 +460,26 @@ namespace OpenMS
     {
       try
       {
+        MSSpectrum& spectrum = query_spectra[i];
+        if (do_deisotope && !hasDataArrays_(spectrum))
+        {
+          Internal::PeakPreparationRules rules = deisotopingRules_(spectrum, fragment_mass_tolerance_, ppm, deisotoping_);
+          rules.normalize = false;
+          rules.rank_bins = ion_evidence != nullptr;
+          Internal::PreparedPeaks peaks;
+          if (Internal::preparePeaks(spectrum.data(), spectrum.size(), rules, peaks))
+          {
+            std::vector<Peak1D> storage;
+            spectrum.swap(storage);
+            writePeaks_(peaks, spectrum);
+            if (ion_evidence != nullptr)
+            {
+              ion_evidence->mz_[i].assign(peaks.mz, peaks.mz + peaks.size);
+              ion_evidence->rank_bins_[i].assign(peaks.rank_bin, peaks.rank_bin + peaks.size);
+            }
+            continue;
+          }
+        }
         if (do_deisotope) { deisotope_(query_spectra[i], fragment_mass_tolerance_, ppm, deisotoping_, false); }
         if (ion_evidence != nullptr) { ion_evidence->assign(i, query_spectra[i]); }
       }
@@ -540,6 +597,69 @@ namespace OpenMS
     std::vector<Normalizer> normalizers(num_threads, normalizer);
     std::vector<NLargest> nlargest_filters(num_threads, nlargest_filter);
 
+    // The usual spectrum of a high-resolution search takes this way (see preparePeaks()): the same peaks, copies, lists and
+    // charges as the steps of the loop below give one after the other, in a third to a half of the time
+    const bool on_arrays = do_deisotope && full_window_quota && !ion_evidence_scored_peaks;
+    const auto prepare_on_arrays = [&](const Size i)
+    {
+      MSSpectrum& spectrum = exp[i];
+      if (hasDataArrays_(spectrum)) { return false; }
+      Internal::PeakPreparationRules rules = deisotopingRules_(spectrum, fragment_mass_tolerance, fragment_mass_tolerance_unit_ppm, deisotoping);
+      rules.rank_bins = ion_evidence != nullptr;
+      rules.window_top = static_cast<Size>(peaks_window_top);
+      rules.keep_n = effective_keep_n;
+      Internal::PreparedPeaks peaks;
+      if (!Internal::preparePeaks(spectrum.data(), spectrum.size(), rules, peaks)) { return false; }
+      std::vector<Peak1D> storage;
+      spectrum.swap(storage);
+      if (query_spectra != nullptr)
+      {
+        // the peaks as measured stay where the reader put them, unless they do not fill that storage (see below)
+        MSSpectrum& query = (*query_spectra)[i];
+        copyPeakList_(spectrum, query, true, false);
+        for (Size k = 0; k < storage.size(); ++k) { storage[k].setIntensity(peaks.measured[k]); }
+        if (storage.capacity() == storage.size()) { query.swap(storage); }
+        else
+        {
+          query.reserve(storage.size());
+          query.insert(query.end(), storage.begin(), storage.end());
+        }
+      }
+      if (evidence_spectra != nullptr)
+      {
+        MSSpectrum& evidence = (*evidence_spectra)[i];
+        copyPeakList_(spectrum, evidence, false, false);
+        // in the storage of the reader, unless the query spectrum has it: freed here it is used by nobody while other files are
+        // read, which takes more memory than the places of the isotope peaks (two Astral files: 183 instead of 151 GB in all)
+        evidence.swap(storage);
+        writePeaks_(peaks, evidence);
+      }
+      if (ion_evidence != nullptr)
+      {
+        ion_evidence->mz_[i].assign(peaks.mz, peaks.mz + peaks.size);
+        ion_evidence->rank_bins_[i].assign(peaks.rank_bin, peaks.rank_bin + peaks.size);
+      }
+      spectrum.resize(peaks.scored_size);
+      for (Size k = 0; k < peaks.scored_size; ++k)
+      {
+        spectrum[k].setMZ(peaks.mz[peaks.scored[k]]);
+        spectrum[k].setIntensity(peaks.intensity[peaks.scored[k]]);
+      }
+      if (charges != nullptr && std::any_of(peaks.charge, peaks.charge + peaks.size, [](const std::uint8_t z) { return z > 1; }))
+      {
+        if (!charges->deisotoped.empty()) { charges->deisotoped[i].assign(peaks.charge, peaks.charge + peaks.size); }
+        std::vector<std::uint8_t>& searched_charges = charges->searched[i];
+        searched_charges.resize(peaks.scored_size);
+        for (Size k = 0; k < peaks.scored_size; ++k)
+        {
+          Size at = peaks.scored[k];
+          while (at > 0 && peaks.mz[at - 1] == peaks.mz[at]) { --at; } // (peaks of equal m/z: the charge of the first, as below)
+          searched_charges[k] = peaks.charge[at];
+        }
+      }
+      return true;
+    };
+
     // An exception on a worker thread must not leave the parallel region, which would terminate the process: the
     // first one is rethrown after the loop.
     std::exception_ptr preprocessing_error;
@@ -549,13 +669,14 @@ namespace OpenMS
 #pragma omp parallel for schedule(static) default(none) shared(exp, evidence_spectra, query_spectra, charges, do_deisotope, fragment_mass_tolerance, \
                                                 fragment_mass_tolerance_unit_ppm, full_window_quota, peaks_window_top, \
                                                 deisotoping, ion_evidence, ion_evidence_scored_peaks, \
-                                                threshold_mower_filters, normalizers, nlargest_filters, searched, \
+                                                threshold_mower_filters, normalizers, nlargest_filters, searched, on_arrays, prepare_on_arrays, \
                                                 preprocessing_error, preprocessing_failed)
     for (SignedSize exp_index = 0; exp_index < (SignedSize)exp.size(); ++exp_index)
     {
       if (preprocessing_failed.load(std::memory_order_relaxed)) continue;
       try
       {
+      if (on_arrays && (!searched || searched(exp[exp_index])) && prepare_on_arrays(exp_index)) { continue; }
 #ifdef _OPENMP
       const Size thread = static_cast<Size>(omp_get_thread_num());
 #else

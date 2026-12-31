@@ -375,6 +375,16 @@ namespace OpenMS
     return prefer_centroids_;
   }
 
+  void PeakFileOptions::setUpdateRanges(bool update)
+  {
+    update_ranges_ = update;
+  }
+
+  bool PeakFileOptions::getUpdateRanges() const
+  {
+    return update_ranges_;
+  }
+
   void PeakFileOptions::setReadPeaksIf(std::function<bool(const MSSpectrum&)> condition)
   {
     read_peaks_if_ = std::move(condition);
