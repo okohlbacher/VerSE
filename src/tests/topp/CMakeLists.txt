@@ -6817,6 +6817,29 @@ add_test("TOPP_VerSE_3_qpx_merged_identity" ${TOPP_BIN_PATH}/ParquetDiff
   -min_rows 3)
 set_tests_properties("TOPP_VerSE_3_qpx_merged_identity" PROPERTIES DEPENDS "TOPP_VerSE_3_qpx")
 
+# Queue three per-run QPX writes on two workers. Check the first (joined before
+# queuing the last) and both writes still pending at finalization for valid PSM tables.
+set(_qpx_threaded "${TESTS_TEMP_DIR}/VerSE_3_threaded")
+add_test(NAME TOPP_VerSE_3_threaded_clean COMMAND ${CMAKE_COMMAND} -E rm -rf "${_qpx_threaded}")
+set(_qpx_inputs)
+set(_qpx_setup)
+foreach(_part first second third)
+  list(APPEND _qpx_inputs "${_qpx_threaded}/${_part}/SimpleSearchEngine_1_${_part}.mzML")
+  list(APPEND _qpx_setup "TOPP_VerSE_3_threaded_input_${_part}")
+  add_test(NAME "TOPP_VerSE_3_threaded_input_${_part}" COMMAND ${CMAKE_COMMAND} -E copy
+    ${DATA_DIR_TOPP}/SimpleSearchEngine_1.mzML "${_qpx_threaded}/${_part}/SimpleSearchEngine_1_${_part}.mzML")
+  set_tests_properties("TOPP_VerSE_3_threaded_input_${_part}" PROPERTIES DEPENDS TOPP_VerSE_3_threaded_clean)
+endforeach()
+add_test("TOPP_VerSE_3_threaded" ${TOPP_BIN_PATH}/VerSE -test -threads 4 -Search:rescore false
+  -ini ${DATA_DIR_TOPP}/VerSE_1.ini -in ${_qpx_inputs}
+  -out_qpx "${_qpx_threaded}/qpx" -database ${DATA_DIR_TOPP}/SimpleSearchEngine_1.fasta)
+set_tests_properties(TOPP_VerSE_3_threaded PROPERTIES DEPENDS "${_qpx_setup}")
+foreach(_part first second third)
+  add_test("TOPP_VerSE_3_threaded_${_part}" ${TOPP_BIN_PATH}/ParquetDiff
+    -in1 "${_qpx_threaded}/qpx/runs/SimpleSearchEngine_1_${_part}.psm.parquet" -schema psm -min_rows 3)
+  set_tests_properties("TOPP_VerSE_3_threaded_${_part}" PROPERTIES DEPENDS TOPP_VerSE_3_threaded)
+endforeach()
+
 # Inputs named like the aggregate files (quantms, openms): their files are in runs/, the run's next to it.
 add_test(NAME "TOPP_VerSE_3_names_clean" COMMAND ${CMAKE_COMMAND} -E rm -rf ${TESTS_TEMP_DIR}/VerSE_3_names)
 foreach(_part quantms openms)

@@ -366,6 +366,8 @@ namespace OpenMS::Internal::GPU
 
   bool FragmentCounter::countsOn(int) { return true; }
 
+  size_t FragmentCounter::speed(int) { return 0; }
+
   size_t FragmentCounter::freeMemory(const int device, size_t*)
   {
     id<MTLDevice> d = metalDevice();

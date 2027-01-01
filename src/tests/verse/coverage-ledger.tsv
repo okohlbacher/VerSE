@@ -21,7 +21,10 @@ src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	copyIn [block]	1	K-HOS
 src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	GPU::MetalDriver::destroyContext	1	other platform	Metal has no contexts
 src/openms/source/ANALYSIS/ID/GPU/FragmentCounterMetal.mm	describe	1	driver	the text of an error that only the Metal driver reports
 src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::buildImpl_::PackedBinWriter::emplace_back	1	U-DIGEST-11	
-src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::buildImpl_::[lambda]	1	U-INDEX-04	
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::buildImpl_::[lambda]	3	U-INDEX-04 K-INDEX-13	fallback sort and two callbacks for concurrent peptide upload during a GPU build
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	PeptidesMade::await	1	K-INDEX-13	device waits for the next chunk of host peptides
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	PeptidesMade::await::[lambda]	1	K-INDEX-13	condition variable predicate for that upload
+src/openms/source/ANALYSIS/ID/FragmentIndex.cpp	FragmentIndex::gpusNeeded_	1	trivial	CPU-only stub returns an empty function, called only in GPU builds
 src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h	FragmentIndex::Flag_::Flag_	1	trivial	copies a flag
 src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h	FragmentIndex::Flag_::operator=	1	trivial	copies a flag
 src/openms/include/OpenMS/ANALYSIS/ID/FragmentIndex.h	FragmentIndex::GPUMemoryTaken::GPUMemoryTaken	1	R-GPU-01	this and the lines below: only with a device

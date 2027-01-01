@@ -1534,7 +1534,8 @@ namespace OpenMS
                                   effective_fragment_tol, fragment_mass_tolerance_unit_ppm,
                                   open_search_mode, annotated_hits, pool_stats,
                                   "Scoring peptide models against spectra...", query_ptr, in_parts || parts_beside ? &db : nullptr,
-                                  in_parts ? in_parts->offset : p * ctx.part_size, nullptr, &tolerances);
+                                  in_parts ? in_parts->offset : p * ctx.part_size, nullptr, &tolerances,
+                                  in_parts ? std::optional<bool>(true) : std::nullopt);
       }
     }
     // No file searches after this one, or next to it (index_kept_; else before_index_release_ waits for those and gives it up): a host
@@ -2381,7 +2382,8 @@ namespace OpenMS
         // (not after such a search had to start again)
         const bool beside = !routed && !parts_by_free_memory && FragmentIndex::numSearchGPUs() >= static_cast<int>(parts->parts()) && param_.getValue("gpu") != "off"
                             && without_gpu_.empty() && !isOpenSearchMode_() && !chimeric_enabled_ && !(calibration_enabled_ && calibratesOnSample_(parts->parts()));
-        if ((several_files || beside) && !lowMemory_())
+        const bool by_mass_possible = !routed && !isOpenSearchMode_() && param_.getValue("gpu") != "off";
+        if ((several_files || beside || by_mass_possible) && !lowMemory_())
         {
           FragmentIndex index;
           index.shareGPUs(gpus_);
@@ -2402,6 +2404,34 @@ namespace OpenMS
             index_memory = part_memory * parts->parts();
             parts.reset();
             ctx_built = false; // (but for the database: prepare_context())
+          }
+          // Parts by peptide mass where the GPU holds one (with the residues of all proteins), the memory holds the peptide list of
+          // the whole database beside a few files, and the spectra are enough for the list to pay: it is made before the first part is
+          // searched, and saves the search of every spectrum against the parts without its mass (break-even about 800 bytes of spectra
+          // in memory per peptide and further part, for HLA peptides on an A30; twice that here)
+          else if (by_mass_possible && parts_on_gpu)
+          {
+            const VerSEResources::SearchSize whole = index.estimateSize(ctx.db, 0, ctx.db.size());
+            // (the ranges have equal summed mass, so the lightest one has the most peptides: up to about three times the mean)
+            const Size share = std::max<Size>(1, parts->parts() / 3);
+            const VerSEResources::SearchSize range {whole.peptides / share, whole.fragments / parts->parts(), whole.residues, 0.0,
+                                                    whole.repeats / share};
+            bool range_on_gpu = false;
+            index.partMemory(range, range_on_gpu);
+            const size_t available = VerSEResources::availableMemory(); // (0: unknown)
+            const size_t usable = available - VerSEResources::reserve(available);
+            const size_t spectra_reserve = VerSEResources::spectraBound(in_spectra_locations, 3);
+            // Allow 48 bytes per generated entry, and respect the single-index limit while forming the full list.
+            const size_t whole_limit = std::min<size_t>(std::numeric_limits<UInt32>::max(),
+                                                       (usable - std::min(usable, spectra_reserve)) / DatabaseParts_::MASS_PEPTIDE_BUILD_BYTES);
+            const double spectra = double(VerSEResources::spectraBound(in_spectra_locations, in_spectra_locations.size()));
+            if (range_on_gpu && whole.peptides >= parts->parts() && whole.peptides <= whole_limit
+                && whole.repeats <= whole_limit - whole.peptides
+                && spectra * double(parts->parts() - 1) > 1600.0 * double(whole.peptides))
+            {
+              parts->divideByMass(whole_limit, range.peptides + range.repeats);
+              index_memory += DatabaseParts_::MASS_PEPTIDE_BUILD_BYTES * (whole.peptides + whole.repeats);
+            }
           }
         }
       }
@@ -3236,7 +3266,10 @@ namespace OpenMS
         {
           // (before the first file has them: as many as it may get)
           const int gpus = hand_over ? ctx.fragment_index.openSearchGPUs() : FragmentIndex::numSearchGPUs();
-          most_in_flight = std::min<Size>(most_in_flight, 2 + std::max(1, gpus));
+          // A fast multi-GPU search can exhaust its queue while the oldest file is still
+          // being rescored. Allow one more file per GPU on large hosts, within the existing
+          // memory and thread limits. The number of simultaneous reads is unchanged.
+          most_in_flight = VerSEResources::openFilesInFlight(most_in_flight, gpus, threads_started);
         }
         while (!in_flight.empty() && in_flight.size() >= most_in_flight) { finish_oldest(); }
         // The results of all files stay in memory: where less is left than the reserve of the start and what this file takes, fewer
@@ -3371,11 +3404,7 @@ namespace OpenMS
               // no GPU: the CPU scores the spectra of one file after the other, with all threads
               if (scored_before.valid()) { scored_before.wait(); }
               setThreadsOfHelper(search_threads);
-              if (Processor::ofThread() != Processor::ALL) // (they are more than one processor has)
-              {
-#pragma omp parallel
-                Processor::stay(Processor::ALL);
-              }
+              Processor::releaseTeam();
             };
           }
           job->algo->batch_counted_ = file_counted(i);

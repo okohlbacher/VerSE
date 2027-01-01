@@ -398,8 +398,8 @@ namespace OpenMS
     /// is false), which saves their memory
     void buildPart(std::span<const FASTAFile::FASTAEntry> db);
     /// The peptides of buildPart(@p db) alone (not in peptide-mass mode), for buildAgain() of another index whose device searches
-    /// meanwhile: this one asks for no device
-    KeptPeptides partPeptides(std::span<const FASTAFile::FASTAEntry> db);
+    /// meanwhile: this one asks for no device. An enumeration exceeding @p max_peptides declines and returns no peptides.
+    KeptPeptides partPeptides(std::span<const FASTAFile::FASTAEntry> db, size_t max_peptides = std::numeric_limits<size_t>::max());
     /// The index that build(@p db) gives, from the peptides @p kept of an earlier one of the same proteins and parameters (only
     /// ions:electron_ions may differ), which are neither generated nor sorted again. The occurrences that peptide:deduplicate
     /// removed are not known: hasProteinOccurrences() is false.
@@ -736,11 +736,18 @@ namespace OpenMS
      * @param[in]  tolerances          Those of this query (nullptr: getTolerances()); not used in an open search
      * @param[in,out] shared           If set (without fragments only): the cores search spectra of the query as well. The
      *                                 caller searches the spectra that are neither done nor CORES after the query.
+     * @param[out] empty_on_host       If set: handled spectra whose empty precursor ranges required no device submission
      * @return Number of spectra handled
      * @exception Exception::InvalidParameter if parameter gpu is 'always' and no GPU device has the free memory for the
      *            index of an open search, or the peptides of a search without fragments cannot be put on one
      * @exception GPUMemoryTaken after replanIfGPULost(), if every device was given up and the host does not hold the index
      */
+    Size querySpectraOnGPU(const MSExperiment& spectra, std::span<const FASTAFile::FASTAEntry> fasta_entries,
+                           const std::vector<char>& with_electron_ions, std::vector<SpectrumMatchesTopN>& sms, std::vector<char>& done,
+                           const std::function<void(Size, Size)>& batch_done, CandidateScoring* scoring,
+                           const Tolerances* tolerances, Shared* shared, Size* empty_on_host);
+
+    /// Same query without the optional host-only count. Preserve the existing exported entry point.
     Size querySpectraOnGPU(const MSExperiment& spectra, std::span<const FASTAFile::FASTAEntry> fasta_entries,
                            const std::vector<char>& with_electron_ions, std::vector<SpectrumMatchesTopN>& sms, std::vector<char>& done,
                            const std::function<void(Size, Size)>& batch_done = {}, CandidateScoring* scoring = nullptr,
@@ -790,8 +797,8 @@ namespace OpenMS
     static void releaseGPUs();
 
     /// Starts the GPU driver on a thread of its own, for a search that will ask for the devices (nothing without a GPU backend)
-    /// Not with several of them unless it @p needs_all: a closed search in one index asks later, only for those it needs
-    static void startGPUDriver(bool needs_all);
+    /// Open searches limit claims per search and preserve the process's device visibility.
+    static void startGPUDriver(bool open_search);
 
     /// The GPU devices for one search, which its indexes use together (shareGPUs()): chosen once, with their contexts kept to its end.
     /// nullptr without a backend. @p only: of these devices (none given: of all)
@@ -1016,12 +1023,13 @@ protected:
     using DigestBatch = std::vector<std::vector<std::pair<size_t, size_t>>>;
     /// @p unsorted: if given, the peptides may be left in buckets of ascending mass that are not sorted: receives where each starts, and the end
     /// (empty: the peptides are sorted)
-    void enumerate_(std::span<const FASTAFile::FASTAEntry> fasta_entries, Size first, Size last, const DigestBatch* owners, std::vector<size_t>* unsorted = nullptr);
+    void enumerate_(std::span<const FASTAFile::FASTAEntry> fasta_entries, Size first, Size last, const DigestBatch* owners, std::vector<size_t>* unsorted = nullptr,
+                    size_t max_peptides = std::numeric_limits<size_t>::max());
     void sortGenerated_();
     enum class BuildOf_ { DATABASE, PART, PART_PEPTIDES }; ///< build(), buildPart(), partPeptides()
     void buildImpl_(std::span<const FASTAFile::FASTAEntry> db, const std::function<const MSExperiment*(Size)>& spectra,
                     const MassBins* bins, Size bin, const Tolerances* reach = nullptr, KeptPeptides* kept = nullptr,
-                    BuildOf_ of = BuildOf_::DATABASE);
+                    BuildOf_ of = BuildOf_::DATABASE, size_t max_peptides = std::numeric_limits<size_t>::max());
 
     /**@brief Peptide-mass mode peptide enumeration: emit the mother peptides.
      *
@@ -1761,7 +1769,7 @@ private:
     Size querySpectraWithoutFragmentsOnGPU_(const MSExperiment& spectra, const std::vector<char>& with_electron_ions,
                                             std::vector<SpectrumMatchesTopN>& sms, std::vector<char>& done,
                                             const std::function<void(Size, Size)>& batch_done,
-                                            CandidateScoring* scoring, const Tolerances& tolerances, Shared* shared);
+                                            CandidateScoring* scoring, const Tolerances& tolerances, Shared* shared, Size* empty_on_host);
 
     bool without_fragments_{false}; ///< isWithoutFragments()
 
@@ -1830,6 +1838,9 @@ private:
       std::string index_fault;    ///< IndexRequest::fault
       bool index_streamed = false; ///< IndexRequest::streamed
       Size open_buffer_fault = 0; ///< n > 0: command buffer n of the first attempt of every batch of an open search fails (Metal)
+      Size open_upload_fault = 0; ///< n > 0: both attempts of batch n of a CUDA open search fail after uploading
+      size_t open_key_limit = 0; ///< n > 0: at most n GPU candidate keys per batch (CUDA sliced open search)
+      Size open_drain_fault = 0; ///< 1: fail confirmation before retry; 2: fail confirmation before releasing the slot (CUDA, with open_upload_fault)
       size_t total_memory = std::numeric_limits<size_t>::max();  ///< the total memory of the largest device that databaseParts() is told (max: the device's)
       Size card_cores = 0;        ///< n > 0: databaseParts() asks the devices for a search of any size with 'gpu' 'auto', and coresPay() takes them for cards with memory of their own (Metal) beside n physical cores
       size_t free_peptides = std::numeric_limits<size_t>::max(); ///< the device has free memory for a search of at most this many peptides, without residues (as if other processes held the rest)

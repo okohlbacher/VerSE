@@ -28,6 +28,7 @@
 #include <limits>
 #include <map>
 #include <memory>      // std::shared_ptr (released_hits_)
+#include <optional>
 #include <span>
 #include <string>      // std::string (renderRunSummaryJson return / manifest)
 #include <string_view>
@@ -1754,6 +1755,8 @@ class OPENMS_DLLAPI VerSEAlgorithm :
      *                  the last visit of each scan individually. Each scan occurs at most once per call.
      * @param[in] offset Zero-based index of the first protein of @p db in @p full_db.
      * @param[in] tolerances Those of the candidate retrieval (null: those of the parameters of @p fi).
+     * @param[in] last_visit For parts in another order, or ranges of peptide mass (@p db is @p full_db, @p offset 0): whether this is
+     *                       the last one of the spectra, which triggers scoring (not given: as the slice tells).
      */
     void scoreSpectraAgainstIndex_(
         const PeakMap& spectra,
@@ -1769,7 +1772,8 @@ class OPENMS_DLLAPI VerSEAlgorithm :
         const PeakMap* query_spectra = nullptr,
         const std::vector<FASTAFile::FASTAEntry>* full_db = nullptr,
         Size offset = 0, const ScanRoute_* route = nullptr,
-        const FragmentIndex::Tolerances* tolerances = nullptr) const;
+        const FragmentIndex::Tolerances* tolerances = nullptr,
+        std::optional<bool> last_visit = std::nullopt) const;
 
     /// How the device scores the candidates as scoreSpectraAgainstIndex_() does with these arguments; nullptr: it cannot
     std::shared_ptr<const Internal::GPU::ScoreModel> deviceScoreModel_(const SpectrumGenerators_& generators, double effective_fragment_tol,

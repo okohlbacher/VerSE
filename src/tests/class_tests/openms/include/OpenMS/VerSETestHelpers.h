@@ -205,21 +205,30 @@ namespace OpenMS::VerSETest
     DeviceLog(const DeviceLog&) = delete;
     DeviceLog& operator=(const DeviceLog&) = delete;
 
-    /// "none", "all", or the first line that is not N of N
+    /// "none", "all" (including spectra resolved without counting), or the first line reporting partial coverage
     std::string onDevice() const
     {
       const std::string text = log_.str(), message = "[VerSE] Candidates of ";
       size_t at = text.find(message);
-      if (at == std::string::npos) { return "none"; }
+      bool submitted = false;
+      std::string partial;
       for (; at != std::string::npos; at = text.find(message, at + 1))
       {
-        std::istringstream line(text.substr(at + message.size(), 80));
-        Size spectra = 0, all = 0;
+        const std::string report = text.substr(at, text.find('\n', at) - at);
+        std::istringstream line(report.substr(message.size()));
+        Size spectra = 0, all = 0, empty = 0;
         std::string of;
         line >> spectra >> of >> all;
-        if (spectra == 0 || spectra != all) { return text.substr(at, text.find('\n', at) - at); }
+        const std::string empty_marker = ", empty precursor ranges on host: ";
+        if (const auto pos = report.find(empty_marker); pos != std::string::npos)
+        {
+          std::istringstream(report.substr(pos + empty_marker.size())) >> empty;
+        }
+        submitted |= spectra > 0;
+        if (spectra + empty != all && partial.empty()) { partial = report; }
       }
-      return "all";
+      if (!submitted) return "none";
+      return partial.empty() ? "all" : partial;
     }
 
   private:

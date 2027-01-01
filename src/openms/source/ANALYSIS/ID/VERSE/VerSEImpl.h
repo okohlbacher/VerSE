@@ -11,7 +11,7 @@
 
 #pragma once
 
-#include "OmpRootThread.h"
+#include "VerSEParts.h"
 #include "SpectrumGenerators.h"
 #include <OpenMS/ANALYSIS/ID/VERSE/VerSEAlgorithm.h>
 
@@ -77,142 +77,6 @@ namespace OpenMS
 #endif
   };
 
-  /// A spectrum file of a search in parts of the database, from its preparation to its search against the last part
-  struct VerSEAlgorithm::FileInParts_
-  {
-    PeakMap spectra, query_spectra, evidence_spectra;
-    FragmentIonLikelihoodModel::PeakLists ion_evidence;
-    std::string ion_evidence_file; ///< that holds ion_evidence meanwhile (empty: ion_evidence does)
-    bool evidence_to_come = false; ///< evidence_spectra and ion_evidence (of all peaks) are made of query_spectra after the last part
-    PeakCharges_ peak_charges;
-    std::vector<std::vector<FragmentIndex::RankedPeptide>> calibration_candidates; ///< of the parts searched so far
-    CalibrationResult_ calibration; ///< (the spectra are corrected already)
-    bool electron_ions = false; ///< some spectra are scored with c and z+1 ions (ions:by_activation)
-    std::vector<std::vector<AnnotatedHit_>> hits;
-    std::vector<CandidatePoolStats_> pool_stats;
-    std::span<const FASTAFile::FASTAEntry> last_part; ///< still to search: the proteins of the index of the context (empty: none)
-    Size offset = 0; ///< of last_part in the database
-    Size without_lists = 0; ///< the searched spectra, until the first part is searched
-  };
-
-  /**
-    @brief The search of spectrum files against a database in parts (database:chunk_size), one index at a time
-
-    The index of a part (or of a mass bin: database:partition_strategy) is built once and searched with all files before the next one is
-    built. This is done here for all parts but the last one, whose index is left in the context: search(spectra, ctx, ...) goes on from
-    there with each file (in_parts_), so that the last part, the post-processing and the rescoring are those of a search without parts.
-  */
-  class VerSEAlgorithm::DatabaseParts_
-  {
-  public:
-    /// @p ctx: with the database and its decoy marker; @p stats: gets the numbers of the indices; @p files: their names; @p threads: of
-    /// the search (this thread may have fewer now: BackgroundSpectra)
-    DatabaseParts_(const VerSEAlgorithm& algo, SearchContext& ctx, SharedSearchStats& stats, std::vector<std::string> files, int threads, std::string reason = "database:chunk_size");
-    ~DatabaseParts_() { if (maker_.joinable()) { maker_.join(); } }
-
-    /// Prepares the files from @p first on and searches them, but for the last part (the files before: done with the index). Returns the
-    /// end of these files: the first one that @p another(i), asked before each further file i is read, did not take (or that of all files).
-    /// @p read(i): the spectra of file i, asked for in the order of the files. @p at_a_time > 1: up to that many files at a time, on helper
-    /// threads, the first ones next to the build of the first index; 1: one file after the other on this thread
-    Size search(Size first, const std::function<PeakMap(Size)>& read, const std::function<bool(Size)>& another, Size at_a_time);
-
-    /// From now on, the peptides of the parts are kept for the next build of their indices where they leave @p reserve bytes of memory,
-    /// and @p for_files more if further files come, and given up once less is left. To be called before the second index is built
-    void keepPeptides(const size_t reserve, const size_t for_files)
-    {
-      kept_.resize(parts_);
-      reserve_ = reserve;
-      reserve_for_files_ = for_files;
-    }
-
-    /// From now on, the files wait for the other parts without their evidence spectra, which are made of the query spectra after the last
-    /// part: this saves a third of the memory of a file, but takes longer. Returns whether they do: not if the calibration corrects the m/z of
-    /// the query spectra
-    bool makeEvidenceLater()
-    {
-      return evidence_later_ = partition_ == "protein" && algo_.query_raw_spectrum_ && !(algo_.calibration_enabled_ && algo_.calibration_recalibrate_ != "none");
-    }
-
-    /// Whether every file is searched against the parts twice, first for its calibration
-    bool calibratesOnParts() const;
-
-    Size parts() const { return parts_; }
-
-    /// Whether the memory holds an index now (it is built next to the first files)
-    bool indexed() const { return indexed_; }
-
-    /// The memory of the candidate lists that the prepared files do not have yet, because no part was searched with them (at most: full lists)
-    size_t listsToCome() const;
-
-    /// File @p i after search(), handed over
-    std::shared_ptr<FileInParts_> take(const Size i) { return std::move(files_[i]); }
-
-  private:
-    void prepare_(const VerSEAlgorithm& algo, Size i, PeakMap&& spectra);
-    /// Whether file @p i belongs to these files, with its @p spectra; if not (the memory, or it cannot be read), they end with the one before
-    bool takes_(Size i, PeakMap& spectra);
-    /// Builds the index of ctx_ with @p build, timed; the first one, but for a @p sample for the calibration, gives the plan line
-    void index_(const std::function<void(FragmentIndex&)>& build, bool sample = false);
-    /// The proteins of part @p part, in the database of ctx_
-    std::span<const FASTAFile::FASTAEntry> proteins_(const Size part) const
-    {
-      const Size size = algo_.database_chunk_size_, offset = part * size;
-      return std::span<const FASTAFile::FASTAEntry>(ctx_.db).subspan(offset, std::min(size, ctx_.db.size() - offset));
-    }
-    /// Indexes part @p part with index_(), unless the files before have left it there. Where a device searches the parts, the peptides
-    /// of part @p next (none: parts_) are made next to its set-up for this one and its search
-    void indexPart_(Size part, Size next);
-    /// Makes the peptides of part @p part on a thread of its own, unless they are there or the memory does not hold them: those of
-    /// the part before take @p bytes
-    void makePeptides_(Size part, size_t bytes);
-    /// Before the next index is built: takes the peptides out of the index of ctx_, that of a part, if they are to be kept.
-    /// @p next_kept: the next index takes its peptides from the kept ones
-    void keepPart_(bool next_kept);
-    /// Adds the index of ctx_ to stats_
-    void count_();
-    /// Calls @p index, which builds the index, and @p work(search, i) for each file i, which searches the file against it with that instance
-    void pass_(const std::function<void()>& index, const std::function<void(const VerSEAlgorithm&, Size)>& work);
-    /// Calls @p work for the @p files, several at a time; in the first pass, once they are read and prepared
-    void eachFile_(const std::vector<Size>& files, const std::function<void(const VerSEAlgorithm&, Size)>& work);
-    /// Calibration pass of file @p i with the index of ctx_, that of the proteins @p db: a sample, or @p part of the database
-    void calibrate_(const VerSEAlgorithm& algo, Size i, std::span<const FASTAFile::FASTAEntry> db, const CalibrationPart_* part = nullptr);
-    /// Searches file @p i against the index of ctx_, that of part (or bin) @p part: proteins @p db, from @p offset on in the database
-    void score_(const VerSEAlgorithm& algo, Size i, Size part, std::span<const FASTAFile::FASTAEntry> db, Size offset,
-                const ScanRoute_* route = nullptr);
-    /// database:partition_strategy other than protein: all mass bins, one after the other
-    void searchBins_();
-
-    const VerSEAlgorithm& algo_;
-    SearchContext& ctx_;
-    SharedSearchStats& stats_;
-    const std::vector<std::string> names_;
-    const std::string partition_;
-    const Size parts_; ///< (of the proteins)
-    const int threads_;
-    bool beside_ = false; ///< several files at a time
-    Size at_a_time_ = 1;
-    bool evidence_later_ = false; ///< makeEvidenceLater()
-    std::function<PeakMap(Size)> read_;
-    std::function<bool(Size)> another_;
-    std::string reason_; ///< of the parts, for the plan line; empty once it is logged
-    std::vector<std::shared_ptr<FileInParts_>> files_; ///< those of the group, from first_ up to end_
-    Size first_ = 0, end_ = 0;
-    std::atomic<bool> indexed_{false}; ///< indexed()
-    std::atomic<Size> without_lists_{0}; ///< listsToCome(): the spectra of these files
-    std::shared_future<void> index_ready_; ///< the end of the build of the index
-    std::optional<std::pair<Size, bool>> part_indexed_; ///< the part whose index ctx_ holds, and whether with c and z+1 ions (none: another index)
-    std::vector<FragmentIndex::KeptPeptides> kept_; ///< the peptides of each part for its next index (empty: none are kept)
-    size_t reserve_ = 0, reserve_for_files_ = 0; ///< keepPeptides()
-    Internal::VerSEAlgorithmHelpers::OmpRootThread maker_; ///< of made_ (makePeptides_())
-    std::future<FragmentIndex::KeptPeptides> made_; ///< the peptides of part made_part_, for its next index (not valid: none)
-    Size made_part_ = 0;
-    bool reading_ = false; ///< files are read and prepared next to the build of the index (pass_())
-    std::optional<std::pair<Size, size_t>> after_reading_; ///< the arguments of makePeptides_() for the end of that
-    bool again_ = true;      ///< the part whose index ctx_ holds is indexed again
-    bool more_files_ = true; ///< further files come after this group (before its first pass has ended: perhaps)
-    std::unique_ptr<TempDir> temporary_; ///< (mass bins)
-  };
-
   namespace Internal
   {
     /// The registry guard of the multi-file search (defined in MetaInfoRegistry.cpp): while on, the meta value
@@ -250,30 +114,6 @@ inline int parallelLevel()
   #endif
 }
 #endif
-
-    // The large parallel loops (preprocessing, scoring) that the searches of this process run at the moment: with several
-    // files in flight, each with all threads oversubscribed the CPUs, and the loops waited at their ends for threads that
-    // did not run. Counted while an object lives.
-    struct ActiveLoop
-    {
-      static inline std::atomic<int> count{0};
-      ActiveLoop() { ++count; }
-      ActiveLoop(const ActiveLoop&) = delete;
-      ActiveLoop& operator=(const ActiveLoop&) = delete;
-      ~ActiveLoop() { --count; }
-
-      /// The team of a loop (that counts itself) in a search with @p threads threads: its share, at least a third
-      static int team(const int threads) { return std::max({1, threads / std::max(1, count.load()), (threads + 2) / 3}); }
-
-      /// The threads of a loop (that counts itself) if all of them share @p threads: one more in turn, so that the
-      /// remainder of the division works as well (8 loops of 64 threads with 21 each had 7 threads each: 56)
-      static int share(const int threads)
-      {
-        static std::atomic<unsigned> turn {0};
-        const int loops = std::max(1, count.load());
-        return (threads + static_cast<int>(turn++ % loops)) / loops;
-      }
-    };
 
     // Destroys the elements of a large container with the OpenMP threads, then the container itself. Destroying the
     // spectra, hits and identifications of a search one after the other is a serial step of 10 - 100 ms each at the
@@ -418,25 +258,6 @@ inline int parallelLevel()
     private:
       F f_;
     };
-
-    // A thread that runs a closed search on the GPU (FragmentIndex::querySpectraOnGPU()): the short loops of its batches have
-    // OpenMP threads of their own there (VerSEResources::feederThreads()), and the team of the calling thread keeps its size:
-    // libgomp ends the threads that a smaller team leaves out and starts them again, which made the calibration of a file
-    // nearly three times as long. What query throws is in error after join().
-    template <typename F>
-    OmpRootThread feederThread(F query, std::exception_ptr& error)
-    {
-      int threads = 1;
-#ifdef _OPENMP
-      threads = omp_get_max_threads();
-#endif
-      return OmpRootThread([query, threads, &error]()
-      {
-        setThreadsOfHelper(threads); // (as the calling thread; feederThreads() of them run)
-        try { query(); }
-        catch (...) { error = std::current_exception(); } // (it must not leave the thread)
-      }, VerSEResources::feederThreads(threads));
-    }
 
     // Background reads of spectra that lend OpenMP threads of this thread (BackgroundSpectra, below):
     // takeBackThreadsOfEndedRead() gives this thread its threads back if the read has ended (called between the phases

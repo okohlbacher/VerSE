@@ -120,7 +120,14 @@ namespace OpenMS
 
   void VerSEAlgorithm::DatabaseParts_::keepPart_(const bool next_kept)
   {
-    if (!part_indexed_ || kept_.empty() || !again_) { return; }
+    if (!part_indexed_ || kept_.empty()) { return; }
+    if (by_mass_) // (the ranges are the peptide list: never given up)
+    {
+      indexed_ = false;
+      kept_[part_indexed_->first] = ctx_.fragment_index.keepPeptides();
+      return;
+    }
+    if (!again_) { return; }
     const size_t bytes = next_kept ? 0 : ctx_.fragment_index.getPeptides().capacity() * sizeof(FragmentIndex::Peptide);
     const size_t memory = VerSEResources::availableMemory(); // (0: unknown)
     const size_t reserve = reserve_ + (more_files_ ? reserve_for_files_ : 0);
@@ -151,7 +158,8 @@ namespace OpenMS
     if (!sample && !reason_.empty()) // (the first one)
     {
       algo_.logPlan_(ctx_.fragment_index, "the database of " + StringUtils::toStr(ctx_.db.size()) + " proteins (incl. decoys) in "
-                     + (partition_ == "protein" ? StringUtils::toStr(parts_) + " parts of up to " + StringUtils::toStr(algo_.database_chunk_size_) : std::string("mass bins"))
+                     + (by_mass_ ? StringUtils::toStr(parts_) + " parts by peptide mass" :
+                        partition_ == "protein" ? StringUtils::toStr(parts_) + " parts of up to " + StringUtils::toStr(algo_.database_chunk_size_) : std::string("mass bins"))
                      + " for " + StringUtils::toStr(names_.size()) + " files (" + reason_ + "), the first one");
       reason_.clear();
     }
@@ -161,7 +169,7 @@ namespace OpenMS
 
   void VerSEAlgorithm::DatabaseParts_::makePeptides_(const Size part, const size_t bytes)
   {
-    if (part >= parts_ || made_.valid() || (!kept_.empty() && !kept_[part].peptides.empty())) { return; }
+    if (by_mass_ || part >= parts_ || made_.valid() || (!kept_.empty() && !kept_[part].peptides.empty())) { return; }
     // (the peptides of a small database are made in no time, but those of two parts at once would raise the peak memory)
     if (ctx_.db.size() < 1'000'000 && !FragmentIndex::gpuTestHooks_().small_auto) { return; }
     if (reading_) // the files need the threads, and the memory they take is not known: once all are prepared (eachFile_())
@@ -210,8 +218,11 @@ namespace OpenMS
         catch (...) {} // (made again below, which throws if it fails again)
         maker_.join();
       }
-      else if (!kept_.empty()) { peptides = std::exchange(kept_[part], {}); }
-      if (peptides.peptides.empty()) { index.buildPart(proteins_(part)); }
+      else
+      {
+        if (!kept_.empty()) { peptides = std::exchange(kept_[part], {}); }
+      }
+      if (!by_mass_ && peptides.peptides.empty()) { index.buildPart(proteins_(part)); }
       else
       {
         if (made) { makePeptides_(next, bytes(peptides.peptides)); } // (a device searched the part before)
@@ -220,6 +231,26 @@ namespace OpenMS
       if (index.isWithoutFragments()) { makePeptides_(next, bytes(index.getPeptides())); }
     });
     part_indexed_ = wanted;
+  }
+
+  bool VerSEAlgorithm::DatabaseParts_::makeRanges_()
+  {
+    FragmentIndex index;
+    index.setParameters(algo_.fragmentIndexParameters_(ctx_.electron_ions));
+    const size_t available = VerSEResources::availableMemory();
+    const size_t usable = available - VerSEResources::reserve(available);
+    const auto all = index.partPeptides(ctx_.db, std::min(mass_whole_limit_, usable / MASS_PEPTIDE_BUILD_BYTES));
+    const auto ends = peptideMassRangeEnds(all.peptides, parts_, mass_range_limit_);
+    if (ends.empty()) return false;
+
+    std::vector<FragmentIndex::KeptPeptides> ranges(parts_);
+    for (Size part = 0, begin = 0; part < parts_; ++part)
+    {
+      ranges[part].peptides.assign(all.peptides.begin() + begin, all.peptides.begin() + ends[part]);
+      begin = ends[part];
+    }
+    kept_ = std::move(ranges);
+    return true;
   }
 
   void VerSEAlgorithm::DatabaseParts_::count_()
@@ -378,7 +409,8 @@ namespace OpenMS
                                    file.calibration.success ? file.calibration.fragment_tolerance : algo.fragment_mass_tolerance_,
                                    algo.fragment_mass_tolerance_unit_ == "ppm", algo.isOpenSearchMode_(), file.hits, file.pool_stats,
                                    "  file " + StringUtils::toStr(i + 1) + " part " + StringUtils::toStr(part + 1),
-                                   algo.query_raw_spectrum_ ? &file.query_spectra : nullptr, &ctx_.db, offset, route, &tolerances);
+                                   algo.query_raw_spectrum_ ? &file.query_spectra : nullptr, &ctx_.db, offset, route, &tolerances,
+                                   route ? std::nullopt : std::optional<bool>(false));
     without_lists_ -= std::exchange(file.without_lists, 0);
   }
 
@@ -430,6 +462,16 @@ namespace OpenMS
 
   Size VerSEAlgorithm::DatabaseParts_::search(const Size first, const std::function<PeakMap(Size)>& read, const std::function<bool(Size)>& another, const Size at_a_time)
   {
+    if (by_mass_ && !ranges_made_)
+    {
+      StopWatch watch;
+      watch.start();
+      try { ranges_made_ = by_mass_ = makeRanges_(); }
+      catch (const std::bad_alloc&) { by_mass_ = false; }
+      watch.stop();
+      stats_.seconds_index_build += watch.getClockTime();
+      if (!by_mass_) { OPENMS_LOG_INFO << "[VerSE] The peptide list does not fit the planned mass ranges. Searching protein parts." << std::endl; }
+    }
     first_ = first;
     end_ = files_.size();
     beside_ = at_a_time > 1 && partition_ == "protein";
@@ -471,20 +513,25 @@ namespace OpenMS
     // first one here, is still indexed for the files before
     const auto calibrate_part = [this](const VerSEAlgorithm& algo, const Size i, const Size part)
     {
-      const CalibrationPart_ p {ctx_.db, part * algo_.database_chunk_size_, part == 0, files_[i]->calibration_candidates};
+      const CalibrationPart_ p {ctx_.db, offsetOf_(part), part == 0, files_[i]->calibration_candidates};
       calibrate_(algo, i, proteins_(part), &p);
     };
     for (Size part = parts_ - 1; calibrate && part > 0; --part)
     {
       pass_([this, part]() { indexPart_(part, part - 1); }, [&](const VerSEAlgorithm& algo, const Size i) { calibrate_part(algo, i, part); });
     }
-    for (Size part = 0; part < parts_; ++part)
+    // Without calibration passes, a group that finds the last part indexed (the one before left it there) takes the parts from the
+    // end: one build less. The candidates of the parts are merged in any order (not so in peptide-mass mode;
+    // ranges of peptide mass are kept as they are, in their order)
+    const bool down = !calibrate && !by_mass_ && part_indexed_ && part_indexed_->first + 1 == parts_ && !ctx_.fragment_index.isPeptideMassMode();
+    for (Size k = 0; k < parts_; ++k)
     {
-      const Size offset = part * algo_.database_chunk_size_;
-      if (part > 0) { again_ = more_files_; } // (the part before: by the next files)
-      if (part + 1 < parts_)
+      const Size part = down ? parts_ - 1 - k : k;
+      const Size offset = offsetOf_(part);
+      if (k > 0) { again_ = more_files_; } // (the part before: by the next files)
+      if (k + 1 < parts_)
       {
-        pass_([this, part]() { indexPart_(part, part + 1); }, [&](const VerSEAlgorithm& algo, const Size i)
+        pass_([this, part, down]() { indexPart_(part, down ? part - 1 : part + 1); }, [&](const VerSEAlgorithm& algo, const Size i)
         {
           if (calibrate && part == 0)
           {
@@ -505,7 +552,7 @@ namespace OpenMS
       }
       count_();
     }
-    const auto kept = std::count_if(kept_.begin(), kept_.end(), [](const FragmentIndex::KeptPeptides& part) { return !part.peptides.empty(); });
+    const auto kept = by_mass_ ? 0 : std::count_if(kept_.begin(), kept_.end(), [](const FragmentIndex::KeptPeptides& part) { return !part.peptides.empty(); });
     if (kept > 0)
     {
       OPENMS_LOG_DEBUG << "[VerSE] After files " << first_ + 1 << " to " << end_ << ", the peptides of " << kept << " parts stay in memory for the next files." << std::endl;

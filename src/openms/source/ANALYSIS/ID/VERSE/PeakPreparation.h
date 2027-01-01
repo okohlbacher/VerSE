@@ -42,6 +42,9 @@ namespace OpenMS::Internal
     const UInt32* scored = nullptr;         ///< their places in the arrays above, in the order of the scored spectrum
   };
 
+  /// Explicit choices let tests compare the supported vector implementations on one CPU.
+  enum class PeakKernel { NATIVE, BASELINE, AVX2 };
+
   /**
     @brief The steps of VerSEAlgorithm::preprocessSpectra_() from the normalization to the last filter, for a usual spectrum
 
@@ -53,5 +56,6 @@ namespace OpenMS::Internal
             or an intensity that is not a number, infinite, negative, or, to be normalized, 0) or the rules or the compiler
             are not supported
   */
-  bool preparePeaks(const Peak1D* peaks, Size n, const PeakPreparationRules& rules, PreparedPeaks& result);
+  OPENMS_DLLAPI bool preparePeaks(const Peak1D* peaks, Size n, const PeakPreparationRules& rules, PreparedPeaks& result,
+                                  PeakKernel kernel = PeakKernel::NATIVE);
 }

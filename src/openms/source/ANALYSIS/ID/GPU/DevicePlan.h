@@ -58,28 +58,59 @@ namespace OpenMS::Internal::GPU
            + ". To use several, name them in the environment variable CUDA_VISIBLE_DEVICES (e.g. 0,1).";
   }
 
-  /// How many devices CUDA_VISIBLE_DEVICES = @p names has, if these are the numbers from 0 on, each once and in any order; else 0 (names of
+  /// The numbers of the devices that CUDA_VISIBLE_DEVICES = @p names has, if it is a list of different numbers; else empty (names of
   /// devices, or a list that CUDA reads only in part: it ends at the first number that no device has)
-  inline size_t devicesNamed(const std::string& names)
+  inline std::vector<size_t> devicesListed(const std::string& names)
   {
     std::vector<size_t> numbers;
     for (size_t begin = 0, end = 0; begin <= names.size(); begin = end + 1)
     {
       end = std::min(names.find(',', begin), names.size());
-      if (end == begin || end - begin > 4 || names.find_first_not_of("0123456789", begin) < end) return 0;
-      numbers.push_back(std::stoul(names.substr(begin, end - begin)));
+      if (end == begin || end - begin > 4 || names.find_first_not_of("0123456789", begin) < end) return {};
+      const size_t number = std::stoul(names.substr(begin, end - begin));
+      if (std::find(numbers.begin(), numbers.end(), number) != numbers.end()) return {};
+      numbers.push_back(number);
     }
-    std::sort(numbers.begin(), numbers.end());
-    for (size_t n = 0; n < numbers.size(); ++n) if (numbers[n] != n) return 0;
+    return numbers;
+  }
+
+  /// How many devices CUDA_VISIBLE_DEVICES = @p names has, if these are the numbers from 0 on, each once and in any order; else 0
+  inline size_t devicesNamed(const std::string& names)
+  {
+    const std::vector<size_t> numbers = devicesListed(names);
+    for (const size_t n : numbers) if (n >= numbers.size()) return 0;
     return numbers.size();
   }
 
+  /// NVML and CUDA ordinals can differ even on identical cards. Only a complete
+  /// list (validated by devicesListed) is independent of that permutation.
+  inline bool canNarrowVisibility(const std::vector<size_t>& listed, size_t devices, bool divided)
+  {
+    return !divided && devices != 0 && listed.size() == devices
+           && std::all_of(listed.begin(), listed.end(), [devices](size_t n) { return n < devices; });
+  }
+
+  /// FragmentCounter::speed() of an H200: 132 SMs at 1980 MHz
+  constexpr size_t H200_SPEED = 132 * 1980;
+
   /// How many of @p devices an open search of @p batches batches is worth. n devices take batches * b / n + n * s seconds, s to set one up (their
   /// contexts are made one after the other) and b for a batch: least at n = sqrt(batches * b / s), and s is about 40 b (measured on eight H200:
-  /// 860 batches took 28.8, 17.4, 13.4 and 14.5 s on 1, 2, 4 and 8 of them)
-  inline size_t openSearchDevices(size_t batches, size_t devices)
+  /// 860 batches took 28.8, 17.4, 13.4 and 14.5 s on 1, 2, 4 and 8 of them). A device of less @p speed (FragmentCounter::speed(); 0: not known)
+  /// takes longer for a batch, by the ratio to an H200.
+  inline size_t openSearchDevices(size_t batches, size_t devices, size_t speed = H200_SPEED)
   {
-    return std::clamp<size_t>(size_t(std::sqrt(batches / 40.0)), 1, std::max<size_t>(devices, 1));
+    const double per_device = 40.0 * double(speed == 0 ? H200_SPEED : speed) / double(H200_SPEED); // (batches)
+    return std::clamp<size_t>(size_t(std::sqrt(batches / per_device)), 1, std::max<size_t>(devices, 1));
+  }
+
+  /// The devices that an open search of @p files files claims before its spectra are known, of files of 90 batches each: one more than these
+  /// are worth, for larger files or one that fails, up to four. Four at least where the @p total memory of a device (0: not known) is not
+  /// that of a fast one, as the speed is known only with a context: each that starts takes 0.3 s, which a search of one or two files does not
+  /// get back.
+  inline size_t openSearchClaim(size_t files, size_t devices, size_t total)
+  {
+    const size_t worth = openSearchDevices(files * 90, devices);
+    return std::max(worth, total < (size_t(64) << 30) ? 4 : std::min<size_t>(worth + 1, 4));
   }
 
   /// Whether the 16 bits of the device hold the match counts of a spectrum with @p overlap windows over one m/z, for peptides
@@ -92,6 +123,12 @@ namespace OpenMS::Internal::GPU
   /// Whether a batch with @p spectra spectra and @p queries queries ends before a spectrum with @p more
   inline bool batchEnds(size_t spectra, size_t queries, size_t more) { return spectra > 0 && queries + more > PeptideCounter::MAX_QUERIES; }
 
+  /// Prefer a less occupied open-search GPU, using the number of assigned batches only to break ties.
+  inline bool preferOpenSlot(double load, double best_load, size_t batches, size_t best_batches)
+  {
+    return load < best_load || (load < 1 && load == best_load && batches < best_batches);
+  }
+
   /// The plan of the CUDA backend
   struct CudaPlan
   {
@@ -102,9 +139,36 @@ namespace OpenMS::Internal::GPU
     static constexpr uint32_t PEPTIDE_BLOCK = 512;      ///< PeptideCounter: threads per block, one peptide at a time each
     static constexpr uint32_t PEPTIDE_JOB = PEPTIDE_BLOCK * 32; ///< peptides per block
     static constexpr uint32_t SLICE_BITS = 14;          ///< peptides per slice of the fragment index
+    static constexpr size_t OPEN_SEARCH_KEYS = (size_t(512) << 20) / sizeof(uint64_t); ///< per active open-search lane
     static constexpr uint32_t CHUNK_SLICES = 2048;      ///< the build streams the peptides in chunks of 0.5 GiB
     /// For the batches of a lane, what an index leaves, too (VerSEResources::GPU_INDEX_KEEP_FREE; measured: 0.6 GiB)
     static constexpr size_t PEPTIDE_RESERVE = size_t(2) << 30;
+
+    /// Bounds the candidate keys of an open-search batch, including a retry if any query can reach the last histogram bin.
+    struct OpenSearchKeys
+    {
+      size_t normal = 0, all = 0;
+      bool may_overflow = false;
+
+      void addQuery(size_t first, size_t last, size_t top_n)
+      {
+        if (first >= last) return;
+        const size_t slices = ((last - 1) >> SLICE_BITS) - (first >> SLICE_BITS) + 1;
+        normal += std::min(last - first, 2 * top_n * slices);
+        all += last - first;
+      }
+
+      bool addSpectrum(const OpenSearchKeys& spectrum, size_t limit)
+      {
+        const bool retry = may_overflow || spectrum.may_overflow;
+        const size_t used = retry ? all : normal, more = retry ? spectrum.all : spectrum.normal;
+        if (used > limit || more > limit - used) return false;
+        normal += spectrum.normal;
+        all += spectrum.all;
+        may_overflow = retry;
+        return true;
+      }
+    };
 
     /// FragmentCounter::countsOn(): whether @p optin bytes of shared memory per block are enough for the open search
     static bool openSearch(size_t optin)

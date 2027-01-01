@@ -82,12 +82,15 @@ namespace OpenMS::Internal::GPU
 
     /// For every query its @p top_n best candidates with at least @p min_count (>= 1) matches, by descending count, then
     /// ascending peptide: candidates[q * top_n ...], the slots that remain have count 0. Unit tests only: @p failing, from 1 on,
-    /// is a command buffer of the counting that fails (Metal).
+    /// injects a failure after submitting a CUDA upload or at the selected Metal command buffer.
     /// @p scoring (CUDA, after holdPeptides()): if it can be done, the candidates are scored as well, and what remains of them is there
     /// (Scoring::scored) instead of in @p candidates.
     struct Scoring;
     void count(const std::vector<Query>& queries, const std::vector<MzWindow>& windows, uint32_t top_n, uint32_t min_count,
                std::vector<Candidate>& candidates, size_t failing = 0, Scoring* scoring = nullptr);
+
+    /// CUDA only: false when completion could not be established. The device and its buffers must no longer be used.
+    bool waitForIdle() noexcept;
 
     /// The candidates of a batch as PeptideCounter::stageScoring() takes and gives them
     struct Scoring
@@ -116,6 +119,9 @@ namespace OpenMS::Internal::GPU
 
     /// Whether @p device has the shared memory per block that the open search needs (NVIDIA: not Turing and older; asks for no context)
     static bool countsOn(int device);
+
+    /// SMs times clock in MHz of @p device, which the time of a batch of the open search goes by (0: not known); asks for no context
+    static size_t speed(int device);
 
     /// The free memory in bytes of device @p device (0 if it fails); makes its context. CUDA: @p total receives its total memory
     static OPENMS_GPU_FOR_TESTS size_t freeMemory(int device, size_t* total = nullptr);
@@ -189,6 +195,7 @@ namespace OpenMS::Internal::GPU
     uint32_t top_n = 0;      ///< candidates per query the search asks for (CUDA: a counter that cannot select so many is not made)
     size_t most_fragments = SIZE_MAX; ///< at most so many fragments (CUDA: the records stay from the start if they fit beside them)
     size_t keep_free = 0;    ///< device memory the index leaves free (for the buffers of the batches)
+    size_t max_keys = UINT32_MAX; ///< CUDA: candidate buffer limit per batch, including retries
     /// The peptides are still being made, at most as many as the counter is given: made(n) waits until the first n are at their place and
     /// returns the number of all, or SIZE_MAX while that is not known (never with fewer than n). It throws if they are given up.
     /// Empty: all are there. (CUDA only)
@@ -324,6 +331,9 @@ namespace OpenMS::Internal::GPU
     /// a launched slot without finish() (an exception), before the next caller uploads into it, or before a failed batch is
     /// tried again. Clears the error such a batch left.
     void wait() noexcept;
+
+    /// CUDA only: false when completion could not be established. The device and its buffers must no longer be used.
+    bool waitForIdle() noexcept;
 
     /// Device memory for this many peptides and residues, with some left for the queries
     static OPENMS_GPU_FOR_TESTS size_t requiredMemory(size_t num_peptides, size_t num_residues);

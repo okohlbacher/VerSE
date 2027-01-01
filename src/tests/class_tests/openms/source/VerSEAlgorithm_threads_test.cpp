@@ -23,8 +23,10 @@
 #include <atomic>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -277,6 +279,9 @@ END_SECTION
 
 START_SECTION(([EXTRA] copies of an algorithm search and plan at the same time as on their own))
 {
+  using Internal::VerSEAlgorithmHelpers::Processor;
+  TEST_TRUE(Processor::count(1) >= 1)
+  TEST_EQUAL(Processor::count(std::numeric_limits<int>::max()), 1)
   // (one object does not: two of its searches write the parts it plans)
   const ScopedThreads threads(4);
   VerSEAlgorithm algo;
@@ -292,10 +297,24 @@ START_SECTION(([EXTRA] copies of an algorithm search and plan at the same time a
     for (int round = 0; round < 5; ++round) { found = text(copy.searchWithModificationAnalysis(Files{files[file]}, db, vector<std::string>{}, "", false).per_file[0]); }
   };
   std::string first, second, third;
-  OmpRootThread a([&]() { one(algo, 1, first); }), b([&]() { one(in_parts, 2, second); });
+  const auto launch = [&](const VerSEAlgorithm& original, const Size file, std::string& found, std::thread::id& id)
+  {
+    return OmpRootThread([&, file]() { id = std::this_thread::get_id(); one(original, file, found); }, 2);
+  };
+  std::thread::id a_id, b_id;
+  OmpRootThread a = launch(algo, 1, first, a_id), b = launch(in_parts, 2, second, b_id);
   one(algo, 3, third);
   a.join();
   b.join();
+  TEST_FALSE(a.joinable())
+  TEST_FALSE(b.joinable())
+#if defined(_OPENMP) && (defined(KMP_VERSION_MAJOR) || !defined(OPENMS_WINDOWSPLATFORM))
+  // Both workers have run the same OpenMP team size. An idle one can serve another search.
+  std::thread::id reused_id;
+  auto reused = launch(in_parts, 2, second, reused_id);
+  reused.join();
+  TEST_TRUE(reused_id == a_id || reused_id == b_id)
+#endif
   TEST_TRUE(first == alone[1])
   TEST_TRUE(second == alone[2])
   TEST_TRUE(third == alone[3])
