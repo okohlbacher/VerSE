@@ -19,6 +19,7 @@
 #include <OpenMS/VerSEFakeCards.h>
 #include <OpenMS/VerSETestHelpers.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -98,6 +99,27 @@ static string searchParts(DeviceClaim& claim, const bool several, const int part
 }
 
 START_TEST(VerSEResources, "$Id$")
+
+START_SECTION(([EXTRA] writer count changes at 48 threads and saturates at the configured maximum))
+{
+  for (const Size threads : {1, 47, 48, 63, 64, 127, 128, 256})
+  {
+    const int expected = std::clamp(static_cast<int>(threads / 16), 2, VerSEResources::MOST_WRITERS);
+    TEST_EQUAL(VerSEResources::writers(threads), expected)
+  }
+}
+END_SECTION
+
+START_SECTION((static Size openFilesInFlight(Size limit, int gpus, Size threads)))
+{
+  TEST_EQUAL(VerSEResources::openFilesInFlight(16, 0, 96), 3)
+  TEST_EQUAL(VerSEResources::openFilesInFlight(16, 3, 96), 5)
+  TEST_EQUAL(VerSEResources::openFilesInFlight(16, 4, 95), 6)
+  TEST_EQUAL(VerSEResources::openFilesInFlight(16, 4, 96), 10)
+  TEST_EQUAL(VerSEResources::openFilesInFlight(5, 4, 96), 5)
+  TEST_EQUAL(VerSEResources::openFilesInFlight(16, 8, 128), 14)
+}
+END_SECTION
 
 START_SECTION(([EXTRA] the constants of the platform are those of its row))
 {
@@ -401,6 +423,34 @@ START_SECTION(([EXTRA] devicesNamed(): only a list with every number from 0 on n
 }
 END_SECTION
 
+START_SECTION(([EXTRA] devicesListed(): the numbers of a list of different device numbers))
+{
+  using Internal::GPU::devicesListed;
+  TEST_EQUAL(devicesListed("5,2") == (std::vector<size_t>{5, 2}), true)
+  for (const char* const names : {"", "0,", "0,0", "0,-1", "GPU-5ebe9f43"})
+  {
+    TEST_EQUAL(devicesListed(names).size(), 0)
+  }
+}
+END_SECTION
+
+START_SECTION(([EXTRA] NVML must not replace a partial CUDA allocation with physical UUIDs))
+{
+  using Internal::GPU::canNarrowVisibility;
+  using Internal::GPU::devicesListed;
+  TEST_EQUAL(canNarrowVisibility(devicesListed("0,1"), 2, false), true)
+  TEST_EQUAL(canNarrowVisibility(devicesListed("1,0"), 2, false), true)
+  TEST_EQUAL(canNarrowVisibility(devicesListed("0,1"), 2, true), false)
+  TEST_EQUAL(canNarrowVisibility(devicesListed("0,1"), 8, false), false)
+  TEST_EQUAL(canNarrowVisibility(devicesListed("5,2"), 8, false), false)
+  TEST_EQUAL(canNarrowVisibility(devicesListed(""), 0, false), false)
+  for (const char* mask : {"0,2", "0,0", "0,-1", "GPU-5ebe9f43,GPU-0f1a", "MIG-GPU-5ebe9f43/1/0,1"})
+  {
+    TEST_EQUAL(canNarrowVisibility(devicesListed(mask), 2, false), false)
+  }
+}
+END_SECTION
+
 START_SECTION(([EXTRA] a search that needs few of the devices))
 {
   const auto cards = make_shared<FakeCards>(vector<FakeCards::Card>{{140, 139}, {140, 20}, {140, 139}, {140, 139}, {140, 139}});
@@ -617,7 +667,72 @@ START_SECTION(([EXTRA] an open search takes no more devices than it has work for
   {
     cases.check(to_string(row.batches) + " batches, " + to_string(row.devices) + " devices", Internal::GPU::openSearchDevices(row.batches, row.devices), row.expected);
   }
+  // A slower device takes more of them for the same batches: an A30 (56 SMs at 1440 MHz), unknown speed as an H200
+  TEST_EQUAL(Internal::GPU::openSearchDevices(85, 8, 56 * 1440), 2)
+  TEST_EQUAL(Internal::GPU::openSearchDevices(85, 8), 1)
+  TEST_EQUAL(Internal::GPU::openSearchDevices(860, 8, 0), 4)
+  TEST_EQUAL(Internal::GPU::openSearchDevices(860, 8, 56 * 1440), 8)
   TEST_STRING_EQUAL(cases.failed, "")
+}
+END_SECTION
+
+START_SECTION(([EXTRA] the devices that an open search claims before its spectra are known))
+{
+  using Internal::GPU::openSearchClaim;
+  // Fast ones: one more than the files are worth, up to four
+  TEST_EQUAL(openSearchClaim(1, 8, gib(80)), 2)
+  TEST_EQUAL(openSearchClaim(2, 8, gib(80)), 3)
+  TEST_EQUAL(openSearchClaim(10, 8, gib(80)), 4)
+  TEST_EQUAL(openSearchClaim(36, 8, gib(80)), 8)
+  // Slower ones, or not known: four at least
+  TEST_EQUAL(openSearchClaim(1, 8, gib(24)), 4)
+  TEST_EQUAL(openSearchClaim(1, 8, 0), 4)
+  TEST_EQUAL(openSearchClaim(36, 8, gib(24)), 8)
+}
+END_SECTION
+
+START_SECTION(([EXTRA] a driver that tells the total memory before its start: the plan does not wait for that))
+{
+  struct CardsWithNoEarlyMemory : FakeCards
+  {
+    using FakeCards::FakeCards;
+    size_t hideUnneeded(const Needed& needed) override { return DeviceDriver::hideUnneeded(needed); }
+  };
+  {
+    const auto cards = make_shared<CardsWithNoEarlyMemory>(vector<FakeCards::Card>{{40, 39}, {80, 79}});
+    Devices devices(cards);
+    TEST_EQUAL(devices.mostMemory([](size_t) { return size_t(1); }), gib(80))
+    TEST_EQUAL(devices.toldMemory(), 0)
+    devices.start();
+    devices.releaseAll();
+    TEST_EQUAL(devices.number(), 2)
+    TEST_STRING_EQUAL(cards->contexts(), "0/0 0/0")
+  }
+
+  for (const bool started_before : {false, true})
+  {
+    const auto cards = make_shared<FakeCards>(vector<FakeCards::Card>{{80, 79}, {80, 79}});
+    cards->tells_before_start = true;
+    cards->hangs_at_start = true;
+    Devices devices(cards);
+    const auto one = [](size_t) { return size_t(1); };
+    if (started_before)
+    {
+      devices.start(one);
+      for (int i = 0; i < 1000 && devices.toldMemory() == 0; ++i) { this_thread::sleep_for(chrono::milliseconds(10)); }
+    }
+    TEST_EQUAL(devices.mostMemory(one), gib(80))
+    TEST_EQUAL(devices.mostMemory(), gib(80))
+    TEST_EQUAL(cards->needs, 1)
+    DeviceClaim claim(devices);
+    claim.limit(1);
+    TEST_EQUAL(claim.limit(), 1)
+    auto number = async(launch::async, [&]() { return devices.number(); });
+    TEST_EQUAL(number.wait_for(chrono::milliseconds(50)) == future_status::timeout, true) // (who needs the devices waits)
+    cards->answer();
+    TEST_EQUAL(number.get(), 2)
+    TEST_STRING_EQUAL(cards->contexts(), "0/0 0/0")
+  }
 }
 END_SECTION
 
@@ -954,6 +1069,38 @@ START_SECTION(([EXTRA] the end of a batch, and the spectra that are left to the 
   mixed.push_back(1);
   TEST_STRING_EQUAL(batches(mixed), "2049 1")
   TEST_STRING_EQUAL(batches({1, 70000, 1}), "1 1 1") // (one spectrum alone in any case)
+  // The key budget counts every precursor query and accounts for the complete retry of a batch.
+  constexpr size_t slice = size_t(1) << CudaPlan::SLICE_BITS;
+  CudaPlan::OpenSearchKeys normal, dense, batch;
+  normal.addQuery(0, slice, 50);
+  normal.addQuery(slice - 50, slice + 80, 50);
+  normal.addQuery(18, 18, 50);
+  TEST_EQUAL(normal.normal, 230)
+  TEST_EQUAL(normal.all, slice + 130)
+  TEST_EQUAL(batch.addSpectrum(normal, 460), true)
+  TEST_EQUAL(batch.addSpectrum(normal, 460), true)
+  TEST_EQUAL(batch.addSpectrum(normal, 460), false)
+  dense.addQuery(0, 400, 50);
+  TEST_EQUAL(batch.addSpectrum(dense, 2048), true) // the normal limit does not reserve a retry speculatively
+  TEST_EQUAL(batch.normal, 560)
+  TEST_EQUAL(batch.all, 2 * (slice + 130) + 400)
+  // Rechecking a staged batch under a smaller limit must reject before subtracting used keys.
+  const CudaPlan::OpenSearchKeys empty;
+  TEST_FALSE(batch.addSpectrum(empty, 559))
+  TEST_EQUAL(batch.normal, 560)
+  TEST_EQUAL(batch.all, 2 * (slice + 130) + 400)
+  batch = {};
+  TEST_EQUAL(batch.addSpectrum(dense, 399, true), false)
+  TEST_EQUAL(batch.addSpectrum(dense, 400, true), true)
+  TEST_EQUAL(batch.addSpectrum(normal, 1024, true), false)
+  TEST_FALSE(batch.addSpectrum(empty, 399, true))
+  TEST_EQUAL(batch.normal, 100)
+  TEST_EQUAL(batch.all, 400)
+  TEST_EQUAL(Internal::GPU::preferOpenSlot(0.5, 0.0, 1, 99), false)
+  TEST_EQUAL(Internal::GPU::preferOpenSlot(0.0, 0.5, 99, 1), true)
+  TEST_EQUAL(Internal::GPU::preferOpenSlot(0.5, 0.5, 1, 99), true)
+  TEST_EQUAL(Internal::GPU::preferOpenSlot(0.5, 0.5, 99, 1), false)
+  TEST_EQUAL(Internal::GPU::preferOpenSlot(1.0, 1.0, 1, 99), false)
   // Counts of 16 bits: windows over one m/z times fragments of a peptide; and the windows the device takes
   struct Row { size_t overlap, fragments, windows, most; bool counts; };
   Cases cases;

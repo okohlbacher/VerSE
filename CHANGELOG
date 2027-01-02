@@ -16,6 +16,15 @@ PR - Pull Request (on GitHub), i.e. integration of a new feature or bugfix
 ----                                OpenMS 3.7.0     (under development)              ----
 ------------------------------------------------------------------------------------------
 
+VerSE 1.0.5, changes since VerSE 1.0.4:
+
+- CUDA open searches can use a fragment index and process two batches concurrently on one GPU.
+- Large searches can divide peptides by mass to reduce repeated work when the index does not fit on the GPU.
+- For groups of input files that share an index, the next group can start with the last part already loaded.
+- Index construction avoids repeated work for peptides with several possible modifications.
+- After an upload error, VerSE checks that pending transfers have finished before reusing GPU buffers.
+- New regression tests cover dense spectra, memory limits, GPU selection and recovery after transfer errors.
+
 VerSE 1.0.4, changes since VerSE 1.0.3:
 
  The hits, scores and q-values are those of VerSE 1.0.3. This version is faster.

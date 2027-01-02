@@ -317,6 +317,29 @@ START_TEST(FragmentIndex, "$Id")
 
 //////////////////////////////
 
+START_SECTION(([EXTRA] copies of an unbuilt index preserve host and device state without starting the driver))
+{
+  const FragmentIndex original;
+  FragmentIndex copy(original);
+  TEST_FALSE(copy.hostBegun())
+  TEST_FALSE(copy.hostReady())
+  TEST_EQUAL(copy.openSearchGPUs(), 0)
+  TEST_EQUAL(copy.getParameters() == original.getParameters(), true)
+  if (!FragmentIndex::hasGPUBackend())
+  {
+    FragmentIndex::startGPUDriver(false);
+    FragmentIndex::startGPUDriver(true);
+    TEST_TRUE(copy.gpusFor({100, 1000, 1000, 10.0}).empty())
+    TEST_EQUAL(FragmentIndex::numGPUs(), 0)
+    TEST_FALSE(copy.hostBegun())
+  }
+  const FragmentIndex::GPUMemoryTaken busy(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, "busy");
+  const FragmentIndex::GPUMemoryTaken lost(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, "lost", true);
+  TEST_FALSE(busy.lost)
+  TEST_TRUE(lost.lost)
+}
+END_SECTION
+
 /// Test the build for peptides
 START_SECTION(build())
 {
@@ -4498,46 +4521,56 @@ START_SECTION(([EXTRA] peptidoform deduplication keeps the first entry of every 
   // The site isomers of a phosphopeptide have one mass: 4 of 9 sites make a run of 126 entries per occurrence, more than
   // the 64 from which the keys of a run are hashed. With a protein-terminal variable modification, an occurrence at a
   // protein's start has other modification slots than one inside a protein, so the key comes from the rendered peptidoform.
-  const string block = "SSTSYSTSSK";
+  const string block = "FSSTSYSTSSK";
   const vector<FASTAFile::FASTAEntry> db = {
     {"P0", "", block + "AMDEQK"}, {"P1", "", "AMDEQK" + block}, {"P2", "", "M" + block}, {"P3", "", "AMDEQK" + block + "AMDEQK" + block}};
-  FragmentIndex_test fi;
-  Param p = fi.getParameters();
-  p.setValue("decoys", "false");
-  p.setValue("peptide:min_size", 5);
-  p.setValue("peptide:missed_cleavages", 1);
-  p.setValue("modifications:fixed", vector<string>{});
-  p.setValue("modifications:variable", vector<string>{"Phospho (S)", "Phospho (T)", "Phospho (Y)", "Acetyl (Protein N-term)"});
-  p.setValue("modifications:variable_max_per_peptide", 4);
-  p.setValue("peptide:deduplicate", "false");
-  fi.setParameters(p);
-  fi.build(db);
-  vector<string> expected;
-  std::set<string> seen;
-  map<double, Size> run_lengths;
-  for (const auto& peptide : fi.getPeptides())
+  // (AccQTag (N-term) takes a slot before that of Acetyl (Protein N-term))
+  const vector<string> phospho = {"Phospho (S)", "Phospho (T)", "Phospho (Y)", "Acetyl (Protein N-term)"};
+  vector<string> two_nterm = phospho;
+  two_nterm.push_back("AccQTag (N-term)");
+  // A residue-specific protein terminus needs rendered keys in the long runs.
+  vector<string> specific_nterm = phospho;
+  specific_nterm.back() = "Deamidated (Protein N-term F)";
+  for (const vector<string>& variable : {phospho, two_nterm, specific_nterm})
   {
-    const string rendered = fi.reconstructModifiedSequence(peptide, db).toString();
-    if (seen.insert(rendered).second) { expected.push_back(rendered + "@" + std::to_string(peptide.protein_idx)); }
-    ++run_lengths[peptide.precursor_mz_];
-  }
-  Size longest = 0;
-  for (const auto& run : run_lengths) { longest = std::max(longest, run.second); }
-  TEST_TRUE(longest > 64)
-  TEST_TRUE(expected.size() < fi.getPeptides().size())
-  p.setValue("peptide:deduplicate", "true");
-  fi.setParameters(p);
-  for (const Size min_subsets : {Size(0), std::numeric_limits<Size>::max()}) // all repeated spans collapsed before, or none
-  {
-    fi.setSpanCollapseMinSubsets(min_subsets);
+    FragmentIndex_test fi;
+    Param p = fi.getParameters();
+    p.setValue("decoys", "false");
+    p.setValue("peptide:min_size", 5);
+    p.setValue("peptide:missed_cleavages", 1);
+    p.setValue("modifications:fixed", vector<string>{});
+    p.setValue("modifications:variable", variable);
+    p.setValue("modifications:variable_max_per_peptide", 4);
+    p.setValue("peptide:deduplicate", "false");
+    fi.setParameters(p);
     fi.build(db);
-    vector<string> observed;
+    vector<string> expected;
+    std::set<string> seen;
+    map<double, Size> run_lengths;
     for (const auto& peptide : fi.getPeptides())
     {
-      observed.push_back(fi.reconstructModifiedSequence(peptide, db).toString() + "@" + std::to_string(peptide.protein_idx));
+      const string rendered = fi.reconstructModifiedSequence(peptide, db).toString();
+      if (seen.insert(rendered).second) { expected.push_back(rendered + "@" + std::to_string(peptide.protein_idx)); }
+      ++run_lengths[peptide.precursor_mz_];
     }
-    TEST_EQUAL(observed.size(), expected.size())
-    TEST_TRUE(observed == expected)
+    Size longest = 0;
+    for (const auto& run : run_lengths) { longest = std::max(longest, run.second); }
+    TEST_TRUE(longest > 64)
+    TEST_TRUE(expected.size() < fi.getPeptides().size())
+    p.setValue("peptide:deduplicate", "true");
+    fi.setParameters(p);
+    for (const Size min_subsets : {Size(0), std::numeric_limits<Size>::max()}) // all repeated spans collapsed before, or none
+    {
+      fi.setSpanCollapseMinSubsets(min_subsets);
+      fi.build(db);
+      vector<string> observed;
+      for (const auto& peptide : fi.getPeptides())
+      {
+        observed.push_back(fi.reconstructModifiedSequence(peptide, db).toString() + "@" + std::to_string(peptide.protein_idx));
+      }
+      TEST_EQUAL(observed.size(), expected.size())
+      TEST_TRUE(observed == expected)
+    }
   }
 }
 END_SECTION
@@ -5250,6 +5283,48 @@ START_SECTION((void getProteinOccurrences(Size peptide_idx, const std::vector<FA
   TEST_TRUE(removed > 0)
   TEST_TRUE(twins > 0)
   TEST_EQUAL(twins_deduplicated, 0)
+}
+END_SECTION
+
+START_SECTION(([EXTRA] both mass counting passes respect a peptide budget before writing buckets))
+{
+  const vector<FASTAFile::FASTAEntry> db{{"A", "", "MPEPTIDEK"}, {"B", "", "MPEATIDEK"}, {"C", "", "MPEPTIDEK"}};
+  for (const bool collapse : {false, true})
+  {
+    FragmentIndex_test index;
+    Param p = index.getParameters();
+    p.setValue("gpu", "off");
+    p.setValue("peptide:min_size", 9);
+    p.setValue("peptide:max_size", 9);
+    p.setValue("peptide:deduplicate", collapse ? "true" : "false");
+    p.setValue("modifications:fixed", vector<string>{});
+    p.setValue("modifications:variable", vector<string>{"Oxidation (M)"});
+    index.setParameters(p);
+    index.setSpanCollapseMinSubsets(0); // With deduplication the representative is counted in the deferred pass.
+    const std::span<const FASTAFile::FASTAEntry> single(db.data(), 1);
+    TEST_TRUE(index.partPeptides(single, 0).peptides.empty())
+    TEST_TRUE(index.partPeptides(single, 1).peptides.empty())
+    TEST_EQUAL(index.partPeptides(single, 2).peptides.size(), 2)
+    const Size expected = collapse ? 4 : 6;
+    TEST_TRUE(index.partPeptides(db, expected - 1).peptides.empty())
+    const auto accepted = index.partPeptides(db, expected);
+    ABORT_IF(accepted.peptides.size() != expected)
+    TEST_EQUAL(accepted.peptides.size(), expected)
+    TEST_TRUE(accepted.peptides.front().precursor_mz_ < accepted.peptides.back().precursor_mz_)
+    const auto unrestricted = index.partPeptides(db);
+    ABORT_IF(unrestricted.peptides.size() != accepted.peptides.size())
+    for (Size i = 0; i < expected; ++i)
+    {
+      const auto& raw_counted = unrestricted.peptides[i];
+      const auto& counted_after_collapse = accepted.peptides[i];
+      TEST_EQUAL(raw_counted.precursor_mz_, counted_after_collapse.precursor_mz_)
+      TEST_EQUAL(raw_counted.protein_idx, counted_after_collapse.protein_idx)
+      TEST_EQUAL(raw_counted.mod_bitmask_, counted_after_collapse.mod_bitmask_)
+      TEST_EQUAL(raw_counted.sequence_.first, counted_after_collapse.sequence_.first)
+      TEST_EQUAL(raw_counted.sequence_.second, counted_after_collapse.sequence_.second)
+    }
+    TEST_FALSE(index.isBuild())
+  }
 }
 END_SECTION
 

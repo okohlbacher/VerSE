@@ -254,7 +254,7 @@ START_SECTION((queries with the same peaks and charges share a list of windows, 
   TEST_STRING_EQUAL(lists({{4}, {4}}, some), "0+20/2@0 20: 77 77 77 77 0 77 77 77")
   some[3] = query(0, 20, 3);
   TEST_STRING_EQUAL(lists({{3}, {4}}, some), "0+20/3@0 0+20/2@20 40: 77 77 77 0 20 77 77 77")
-  // Of 10,000 queries only that of the job is read
+  // Of 10,000 queries only those named by the sparse jobs are read.
   static size_t reads = 0;
   struct Counted
   {
@@ -264,9 +264,21 @@ START_SECTION((queries with the same peaks and charges share a list of windows, 
   struct CountedQuery { Counted window_begin, window_end, series; uint32_t sorted; };
   vector<CountedQuery> many(10000, {{50}, {56}, {2}, 77});
   vector<GPU::WindowList> found;
-  TEST_EQUAL(GPU::listWindows(many.data(), vector<Job>{{5000}}, found), 6)
+  many[5100] = {{60}, {65}, {2}, 77};
+  many[5200] = {{60}, {64}, {2}, 77};
+  many[5300] = {{60}, {64}, {1}, 77};
+  many[5400] = many[5300];
+  const vector<Job> sparse{{5000}, {5100}, {5200}, {5300}, {5400}};
+  TEST_EQUAL(GPU::listWindows(many.data(), sparse, found), 19)
+  TEST_EQUAL(found.size(), 4)
   TEST_EQUAL(many[5000].sorted, 0)
-  TEST_EQUAL(reads < 10, true)
+  TEST_EQUAL(many[5100].sorted, 6)
+  TEST_EQUAL(many[5200].sorted, 11)
+  TEST_EQUAL(many[5300].sorted, 15)
+  TEST_EQUAL(many[5400].sorted, 15)
+  TEST_EQUAL(many[5399].sorted, 77)
+  TEST_TRUE(reads <= 7 * sparse.size())
+  TEST_REAL_SIMILAR(GPU::gib(size_t(3) << 29), 1.5)
 }
 END_SECTION
 

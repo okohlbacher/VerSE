@@ -107,6 +107,9 @@ namespace OpenMS
     /// @p startable: the threads that can be started, those of the calling thread included (SysInfo::getAvailableThreads())
     static FilesInFlight filesInFlight(Size files, Size threads, Size startable = std::numeric_limits<Size>::max());
 
+    /// Open search queue depth, bounded by the current memory and thread limit.
+    static Size openFilesInFlight(Size limit, int gpus, Size threads);
+
     /// With how many of @p threads threads several files can be searched, one after the other, if only @p startable can be started
     static Size threadsWithin(Size threads, Size startable);
 

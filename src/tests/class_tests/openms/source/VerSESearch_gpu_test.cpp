@@ -428,6 +428,16 @@ START_SECTION((a database in 1, 3, 9 and 24 parts, with and without calibration:
 END_SECTION
 
 #ifndef OPENMS_WINDOWSPLATFORM
+START_SECTION((an open search leaves every device available for the next search))
+{
+  const ScopedVariable visible("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7");
+  const OpenDevices devices(vector<double>(8, 139), 1);
+  FragmentIndex::startGPUDriver(true);
+  TEST_EQUAL(FragmentIndex::numGPUs(), 8)
+  TEST_EQUAL(devices.cards->needs, size_t(-1))
+}
+END_SECTION
+
 START_SECTION((1, 2, 4 and 8 devices, the database whole or in 3 parts: the results of the CPU, with one context per device for the whole search))
 {
   const Database db = proteins(150, 120, 31);
@@ -448,19 +458,19 @@ START_SECTION((1, 2, 4 and 8 devices, the database whole or in 3 parts: the resu
       Hooks::Values& hooks = Hooks::set();
       hooks.gpus = &devices;
       hooks.total_memory = 0; // (the plan asks for the free memory)
-      const auto searched = [&](const std::string& what, const VerSETest::Values& values, const Searched& on_cpu, const std::string& first, const std::string& others) // (of the first four devices, of the others)
+      const auto searched = [&](const std::string& what, const VerSETest::Values& values, const Searched& on_cpu, const std::string& first, const std::string& others, const int firsts = 4) // (of the first devices, of the others)
       {
         const Searched on_devices = search(files, db, changed(values, {{"gpu", "always"}, {"database:chunk_size", size}}));
         cases.check(name + what + ": spectra on the devices", on_devices.on_device, "all");
         cases.check(name + what + ": the results of the CPU", on_devices.files == on_cpu.files, true);
         std::string contexts = first;
-        for (int d = 1; d < n; ++d) { contexts += " " + (d < 4 ? first : others); }
+        for (int d = 1; d < n; ++d) { contexts += " " + (d < firsts ? first : others); }
         cases.check(name + what + ": contexts", cards->contexts(), contexts);
       };
       searched("", {}, closed_on_cpu, "1/0", "1/0");
       searched(", next search", {}, closed_on_cpu, "1/0", "1/0");
       FragmentIndex::releaseGPUs();
-      searched(", open", open_search, open_on_cpu, "2/1", "1/1"); // (two files: no more than four contexts ahead)
+      searched(", open", open_search, open_on_cpu, "2/1", "1/1", 3); // (two files: no more than three contexts ahead)
     }
   }
   TEST_STRING_EQUAL(cases.failed, "")
@@ -579,6 +589,71 @@ START_SECTION((open searches on 4 devices with a database in 3 parts and co-isol
   TEST_STRING_EQUAL(cases.failed, "")
 }
 END_SECTION
+
+#ifndef __APPLE__
+START_SECTION((sliced open search reuses a drained lane and gives up a device whose completion cannot be confirmed))
+{
+  const ScopedThreads threads(4);
+  const Database db = proteins(60, 120, 32);
+  vector<std::string> files(1);
+  NEW_TMP_FILE_EXT(files[0], ".mzML")
+  FileHandler().storeExperiment(files[0], run(Peptides(db), 72, 18, 40), {FileTypes::MZML});
+  const Searched on_cpu = search(files, db, open_search);
+
+  Cases cases;
+  for (const unsigned sliced_lanes : {0u, 1u, 2u})
+  {
+    for (const Size drain_fault : {0, 1, 2})
+    {
+      const OpenDevices devices({139}, 4);
+      devices.hooks.device_index = sliced_lanes == 0 ? 0 : 1;
+      devices.hooks.lanes = std::max(1u, sliced_lanes);
+      devices.hooks.open_upload_fault = 2;
+      devices.hooks.open_drain_fault = drain_fault;
+      const LogText log;
+      const Searched on_device = search(files, db, changed(open_search, {{"gpu", "auto"}}));
+      const std::string backend = sliced_lanes == 0 ? "legacy CUDA" : "sliced CUDA with " + to_string(sliced_lanes) + " lanes";
+      const std::string name = backend + ", drain fault " + to_string(drain_fault);
+      const std::string messages = log.str();
+      cases.check(name + ": results of the CPU", on_device.files == on_cpu.files, true);
+      cases.check(name + ": upload fault on the first attempt", count(messages, "trying once more: failure injected after upload (test)"), 1);
+      const std::string release = "Open fault test: releasing batch 2 on lane ";
+      const Size released = messages.find(release);
+      cases.check(name + ": returns the lane only after confirmation", released != std::string::npos, drain_fault == 0);
+      if (released != std::string::npos)
+      {
+        const char lane = messages.at(released + release.size());
+        const std::string complete = "Open fault test: completed batch ";
+        bool reused = false;
+        for (Size at = messages.find(complete, released + release.size()); at != std::string::npos; at = messages.find(complete, at + complete.size()))
+        {
+          const Size end = messages.find_first_of("\x1b\r\n", at); // captured debug lines may end with an ANSI color reset
+          if (messages.substr(at, end - at).ends_with(std::string(" on lane ") + lane))
+          {
+            reused = true;
+            break;
+          }
+        }
+        cases.check(name + ": a later batch completes on the same lane", reused, true);
+      }
+      cases.check(name + ": gives up only an unconfirmed device", count(messages, "giving up the device, continuing on the CPU"), drain_fault == 0 ? 0 : 1);
+      cases.check(name + ": retry is blocked after unconfirmed completion", count(messages, "searching them on the CPU: CUDA stream completion could not be confirmed before retry"), drain_fault == 1 ? 1 : 0);
+    }
+  }
+  TEST_STRING_EQUAL(cases.failed, "")
+
+  for (const int index : {0, 1})
+  {
+    const OpenDevices devices({139}, 4);
+    devices.hooks.device_index = index;
+    devices.hooks.lanes = 2;
+    devices.hooks.open_upload_fault = 2;
+    devices.hooks.open_drain_fault = 2;
+    TEST_EXCEPTION(Exception::InvalidParameter, search(files, db, changed(open_search, {{"gpu", "always"}})))
+  }
+}
+END_SECTION
+#endif
 
 START_SECTION((an open search with a device that fails or that somebody else uses: the others go on without it, and the CPU after the last one, with the results of the CPU))
 {

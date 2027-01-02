@@ -89,6 +89,12 @@ namespace OpenMS
     return threads;
   }
 
+  Size VerSEResources::openFilesInFlight(const Size limit, const int gpus, const Size threads)
+  {
+    const Size extra = gpus >= 4 && threads >= 96 ? 4 : 0;
+    return std::min<Size>(limit, 2 + std::max(1, gpus) + extra);
+  }
+
   VerSEResources::FilesInFlight VerSEResources::filesInFlight(const Size files, const Size threads, const Size startable)
   {
     FilesInFlight limits;

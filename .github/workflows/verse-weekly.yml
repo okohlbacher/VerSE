@@ -175,6 +175,9 @@ jobs:
           esac
           ctest --test-dir build --output-on-failure --timeout 5400 --parallel "$TESTS_AT_A_TIME" -R "$CLASS_TESTS|TOPP_.*VerSE" -E "$EXCLUDE" \
             --output-junit "$PWD/reports/tests.xml"
+          if [[ "$CHECK" == coverage ]]; then
+            bash src/tests/verse/check_memory_pressure.sh build
+          fi
 
       - name: Reports of the thread sanitizer
         if: ${{ !cancelled() && matrix.check == 'thread' }}

@@ -221,6 +221,8 @@ START_SECTION(([EXTRA] an mzML file read in pieces by several threads gives the 
   const auto some = [](const MSSpectrum& spectrum) { return spectrum.size() % 3 != 0; };
   VerSETest::Cases cases;
   for (const auto& [name, content] : vector<pair<std::string, std::string>>{
+         {"truncated before the XML declaration", "<"},
+         {"invalid XML in the run header", replaced("<run ", "<run invalid= ")},
          {"plain", text},
          {"another number of spectra in the header", replaced("<spectrumList count=\"300\"", "<spectrumList count=\"299\"")},
          {"a comment with a tag", replaced("<spectrumList", "<!-- <spectrum > --><spectrumList")},

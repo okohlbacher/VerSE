@@ -9,6 +9,7 @@
 #include <OpenMS/CONCEPT/ClassTest.h>
 #include <OpenMS/test_config.h>
 #include <OpenMS/VerSETestHelpers.h>
+#include "../../../../openms/source/ANALYSIS/ID/VERSE/PeakPreparation.h"
 
 ///////////////////////////////
 #include <OpenMS/ANALYSIS/ID/VERSE/VerSEAlgorithm.h>
@@ -718,6 +719,73 @@ START_SECTION(([EXTRA] preprocessSpectra_: data arrays do not change the peaks a
   TEST_STRING_EQUAL(cases.failed, "")
 }
 END_SECTION
+
+#if defined(__GNUC__)
+START_SECTION(([EXTRA] global peak selection orders equal masses by intensity and keeps the earliest tied peaks))
+{
+  using namespace OpenMS::Internal;
+  std::vector<Peak1D> peaks(7);
+  const float intensity[] = {2, 6, 8, 8, 8, 4, 1};
+  for (Size i = 0; i < peaks.size(); ++i)
+  {
+    peaks[i].setMZ(i < 4 ? 200.0 : 320.0);
+    peaks[i].setIntensity(intensity[i]);
+  }
+  PeakPreparationRules rules;
+  rules.window_top = 6;
+  rules.normalize = false;
+  rules.max_charge = 1;
+  for (const PeakKernel kernel : {PeakKernel::NATIVE, PeakKernel::BASELINE})
+  {
+    PreparedPeaks result;
+    for (const auto& expected : std::vector<std::vector<UInt32>>{{2, 3, 1, 0, 4, 5}, {2, 3, 1, 4}, {2, 3}, {}})
+    {
+      rules.keep_n = expected.size();
+      const bool ready = preparePeaks(peaks.data(), peaks.size(), rules, result, kernel);
+      ABORT_IF(!ready)
+      TEST_EQUAL(result.size, peaks.size())
+      TEST_EQUAL(result.scored_size, expected.size())
+      TEST_TRUE(std::vector<UInt32>(result.scored, result.scored + result.scored_size) == expected)
+    }
+  }
+}
+END_SECTION
+
+START_SECTION(([EXTRA] native and baseline peak selection agree for ties and unsampled maxima))
+{
+  using namespace OpenMS::Internal;
+  // With 512 peaks the rank and window samples are at multiples of 8 and 16.
+  // Leave them faint to force the exact fallback. Repeated m/z values exercise tie ordering.
+  std::vector<Peak1D> peaks(512);
+  for (Size i = 0; i < peaks.size(); ++i)
+  {
+    peaks[i].setMZ(200.0 + double(i / 2) * 0.125);
+    peaks[i].setIntensity(i % 8 == 0 ? 1.0f : float(2 + i % 7));
+  }
+  PeakPreparationRules rules;
+  rules.window_top = 64;
+  rules.keep_n = 41;
+  PreparedPeaks ref;
+  const bool ready = preparePeaks(peaks.data(), peaks.size(), rules, ref, PeakKernel::BASELINE);
+  ABORT_IF(!ready)
+  TEST_EQUAL(ref.scored_size, 41)
+  const std::vector<UInt32> expected(ref.scored, ref.scored + ref.scored_size);
+  const std::vector<std::uint8_t> bins(ref.rank_bin, ref.rank_bin + ref.size);
+  std::vector<PeakKernel> options{PeakKernel::NATIVE};
+#if defined(__x86_64__) || defined(__i386__)
+  if (__builtin_cpu_supports("avx2")) options.push_back(PeakKernel::AVX2);
+#endif
+  for (const PeakKernel option : options)
+  {
+    PreparedPeaks got;
+    const bool ok = preparePeaks(peaks.data(), peaks.size(), rules, got, option);
+    ABORT_IF(!ok)
+    TEST_TRUE(std::vector<UInt32>(got.scored, got.scored + got.scored_size) == expected)
+    TEST_TRUE(std::vector<std::uint8_t>(got.rank_bin, got.rank_bin + got.size) == bins)
+  }
+}
+END_SECTION
+#endif
 
 START_SECTION(([EXTRA] preprocessSpectra_: spectra are prepared on arrays as they are step by step))
 {

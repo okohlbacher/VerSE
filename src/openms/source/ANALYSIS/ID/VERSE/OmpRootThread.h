@@ -10,10 +10,12 @@
 
 #pragma once
 
+#include <OpenMS/ANALYSIS/ID/VERSE/VerSEResources.h>
 #include <OpenMS/CONCEPT/LogStream.h>
 #include <OpenMS/SYSTEM/SysInfo.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <exception>
 #include <fstream>
@@ -76,6 +78,16 @@ namespace OpenMS
         if (sets.size() >= 3) { sched_setaffinity(0, sizeof(cpu_set_t), &sets[processor + 1]); } // (if it fails, the thread is as fast as without)
 #endif
       }
+
+#ifdef _OPENMP
+      /// A CPU search uses the whole team after its file was read on one processor.
+      static void releaseTeam()
+      {
+        if (ofThread() == ALL) return;
+#pragma omp parallel
+        stay(ALL);
+      }
+#endif
 
       /// The processor of the calling thread, or ALL
       static int ofThread() { return of_thread_; }
@@ -248,5 +260,48 @@ namespace OpenMS
       explicit OmpRootThread(F&& f, int /*team*/ = 0, int /*processor*/ = 0) : std::thread(std::forward<F>(f)) {}
     };
 #endif
+
+    // The large parallel loops (preprocessing, scoring) that the searches of this process run at the moment: with several
+    // files in flight, each with all threads oversubscribed the CPUs, and the loops waited at their ends for threads that
+    // did not run. Counted while an object lives.
+    struct ActiveLoop
+    {
+      static inline std::atomic<int> count{0};
+      ActiveLoop() { ++count; }
+      ActiveLoop(const ActiveLoop&) = delete;
+      ActiveLoop& operator=(const ActiveLoop&) = delete;
+      ~ActiveLoop() { --count; }
+
+      /// The team of a loop (that counts itself) in a search with @p threads threads: its share, at least a third
+      static int team(const int threads) { return std::max({1, threads / std::max(1, count.load()), (threads + 2) / 3}); }
+
+      /// The threads of a loop (that counts itself) if all of them share @p threads: one more in turn, so that the
+      /// remainder of the division works as well (8 loops of 64 threads with 21 each had 7 threads each: 56)
+      static int share(const int threads)
+      {
+        static std::atomic<unsigned> turn {0};
+        const int loops = std::max(1, count.load());
+        return (threads + static_cast<int>(turn++ % loops)) / loops;
+      }
+    };
+
+    // A thread that runs a closed search on the GPU (FragmentIndex::querySpectraOnGPU()): the short loops of its batches have
+    // OpenMP threads of their own there (VerSEResources::feederThreads()), and the team of the calling thread keeps its size:
+    // libgomp ends the threads that a smaller team leaves out and starts them again, which made the calibration of a file
+    // nearly three times as long. What query throws is in error after join().
+    template <typename F>
+    OmpRootThread feederThread(F query, std::exception_ptr& error)
+    {
+      int threads = 1;
+#ifdef _OPENMP
+      threads = omp_get_max_threads();
+#endif
+      return OmpRootThread([query, threads, &error]()
+      {
+        setThreadsOfHelper(threads); // (as the calling thread; feederThreads() of them run)
+        try { query(); }
+        catch (...) { error = std::current_exception(); } // (it must not leave the thread)
+      }, VerSEResources::feederThreads(threads));
+    }
   } // namespace Internal::VerSEAlgorithmHelpers
 } // namespace OpenMS

@@ -2317,6 +2317,25 @@ START_SECTION(([EXTRA] querySpectraOnGPU() without fragments: a job with more ca
       if (cuda) { TEST_EQUAL(log.count(again), counted_again + 1) }
       counted_again = log.count(again);
     }
+    if (cuda)
+    {
+      Param open = p;
+      open.setValue("precursor:mass_tolerance_unit", "Da");
+      open.setValue("precursor:mass_tolerance_lower", 50.0);
+      open.setValue("precursor:mass_tolerance_upper", 50.0);
+      FragmentIndex open_cpu;
+      open.setValue("gpu", "off");
+      open_cpu.setParameters(open);
+      open_cpu.build(db);
+      const auto expected_open = query(open_cpu);
+      open.setValue("gpu", "always");
+      // The first attempt packs all eight spectra. After a real overflow only one spectrum's
+      // full reservation fits per retry-sized batch, and all its hits must still be returned.
+      const Size splits = log.count("Splitting an open-search batch after");
+      TEST_EQUAL(run([&](Hooks& h) { h.device_index = 1; h.open_key_limit = residues.size(); }, open, expected_open), num_spectra)
+      TEST_EQUAL(log.count("Splitting an open-search batch after"), splits + 1)
+      TEST_EQUAL(log.count(again), counted_again + 1 + num_spectra / 2)
+    }
     // The build of the index put the peptide records in their place and then has no room for the entries beside them: it builds
     // once more, with the records through buffers (CUDA)
     TEST_EQUAL(run([](Hooks& h) { h.device_index = 1; h.index_fault = "room"; }, p, expected), num_spectra)
@@ -2509,7 +2528,7 @@ START_SECTION(([EXTRA] querySpectraOnGPU() that scores the candidates: the best 
       spectrum.sortByPosition();
       if (i % 500 == 1) std::swap(spectrum[0], spectrum[1]); // (not in order: left to the CPU)
       Precursor precursor;
-      precursor.setMZ(sequence.getMZ(2 + i % 3));
+      precursor.setMZ(i + 1 == num_spectra ? 100000.0 : sequence.getMZ(2 + i % 3)); // the last spectrum has no candidates
       precursor.setCharge(i % 4 == 0 ? 2 + i % 3 : 0);
       spectrum.setPrecursors({precursor});
       spectrum.setMSLevel(2);
@@ -2518,14 +2537,29 @@ START_SECTION(([EXTRA] querySpectraOnGPU() that scores the candidates: the best 
     FragmentIndex::CandidateScoring scoring;
     scoring.spectra = &spectra;
     scoring.model = model;
+    {
+      MSExperiment only_empty;
+      only_empty.addSpectrum(spectra[num_spectra - 1]);
+      std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
+      std::vector<char> done;
+      Size empty_on_host = 0;
+      TEST_EQUAL(fi.querySpectraOnGPU(only_empty, db, {electron.back()}, sms, done, {}, nullptr, nullptr, nullptr, &empty_on_host), 1)
+      TEST_EQUAL(empty_on_host, 1)
+      TEST_EQUAL(done.back(), 1)
+      TEST_TRUE(sms.back().hits_.empty())
+    }
     // The spectra scored there: SCORED, or with @p every (as for a part of the database) those whose candidates all have a score
     const auto run = [&](Size least, bool every = false)
     {
       scoring.every = every;
       std::vector<FragmentIndex::SpectrumMatchesTopN> sms;
       std::vector<char> done;
-      const Size handled = fi.querySpectraOnGPU(spectra, db, electron, sms, done, {}, &scoring);
+      Size empty_on_host = 0;
+      const Size handled = fi.querySpectraOnGPU(spectra, db, electron, sms, done, {}, &scoring, nullptr, nullptr, &empty_on_host);
       TEST_EQUAL(handled >= least, true)
+      TEST_EQUAL(empty_on_host, 1)
+      TEST_EQUAL(done.back(), 1)
+      TEST_TRUE(sms.back().hits_.empty())
       Size scored = 0, differ = 0, unsorted = 0;
       for (Size i = 0; i < num_spectra; ++i)
       {
@@ -2708,7 +2742,9 @@ START_SECTION(([EXTRA] querySpectraOnGPU() in an open search: the hits of queryS
     scores.setParameters(p);
     scores.build(db);
     scoring.every = every;
+    FragmentIndex_test::hooks().open_key_limit = every ? 16'384 : 0;
     TEST_EQUAL(scores.querySpectraOnGPU(spectra, db, std::vector<char>(num_spectra, 0), sms, done, {}, &scoring), num_spectra)
+    FragmentIndex_test::hooks().open_key_limit = 0;
     Size scored = 0;
     differ = 0;
     for (Size i = 0; i < num_spectra; ++i)

@@ -66,15 +66,14 @@ namespace OpenMS::Internal::GPU
 
     struct OutOfMemory : std::runtime_error { using std::runtime_error::runtime_error; };
 
-    /// By device: set when it did not finish in time. It gets no more work, nothing waits for it again, and what it was given is
-    /// left to the end of the process: it may still write there, and to free memory or to reset the device can wait for it.
+    /// By device: set when completion cannot be confirmed. It gets no more work, and its allocations stay until process exit.
     std::atomic<bool> stuck_devices[64];
     std::atomic<bool>& stuck(int device) { return stuck_devices[device % 64]; }
-    std::atomic<bool>& stuck() ///< the device of the calling thread
+    int currentDevice()
     {
       int device = 0;
-      cudaGetDevice(&device);
-      return stuck(device);
+      check(cudaGetDevice(&device), "current device");
+      return device;
     }
     std::atomic<double> time_limit{TIMEOUT_S}; ///< (another one only in a test)
     std::atomic<int> pinned_fault{0};          ///< (test) n > 0: the n-th pinned block from now on is not to be had
@@ -116,6 +115,7 @@ namespace OpenMS::Internal::GPU
       /// GPU hangs or belongs to somebody else then)
       void wait(const char* what) const
       {
+        auto& stalled = stuck(currentDevice());
         double waited = 0.0; // between two looks at most 1 s counts: the clock goes on while the process is stopped
         auto last = std::chrono::steady_clock::now();
         for (bool reached = false;;)
@@ -124,9 +124,9 @@ namespace OpenMS::Internal::GPU
           const cudaError_t state = cudaStreamQuery(stream_);
           if (state != cudaErrorNotReady) check(state, what);
           if (reached || state == cudaSuccess) return;
-          if (stuck() || waited > time_limit)
+          if (stalled || waited > time_limit)
           {
-            stuck() = true;
+            stalled = true;
             throw std::runtime_error(std::string("CUDA: ") + what + ": the GPU did not finish in time and is not used again");
           }
           {
@@ -148,12 +148,35 @@ namespace OpenMS::Internal::GPU
       else check(state, what);
     }
 
+    /// Keep a device and its allocations out of use unless all submitted work is confirmed complete.
+    template <typename Wait>
+    bool confirmCudaIdle(int device, Wait wait) noexcept
+    {
+      if (stuck(device)) return false;
+      try
+      {
+        check(cudaSetDevice(device), "device selection for drain");
+        wait();
+      }
+      catch (...)
+      {
+        // Even a host allocation failure in waitFor() can precede completion. This also prevents context reset.
+        stuck(device) = true;
+        cudaGetLastError();
+        return false;
+      }
+      cudaGetLastError();
+      return true;
+    }
+
     /// A device (or pinned host) array that only grows
     template <typename T, bool HOST = false>
     struct Buffer
     {
       T* data = nullptr;
       size_t capacity = 0;
+
+      int owner = 0; // A failed device lookup during unwinding must not authorize a free.
 
       Buffer() = default;
       Buffer(const Buffer&) = delete;
@@ -162,7 +185,7 @@ namespace OpenMS::Internal::GPU
 
       void release()
       {
-        if (data != nullptr && !stuck()) { HOST ? cudaFreeHost(data) : cudaFree(data); }
+        if (data != nullptr && !stuck(owner)) { HOST ? cudaFreeHost(data) : cudaFree(data); }
         data = nullptr;
         capacity = 0;
       }
@@ -171,6 +194,8 @@ namespace OpenMS::Internal::GPU
       T* need(size_t n)
       {
         if (n <= capacity) return data;
+        const int device = currentDevice();
+        if (stuck(device)) throw std::runtime_error("CUDA: the GPU did not finish earlier work");
         const auto allocate = [](void*& p, size_t size) { return HOST ? cudaMallocHost(&p, size * sizeof(T)) : cudaMalloc(&p, size * sizeof(T)); };
         size_t size = capacity > 0 ? n + n / 4 : n; // (a quarter more once it grows: fewer allocations)
         void* p = nullptr;
@@ -187,6 +212,7 @@ namespace OpenMS::Internal::GPU
         }
         check(error, "memory allocation");
         release();
+        owner = device;
         data = static_cast<T*>(p);
         capacity = size;
         return data;
@@ -1744,7 +1770,7 @@ namespace OpenMS::Internal::GPU
     /// The current device of a thread is its own: every entry point of the counters selects it for the calling thread
     void select() const
     {
-      check(cudaSetDevice(device), "device selection");
+      if (!stuck(device)) check(cudaSetDevice(device), "device selection");
       if (stuck(device)) throw std::runtime_error("CUDA: the GPU did not finish earlier work");
     }
 
@@ -1797,7 +1823,7 @@ namespace OpenMS::Internal::GPU
     }
 
     /// Copy through the pinned staging buffer, filled by the OpenMP threads: several times the rate of a pageable copy
-    void upload(void* to, const void* from, size_t bytes, cudaStream_t stream = nullptr)
+    void upload(void* to, const void* from, size_t bytes, cudaStream_t stream = nullptr, bool fail_after_upload = false)
     {
       constexpr size_t chunk = size_t(64) << 20;
       char* pinned = staging.need(std::min(std::max<size_t>(bytes, size_t(1) << 20), chunk));
@@ -1811,8 +1837,18 @@ namespace OpenMS::Internal::GPU
         {
           std::memcpy(pinned + p * piece, source + p * piece, std::min<size_t>(piece, n - p * piece));
         }
-        check(cudaMemcpyAsync(static_cast<char*>(to) + done, pinned, n, cudaMemcpyHostToDevice, stream), "upload");
-        waitFor(stream, "upload");
+        try
+        {
+          check(cudaMemcpyAsync(static_cast<char*>(to) + done, pinned, n, cudaMemcpyHostToDevice, stream), "upload");
+          if (fail_after_upload) throw std::runtime_error("failure injected after upload (test)");
+          waitFor(stream, "upload");
+        }
+        catch (...)
+        {
+          // Also used during construction, before a search-level lease owns these buffers.
+          confirmCudaIdle(device, [&]() { waitFor(stream, "drain upload"); });
+          throw;
+        }
       }
     }
   };
@@ -1917,10 +1953,11 @@ namespace OpenMS::Internal::GPU
     }
 
 #ifdef __linux__
-    /// The devices of the machine that nobody uses, by the names that CUDA_VISIBLE_DEVICES takes, and the total memory of the smallest of all.
-    /// NVML tells them without a start of the driver. Empty if they are not @p number, or if it fails.
-    std::vector<std::string> unusedDevices(const size_t number, size_t& total)
+    /// Return idle UUIDs only for a complete mask of undivided devices. A partial
+    /// mask still allows a memory estimate when all devices have the same capacity.
+    std::vector<std::string> unusedDevices(const std::vector<size_t>& listed, size_t& total, bool& of_each)
     {
+      of_each = false;
       std::vector<std::string> unused;
       void* const library = dlopen("libnvidia-ml.so.1", RTLD_NOW);
       if (library == nullptr) return unused;
@@ -1931,21 +1968,37 @@ namespace OpenMS::Internal::GPU
       const auto get = reinterpret_cast<int (*)(unsigned int, void**)>(dlsym(library, "nvmlDeviceGetHandleByIndex_v2"));
       const auto get_memory = reinterpret_cast<int (*)(void*, Memory*)>(dlsym(library, "nvmlDeviceGetMemoryInfo"));
       const auto get_name = reinterpret_cast<int (*)(void*, char*, unsigned int)>(dlsym(library, "nvmlDeviceGetUUID"));
-      if (init != nullptr && shutdown != nullptr && count != nullptr && get != nullptr && get_memory != nullptr && get_name != nullptr && init() == 0)
+      const auto get_model = reinterpret_cast<int (*)(void*, char*, unsigned int)>(dlsym(library, "nvmlDeviceGetName"));
+      const auto get_mig = reinterpret_cast<int (*)(void*, unsigned int*, unsigned int*)>(dlsym(library, "nvmlDeviceGetMigMode"));
+      if (init != nullptr && shutdown != nullptr && count != nullptr && get != nullptr && get_memory != nullptr && get_name != nullptr && get_model != nullptr && init() == 0)
       {
         unsigned int devices = 0;
-        bool good = count(&devices) == 0 && devices == number;
+        bool good = count(&devices) == 0 && std::all_of(listed.begin(), listed.end(), [&devices](const size_t n) { return n < devices; });
         total = SIZE_MAX;
+        bool alike = true; // all of one model with the same memory
+        bool divided = get_mig == nullptr;
+        std::string model_of_first;
         for (unsigned int d = 0; good && d < devices; ++d)
         {
           void* device = nullptr;
           Memory memory{};
-          char name[96] = "";
-          good = get(d, &device) == 0 && get_memory(device, &memory) == 0 && get_name(device, name, sizeof(name)) == 0;
+          char name[96] = "", model[96] = "";
+          good = get(d, &device) == 0 && get_memory(device, &memory) == 0 && get_name(device, name, sizeof(name)) == 0
+                 && get_model(device, model, sizeof(model)) == 0;
+          unsigned int mig = 0, mig_next = 0;
+          if (good && !divided)
+          {
+            const int status = get_mig(device, &mig, &mig_next);
+            constexpr int NOT_SUPPORTED = 3; // NVML_ERROR_NOT_SUPPORTED on non-MIG cards
+            divided = status == 0 ? mig != 0 : status != NOT_SUPPORTED;
+          }
+          if (d == 0) model_of_first = model;
+          alike = alike && model_of_first == model && (d == 0 || memory.total == total);
           total = std::min<size_t>(total, memory.total);
           if (idle(memory.free, memory.total, 1)) unused.push_back(name);
         }
-        if (!good) unused.clear();
+        if (!good || !canNarrowVisibility(listed, devices, divided)) unused.clear();
+        of_each = good && devices > 0 && alike && !divided;
         shutdown();
       }
       dlclose(library);
@@ -1972,21 +2025,25 @@ namespace OpenMS::Internal::GPU
 
     struct CudaDriver : DeviceDriver
     {
-      /// Only where CUDA_VISIBLE_DEVICES names all devices of the machine. The driver starts all that it sees, 0.3 s each on a machine with eight H200.
-      void hideUnneeded([[maybe_unused]] const Needed& needed) override
+      /// Where CUDA_VISIBLE_DEVICES is a list of device numbers. The driver starts all that it sees, 0.3 s each on a machine with eight H200.
+      size_t hideUnneeded([[maybe_unused]] const Needed& needed) override
       {
+        size_t total = 0;
+        bool of_each = false;
 #ifdef __linux__
         const char* const visible = std::getenv("CUDA_VISIBLE_DEVICES");
-        const size_t number = visible == nullptr ? 0 : devicesNamed(visible);
-        if (number < 2) return;
-        size_t total = 0;
-        const std::vector<std::string> unused = unusedDevices(number, total);
-        const size_t enough = unused.empty() ? number : needed(total);
-        if (enough >= unused.size()) return;
-        std::string names;
-        for (const std::string& name : devicesToStart(unused, enough, takeDevice)) names += (names.empty() ? "" : ",") + name;
-        setenv("CUDA_VISIBLE_DEVICES", names.c_str(), 1);
+        const std::vector<size_t> listed = visible == nullptr ? std::vector<size_t>() : devicesListed(visible);
+        if (listed.empty()) return 0;
+        const std::vector<std::string> unused = unusedDevices(listed, total, of_each);
+        const size_t enough = unused.empty() ? listed.size() : needed(total);
+        if (enough < unused.size())
+        {
+          std::string names;
+          for (const std::string& name : devicesToStart(unused, enough, takeDevice)) names += (names.empty() ? "" : ",") + name;
+          setenv("CUDA_VISIBLE_DEVICES", names.c_str(), 1);
+        }
 #endif
+        return of_each ? total : 0;
       }
 
       std::vector<size_t> totalMemory() override
@@ -2039,6 +2096,18 @@ namespace OpenMS::Internal::GPU
     return true; // (unknown: its set-up tells)
   }
 
+  size_t FragmentCounter::speed(const int device)
+  {
+    int sms = 0, khz = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess
+        || cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, device) != cudaSuccess)
+    {
+      cudaGetLastError();
+      return 0;
+    }
+    return size_t(sms) * size_t(khz / 1000);
+  }
+
   size_t FragmentCounter::freeMemory(const int device, size_t* const total)
   {
     size_t free = 0, all = 0;
@@ -2060,33 +2129,51 @@ namespace OpenMS::Internal::GPU
       throw std::runtime_error("The fragment index does not fit the GPU search.");
     }
     impl_->device = device;
-    impl_->select();
-    check(cudaFuncSetAttribute(countKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, COUNTER_BYTES), "shared memory");
-    impl_->reserve();
+    try
+    {
+      impl_->select();
+      check(cudaFuncSetAttribute(countKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, COUNTER_BYTES), "shared memory");
+      impl_->reserve();
 
-    Index& index = impl_->index;
-    index.num_fragments = num_fragments;
-    index.num_buckets = uint32_t(num_buckets);
-    index.bucket_size = uint32_t(bucket_size);
-    index.num_tiles = uint32_t((num_peptides + TILE - 1) >> TILE_BITS);
-    impl_->upload(impl_->fragments.need(num_fragments), fragments, num_fragments * sizeof(Fragment));
-    impl_->upload(impl_->bucket_min_mz.need(num_buckets), bucket_min_mz, num_buckets * sizeof(float));
-    index.fragments = impl_->fragments.data;
-    index.bucket_min_mz = impl_->bucket_min_mz.data;
-    const size_t table = num_buckets * (size_t(index.num_tiles) + 1);
-    uint16_t* tile_start = impl_->tile_start.need(table);
-    index.tile_start = tile_start;
-    tileStartKernel<<<blocksFor(table, 256), 256>>>(index, tile_start);
-    waitFor(nullptr, "tile table");
+      Index& index = impl_->index;
+      index.num_fragments = num_fragments;
+      index.num_buckets = uint32_t(num_buckets);
+      index.bucket_size = uint32_t(bucket_size);
+      index.num_tiles = uint32_t((num_peptides + TILE - 1) >> TILE_BITS);
+      impl_->upload(impl_->fragments.need(num_fragments), fragments, num_fragments * sizeof(Fragment));
+      impl_->upload(impl_->bucket_min_mz.need(num_buckets), bucket_min_mz, num_buckets * sizeof(float));
+      index.fragments = impl_->fragments.data;
+      index.bucket_min_mz = impl_->bucket_min_mz.data;
+      const size_t table = num_buckets * (size_t(index.num_tiles) + 1);
+      uint16_t* tile_start = impl_->tile_start.need(table);
+      index.tile_start = tile_start;
+      tileStartKernel<<<blocksFor(table, 256), 256>>>(index, tile_start);
+      waitFor(nullptr, "tile table");
+    }
+    catch (...)
+    {
+      if (!waitForIdle()) (void)impl_.release();
+      throw;
+    }
   }
 
   FragmentCounter::~FragmentCounter()
   {
-    cudaSetDevice(impl_->device); // the buffers belong to it
+    if (!waitForIdle()) (void)impl_.release(); // an outstanding transfer may still access its buffers
+  }
+
+  bool FragmentCounter::waitForIdle() noexcept
+  {
+    return confirmCudaIdle(impl_->device, [&]()
+    {
+      waitFor(nullptr, "drain legacy CUDA search");
+      if (impl_->beside != nullptr) waitFor(impl_->beside, "drain legacy CUDA scoring uploads");
+    });
   }
 
   void FragmentCounter::count(const std::vector<Query>& queries, const std::vector<MzWindow>& windows, uint32_t top_n, uint32_t min_count,
-                              std::vector<Candidate>& candidates, size_t /*failing*/, Scoring* scoring)
+                              std::vector<Candidate>& candidates, size_t failing, Scoring* scoring)
+  try
   {
     if (scoring != nullptr) scoring->scored = false;
     candidates.clear();
@@ -2110,7 +2197,7 @@ namespace OpenMS::Internal::GPU
     const uint32_t num_queries = uint32_t(queries.size());
     const uint32_t num_windows = uint32_t(windows.size());
 
-    d.upload(d.jobs.need(num_jobs), d.host_jobs.data(), num_jobs * sizeof(Job));
+    d.upload(d.jobs.need(num_jobs), d.host_jobs.data(), num_jobs * sizeof(Job), nullptr, failing != 0);
     d.upload(d.queries.need(num_queries), queries.data(), num_queries * sizeof(Query));
     d.upload(d.windows.need(num_windows), windows.data(), num_windows * sizeof(MzWindow));
 
@@ -2148,11 +2235,18 @@ namespace OpenMS::Internal::GPU
     candidates.resize(size_t(num_queries) * top_n);
     check(cudaMemcpy(candidates.data(), d.out.data, candidates.size() * sizeof(Candidate), cudaMemcpyDeviceToHost), "download");
   }
+  catch (...)
+  {
+    // Drain on the submitting thread, including builds that use a per-thread default stream.
+    (void)waitForIdle();
+    throw;
+  }
 
   bool FragmentCounter::holdsPeptides() const { return impl_->data.peptides != nullptr; }
 
   bool FragmentCounter::holdPeptides(const Peptide* peptides, size_t num_peptides, const std::vector<char>& residues,
                                      const std::vector<uint32_t>& protein_start, const PeptideModel& model, const ResidueWeights& weights)
+  try
   {
     Impl& d = *impl_;
     d.select();
@@ -2167,6 +2261,7 @@ namespace OpenMS::Internal::GPU
     }
     catch (const OutOfMemory&) // (another process took it)
     {
+      if (!waitForIdle()) throw;
       d.residues.release();
       d.peptides.release();
       return false;
@@ -2183,6 +2278,11 @@ namespace OpenMS::Internal::GPU
     waitFor(nullptr, "modification decoding");
     d.data = data;
     return true;
+  }
+  catch (...)
+  {
+    (void)waitForIdle();
+    throw;
   }
 
   size_t FragmentCounter::requiredMemory(size_t num_fragments, size_t num_buckets, size_t num_peptides)
@@ -2285,6 +2385,7 @@ namespace OpenMS::Internal::GPU
     std::atomic<size_t> indexed {0};     ///< its fragments, for other threads: 0 before the index is freed
     std::string index_state;             ///< indexState()
     size_t keep_free = 0;                ///< IndexRequest::keep_free
+    size_t max_keys = UINT32_MAX;        ///< IndexRequest::max_keys
     enum IndexEnd { NO_INDEX, BUILT, DROPPED, GIVEN_UP };
     IndexEnd index_end = NO_INDEX;       ///< BUILT, then DROPPED or GIVEN_UP
     bool pairs_only = false;             ///< setTolerance(): the windows of this query can span 64 bins (resident records)
@@ -2316,18 +2417,19 @@ namespace OpenMS::Internal::GPU
       }
     }
 
-    /// The batches under way end, or the device is marked as stuck (an error of a batch: its finish() reports it)
-    void drain() const noexcept
+    /// Confirm completion on every stream before the counter or any of its buffers can be reused.
+    bool drain() const noexcept
     {
-      for (const Slot& s : slots)
+      return confirmCudaIdle(device, [&]()
       {
-        for (cudaStream_t stream : {s.stream, s.selection})
+        for (const Slot& s : slots)
         {
-          try { if (stream != nullptr) waitFor(stream, "drain"); }
-          catch (const std::exception&) {}
+          for (cudaStream_t stream : {s.stream, s.selection})
+          {
+            if (stream != nullptr) waitFor(stream, "drain");
+          }
         }
-      }
-      cudaGetLastError();
+      });
     }
 
     /// Room for @p n elements in @p buffer of a slot. To grow, it frees its old block, and cudaFree() can wait for the batches of
@@ -2337,7 +2439,7 @@ namespace OpenMS::Internal::GPU
     {
       if (buffer.data != nullptr && n > buffer.capacity)
       {
-        drain();
+        if (!drain()) throw std::runtime_error("CUDA: cannot confirm that the GPU has finished using its buffers");
         select();
       }
       return buffer.need(n);
@@ -2393,12 +2495,20 @@ namespace OpenMS::Internal::GPU
       records_uploaded = true;
       data.peptides = peptides.data;
       Buffer<unsigned long long> slot_path;
-      check(cudaMemset(slot_path.need(1), 0, sizeof(unsigned long long)), "memset");
-      decodeKernel<<<blocksFor(num_peptides, 256), 256>>>(data, peptides.data, num_peptides, slot_path.data);
-      check(cudaGetLastError(), "modification decoding");
       unsigned long long undecoded = 0;
-      waitFor(nullptr, "modification decoding");
-      check(cudaMemcpy(&undecoded, slot_path.data, sizeof(undecoded), cudaMemcpyDeviceToHost), "modification decoding");
+      try
+      {
+        check(cudaMemset(slot_path.need(1), 0, sizeof(unsigned long long)), "memset");
+        decodeKernel<<<blocksFor(num_peptides, 256), 256>>>(data, peptides.data, num_peptides, slot_path.data);
+        check(cudaGetLastError(), "modification decoding");
+        waitFor(nullptr, "modification decoding");
+        check(cudaMemcpy(&undecoded, slot_path.data, sizeof(undecoded), cudaMemcpyDeviceToHost), "modification decoding");
+      }
+      catch (...)
+      {
+        confirmCudaIdle(device, [&]() { waitFor(nullptr, "drain modification decoding"); });
+        throw;
+      }
       path = Plan::modPath(undecoded, num_peptides);
       num_undecoded = undecoded;
       decoded = true;
@@ -2454,18 +2564,26 @@ namespace OpenMS::Internal::GPU
       Buffer<float> window;
       Buffer<uint32_t> start, count, error;
       Buffer<uint64_t> keys;
-      check(cudaMemcpy(jobs.need(1), &job, sizeof(job), cudaMemcpyHostToDevice), "smoke test");
-      check(cudaMemcpy(queries.need(1), &query, sizeof(query), cudaMemcpyHostToDevice), "smoke test");
-      check(cudaMemcpy(window.need(1), &v.min_mz, sizeof(float), cudaMemcpyHostToDevice), "smoke test");
-      check(cudaMemcpy(start.need(2), key_start, sizeof(key_start), cudaMemcpyHostToDevice), "smoke test");
-      check(cudaMemset(count.need(1), 0, sizeof(uint32_t)), "smoke test");
-      check(cudaMemset(error.need(1), 0, sizeof(uint32_t)), "smoke test");
-      indexKernel<<<1, PEPTIDE_BLOCK>>>(v, jobs.data, queries.data, window.data, WindowTolerance{}, 1, 1,
-                                        KeyPlaces{start.data, count.data, keys.need(SLICE), error.data});
-      check(cudaGetLastError(), "index kernel launch");
-      waitFor(nullptr, "index kernel");
       uint32_t errors = 0;
-      check(cudaMemcpy(&errors, error.data, sizeof(errors), cudaMemcpyDeviceToHost), "smoke test");
+      try
+      {
+        check(cudaMemcpy(jobs.need(1), &job, sizeof(job), cudaMemcpyHostToDevice), "smoke test");
+        check(cudaMemcpy(queries.need(1), &query, sizeof(query), cudaMemcpyHostToDevice), "smoke test");
+        check(cudaMemcpy(window.need(1), &v.min_mz, sizeof(float), cudaMemcpyHostToDevice), "smoke test");
+        check(cudaMemcpy(start.need(2), key_start, sizeof(key_start), cudaMemcpyHostToDevice), "smoke test");
+        check(cudaMemset(count.need(1), 0, sizeof(uint32_t)), "smoke test");
+        check(cudaMemset(error.need(1), 0, sizeof(uint32_t)), "smoke test");
+        indexKernel<<<1, PEPTIDE_BLOCK>>>(v, jobs.data, queries.data, window.data, WindowTolerance{}, 1, 1,
+                                          KeyPlaces{start.data, count.data, keys.need(SLICE), error.data});
+        check(cudaGetLastError(), "index kernel launch");
+        waitFor(nullptr, "index kernel");
+        check(cudaMemcpy(&errors, error.data, sizeof(errors), cudaMemcpyDeviceToHost), "smoke test");
+      }
+      catch (...)
+      {
+        confirmCudaIdle(device, [&]() { waitFor(nullptr, "drain index smoke test"); });
+        throw;
+      }
       if (errors != 0) throw std::runtime_error(format("error bits %u", errors));
     }
 
@@ -2548,12 +2666,14 @@ namespace OpenMS::Internal::GPU
         try { buildSlices(v, range_groups, fragments); }
         catch (const IndexAbort& abort)
         {
-          if (abort.kind != "memory" || peptides.data == nullptr) throw;
+          // Stream cleanup can quarantine the device during the memory abort.
+          if (stuck(device) || abort.kind != "memory" || peptides.data == nullptr) throw;
           index.reset();
           peptides.release();
           again += " Built a second time, with the records through buffers: " + abort.detail + ".";
           buildSlices(v, range_groups, SIZE_MAX);
         }
+        if (stuck(device)) throw std::runtime_error("CUDA: cannot confirm completion of the index build");
       }
       catch (const IndexAbort& abort)
       {
@@ -2665,12 +2785,15 @@ namespace OpenMS::Internal::GPU
 
       struct Streams
       {
+        int device;
         cudaStream_t copy = nullptr, build = nullptr;
         std::vector<cudaEvent_t> events;
         ~Streams() // (before the buffers of their copies and kernels are freed, also after an abort)
         {
-          for (cudaStream_t s : {copy, build}) if (s != nullptr) { try { waitFor(s, "index build"); } catch (const std::exception&) {} }
-          if (stuck()) return;
+          if (!confirmCudaIdle(device, [&]()
+          {
+            for (cudaStream_t s : {copy, build}) if (s != nullptr) waitFor(s, "drain index build");
+          })) return;
           for (cudaEvent_t e : events) if (e != nullptr) cudaEventDestroy(e);
           for (cudaStream_t s : {copy, build}) if (s != nullptr) cudaStreamDestroy(s);
         }
@@ -2681,7 +2804,7 @@ namespace OpenMS::Internal::GPU
           events.push_back(e);
           return e;
         }
-      } streams;
+      } streams {device};
       check(cudaStreamCreateWithFlags(&streams.copy, cudaStreamNonBlocking), "stream");
       check(cudaStreamCreateWithFlags(&streams.build, cudaStreamNonBlocking), "stream");
       const cudaStream_t copy = streams.copy, build = streams.build;
@@ -2874,8 +2997,10 @@ namespace OpenMS::Internal::GPU
       size_t num_keys = 0;
       const auto place = [&](size_t peptides) // of the keys of the next job
       {
+        const size_t added = all_keys ? peptides : std::min<size_t>(2 * size_t(top_n), peptides);
+        if (added > max_keys - num_keys) throw std::runtime_error("The GPU batch is too large.");
         s.key_start.push_back(uint32_t(num_keys));
-        num_keys += all_keys ? peptides : std::min<size_t>(2 * size_t(top_n), peptides);
+        num_keys += added;
         return uint32_t(s.key_start.size() - 1);
       };
       const auto pairs = [&place](std::vector<PeptideJob>& jobs, uint32_t q, size_t first, size_t last)
@@ -2926,7 +3051,6 @@ namespace OpenMS::Internal::GPU
       if (s.num_jobs == 0 && s.num_index_jobs == 0) return;
       if (s.max_windows > 65535) throw std::runtime_error("A spectrum has too many peaks for the GPU search.");
       if (s.num_jobs > 0 && data.peptides == nullptr) throw std::runtime_error("GPU fragment index: jobs for the counting kernel without the peptide records");
-      if (num_keys > UINT32_MAX) throw std::runtime_error("The GPU batch is too large.");
       s.capacity = num_keys;
       splitJobs(s);
       if (s.num_index_jobs > 1) // stable, by slice: a counting sort over the slices the batch reaches
@@ -3008,6 +3132,7 @@ namespace OpenMS::Internal::GPU
     if (num_peptides == 0 || num_peptides >= UINT32_MAX) throw std::runtime_error("The peptides do not fit the GPU search.");
     Impl& d = *impl_;
     d.device = device;
+    d.max_keys = std::min<size_t>(UINT32_MAX, index.max_keys);
     d.select();
     // selectKernel holds twice the candidates of a query, and a warp's, in the shared memory of a block: a search that asks for
     // more is refused here, before anything is built
@@ -3096,13 +3221,17 @@ namespace OpenMS::Internal::GPU
 
   PeptideCounter::~PeptideCounter()
   {
-    wait(); // a batch may still be counted or uploaded after a failure: its buffers are freed below (and on its device)
+    if (!waitForIdle()) (void)impl_.release(); // an outstanding transfer may still access its buffers
   }
 
   void PeptideCounter::wait() noexcept
   {
-    cudaSetDevice(impl_->device);
-    impl_->drain();
+    (void)waitForIdle();
+  }
+
+  bool PeptideCounter::waitForIdle() noexcept
+  {
+    return impl_->drain();
   }
 
   PeptideCounter::Staged PeptideCounter::stage(uint32_t slot, size_t num_queries, size_t num_masses, float tolerance, bool ppm)
@@ -3357,7 +3486,7 @@ namespace OpenMS::Internal::GPU
       if ((errors & KEY_OVERFLOW) != 0)
       {
         s.failure = Impl::Failure::KEYS;
-        throw std::runtime_error("GPU candidate buffer overflow.");
+        throw KeyOverflow("GPU candidate buffer overflow.");
       }
       if (s.num_index_jobs > 0) d.index_failures = 0;
       return s.scored ? nullptr : s.candidates.data;

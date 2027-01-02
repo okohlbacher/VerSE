@@ -159,19 +159,30 @@ namespace OpenMS::Internal
     }
   }
 
-  bool preparePeaks(const Peak1D* const peaks, const Size n, const PeakPreparationRules& rules, PreparedPeaks& result)
+  bool preparePeaks(const Peak1D* const peaks, const Size n, const PeakPreparationRules& rules, PreparedPeaks& result, PeakKernel kernel)
   {
     if (n == 0 || n > MAX_PEAKS || !(rules.tolerance >= 0.0) || rules.max_charge < 1 || rules.max_charge > 3 || rules.min_peaks < 2
         || rules.min_peaks > 10 || rules.window_top > 64)
     {
       return false;
     }
-    static const auto prepare = kernelOfProcessor();
+    static const auto native = kernelOfProcessor();
+    auto prepare = native;
+    if (kernel == PeakKernel::BASELINE) prepare = &Plain::prepare;
+    if (kernel == PeakKernel::AVX2)
+    {
+#ifdef VERSE_PREPARATION_X86
+      if (!__builtin_cpu_supports("avx2")) return false;
+      prepare = &Avx2::prepare;
+#else
+      return false;
+#endif
+    }
     static thread_local Buffers buffers;
     buffers.reserve(n);
     return prepare(peaks, static_cast<UInt32>(n), rules, buffers, result);
   }
 #else
-  bool preparePeaks(const Peak1D*, Size, const PeakPreparationRules&, PreparedPeaks&) { return false; }
+  bool preparePeaks(const Peak1D*, Size, const PeakPreparationRules&, PreparedPeaks&, PeakKernel) { return false; }
 #endif
 }

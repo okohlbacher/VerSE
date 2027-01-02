@@ -44,22 +44,57 @@ def plain(name):
     return name + (" [OpenMP region]" if openmp else "")
 
 
+def object_maps(reports):
+    """Order by mapped source size, independent of execution counts and filesystem order.
+
+    LLVM can discard matching inline definitions from later objects. Keep all
+    per-object function records for the ledger, including uncalled functions.
+    """
+    paths = {ROOT + path for path in CORE}
+    directories = tuple(path + "/" for path in paths if pathlib.Path(path).is_dir())
+    sizes, functions = {}, {}
+    for program, report in reports:
+        sizes[program] = 0
+        include = False
+        for line in report.splitlines():
+            kind, _, value = line.partition(":")
+            if kind == "SF":
+                file = value
+                include = file in paths or file.startswith(directories)
+            elif include and kind == "LF":
+                sizes[program] += int(value)
+            elif include and kind == "FN":
+                start, name = value.split(",", 1)
+                functions.setdefault((file, name), [int(start), 0])
+            elif include and kind == "FNDA":
+                count, name = value.split(",", 1)
+                entry = functions[file, name]
+                entry[1] = max(entry[1], int(count))  # copies share a profile
+    return sorted(sizes, key=lambda program: (-sizes[program], str(program))), functions
+
+
 def export(build, profiles):
-    """The coverage of the core as lcov text"""
+    """Use LLVM's source summaries. Counting DA/BRDA records directly gives
+    different denominators, notably for template instantiations and macros.
+    """
     profile, lcov = profiles / "verse.profdata", profiles / "coverage.lcov"
     subprocess.run(["llvm-profdata", "merge", "-sparse", "-o", profile, *sorted(profiles.glob("*.profraw"))], check=True)
-    programs = [build / "bin/VerSE", *sorted((build / "src/tests/class_tests/bin").glob("*_test"))]
+    programs = [build / "lib/libOpenMS.so", build / "bin/VerSE", *(build / "src/tests/class_tests/bin").glob("*_test")]
+    command = ["llvm-cov", "export", "-format=lcov", "-num-threads=1", f"-instr-profile={profile}"]
+    sources = ["-sources", *(ROOT + path for path in CORE)]
+    reports = ((p, subprocess.run([*command, p, *sources], stdout=subprocess.PIPE, text=True, check=True).stdout)
+               for p in programs)
+    ordered, functions = object_maps(reports)
     with open(lcov, "w", encoding="utf-8") as out:
-        subprocess.run(["llvm-cov", "export", "-format=lcov", f"-instr-profile={profile}", build / "lib/libOpenMS.so",
-                        *(f"-object={program}" for program in programs), "-sources", *(ROOT + path for path in CORE)], stdout=out, check=True)
-    return lcov
+        subprocess.run([*command, ordered[0], *(f"-object={p}" for p in ordered[1:]), *sources], stdout=out, check=True)
+    return lcov, functions
 
 
-def read(lcov):
+def read(lcov, object_functions=None):
     """file -> (percent of lines, percent of branches), and the functions (file, name) that no test executes"""
     percent, functions = {}, {}
     file, values = "", {}
-    for line in open(lcov, encoding="utf-8"):
+    for line in pathlib.Path(lcov).read_text(encoding="utf-8").splitlines():
         key, _, value = line.rstrip("\n").partition(":")
         if key == "SF":
             file, values = value.removeprefix(ROOT), {}
@@ -74,6 +109,9 @@ def read(lcov):
         elif key == "end_of_record" and values.get("LF"):
             percent[file] = tuple(100.0 * values.get(hit, 0) / values[found] if values.get(found) else 100.0
                                   for found, hit in (("LF", "LH"), ("BRF", "BRH")))
+    for (path, name), (start, count) in (object_functions or {}).items():
+        entry = functions.setdefault((path.removeprefix(ROOT), name), [start, 0])
+        entry[1] = max(entry[1], count)
     # a function is one place in a file: its instances (templates, several programs) count together
     mangled = sorted({name for _, name in functions})
     symbols = [re.sub(r"^.*[:;](?=_Z)", "", name) for name in mangled]  # (the file in front of a local function)
@@ -91,7 +129,7 @@ def table(path):
 
 
 def main(build, profiles, lift):
-    percent, unexecuted = read(export(pathlib.Path(build), pathlib.Path(profiles)))
+    percent, unexecuted = read(*export(pathlib.Path(build), pathlib.Path(profiles)))
     floors = {file: (float(lines), float(branches)) for file, lines, branches in table(FLOORS)} if FLOORS.exists() else {}
     if lift:
         floors = {file: tuple(max(old, round(new - SLACK, 1)) for old, new in zip(floors.get(file, (0.0, 0.0)), values))

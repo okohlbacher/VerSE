@@ -1646,7 +1646,7 @@ namespace OpenMS
       const std::string& progress_label,
       const PeakMap* query_spectra,
       const std::vector<FASTAFile::FASTAEntry>* full_db,
-      Size offset, const ScanRoute_* route, const FragmentIndex::Tolerances* tolerances) const
+      Size offset, const ScanRoute_* route, const FragmentIndex::Tolerances* tolerances, std::optional<bool> last_visit) const
   {
     if (route && (!full_db || db.data() != full_db->data() || db.size() != full_db->size() || offset != 0 || route->order.size() != route->final_visit.size()))
     {
@@ -1660,7 +1660,7 @@ namespace OpenMS
       {
         throw Exception::IllegalArgument(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, "Protein partition does not match the full database");
       }
-      if (offset == 0 && std::any_of(pool_stats.begin(), pool_stats.end(), [](const auto& stats) { return !stats.shortlist.empty(); }))
+      if (offset == 0 && !last_visit && std::any_of(pool_stats.begin(), pool_stats.end(), [](const auto& stats) { return !stats.shortlist.empty(); }))
       {
         throw Exception::IllegalArgument(__FILE__, __LINE__, OPENMS_PRETTY_FUNCTION, "First protein partition requires empty candidate shortlists");
       }
@@ -1684,7 +1684,8 @@ namespace OpenMS
     const Size keep = std::max(searchTopHits_(), Size(2)); // keep ≥2 for delta score
     std::optional<FragmentIndex::ChunkMerger> merger;
     if (full_db && !fi.isPeptideMassMode()) merger.emplace(fi, *full_db, offset);
-    const bool last_chunk = full_db && offset + db.size() == full_db->size();
+    // (the last of the parts in the order in which the spectra are searched against them: by default that at the end of the database)
+    const bool last_chunk = last_visit.value_or(full_db && offset + db.size() == full_db->size());
     const bool deduplicate_chunks = full_db && !merger && param_.getValue("peptide:deduplicate").toBool();
     // The candidates (not in peptide-mass mode, which needs the sequence) are scored from their residues (FragmentIndex::reconstructModifiedResidues()) with the peaks of
     // getIonSeriesSpectrum() computed by leanIonSeriesSpectrum(); the AASequence of a candidate is built only for a hit
@@ -2143,11 +2144,11 @@ namespace OpenMS
           if (error) std::rethrow_exception(error);
         });
       }
-      Size n_gpu = 0;
+      Size n_gpu = 0, empty_on_host = 0;
       const auto query = [&]()
       {
         n_gpu = fi.querySpectraOnGPU(query_spectra != nullptr ? *query_spectra : spectra, db, electron_ions, gpu_candidates, on_gpu, score_batch,
-                                     device_scoring.model ? &device_scoring : nullptr, tolerances, shared ? &*shared : nullptr);
+                                     device_scoring.model ? &device_scoring : nullptr, tolerances, shared ? &*shared : nullptr, &empty_on_host);
       };
       if (shared || !fi.isWithoutFragments()) { query(); } // (an open search on the GPU gives its spectra in one piece)
       else
@@ -2188,11 +2189,13 @@ namespace OpenMS
         if (query_error) { std::rethrow_exception(query_error); }
       }
       sw.stop();
+      const Size submitted = n_gpu - empty_on_host;
       if (n_gpu > 0)
       {
-        OPENMS_LOG_INFO << "[VerSE] Candidates of " << n_gpu << " of " << spectra.size() << " spectra searched on the GPU in "
+        const std::string empty = empty_on_host == 0 ? "" : ", empty precursor ranges on host: " + std::to_string(empty_on_host);
+        OPENMS_LOG_INFO << "[VerSE] Candidates of " << submitted << " of " << spectra.size() << " spectra searched on the GPU in "
                         << sw.getClockTime() << " s, those of "
-                        << std::count(on_gpu.begin(), on_gpu.end(), FragmentIndex::CandidateScoring::SCORED) << " scored there" << std::endl;
+                        << std::count(on_gpu.begin(), on_gpu.end(), FragmentIndex::CandidateScoring::SCORED) << " scored there" << empty << std::endl;
       }
       if (shared)
       {

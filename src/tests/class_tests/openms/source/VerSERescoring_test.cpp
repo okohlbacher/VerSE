@@ -21,6 +21,7 @@
 #include <OpenMS/DATASTRUCTURES/ListUtils.h>
 #include <OpenMS/METADATA/MetaInfoInterface.h>
 #include <OpenMS/METADATA/MetaInfoRegistry.h>
+#include <OpenMS/SYSTEM/TempFiles.h>
 #ifdef WITH_ONNX
   #include <OpenMS/ANALYSIS/ID/PeptDeepRescoring.h>
   #include <OpenMS/openms_data_path.h>
@@ -268,10 +269,12 @@ END_SECTION
 
 START_SECTION(([EXTRA] rescore_method reset: the scores and the stem table are those of Percolator with the same options))
 {
-  std::string by_search, by_percolator;
-  NEW_TMP_FILE_EXT(by_search, "_search.tsv")
+  const TempDir stem_directory;
+  const std::string by_search = stem_directory.getPath() + "/run.reset_stems.tsv";
+  std::string by_percolator;
   NEW_TMP_FILE_EXT(by_percolator, "_percolator.tsv")
-  const Run rescored = search(spectra, db, with({{"rescore", "true"}, {"rescore_method", "reset"}, {"reset:salt", "12345"}, {"reset:stem_table", by_search}}));
+  const Run rescored = search(spectra, db, with({{"rescore", "true"}, {"rescore_method", "reset"}, {"reset:salt", "12345"},
+                                               {"reset:stem_table", stem_directory.getPath()}}));
   Run direct = search(spectra, db, with({{"report:top_hits", 2}})); // (what the rescoring gets: rescoring:top_hits)
   Algorithm::dropDecoyTwins_(direct.psms);
   Percolator percolator;
@@ -338,6 +341,41 @@ NEW_TMP_FILE_EXT(files[4], "_4.mzML")
   FileHandler().storeExperiment(files[4], empty, {FileTypes::MZML});
 }
 const Size SMALL = 0, LARGE = 1, SMALL_2 = 2, LARGE_2 = 3, EMPTY = 4; // places in files
+
+START_SECTION(([EXTRA] merged RESET results retain peptide q-values calculated per file))
+{
+  const Files inputs{files[LARGE], files[LARGE_2]};
+  VerSEAlgorithm algo;
+  configure(algo, with({{"rescore", "true"}, {"rescore_method", "reset"}, {"reset:salt", "12345"}, {"FDR:PSM", 0.0}}));
+  auto result = algo.searchWithModificationAnalysis(inputs, db, {}, "", false);
+  ABORT_IF(result.per_file.size() != inputs.size())
+  const std::string reset_q = "RESET:peptide_q_value";
+  const auto q_values = [&reset_q](const PeptideIdentificationList& ids)
+  {
+    std::multiset<std::tuple<std::string, std::string, double>> values;
+    for (const auto& id : ids)
+    {
+      for (const auto& hit : id.getHits())
+      {
+        if (hit.metaValueExists(reset_q))
+        {
+          values.emplace(id.getSpectrumReference(), hit.getSequence().toString(), static_cast<double>(hit.getMetaValue(reset_q)));
+        }
+      }
+    }
+    return values;
+  };
+  auto expected = q_values(result.per_file[0].peptide_ids);
+  const auto second = q_values(result.per_file[1].peptide_ids);
+  ABORT_IF(expected.empty() || second.empty())
+  expected.insert(second.begin(), second.end());
+
+  const LogText log({&getGlobalLogWarn()});
+  const auto merged = algo.mergeFileResults(result, inputs);
+  TEST_TRUE(q_values(merged.peptide_ids) == expected)
+  TEST_TRUE(log.str().find("rescore_method 'reset'") != std::string::npos)
+}
+END_SECTION
 
 START_SECTION(([EXTRA] how several files are rescored depends on their sizes and the mode, each has its own outcome, and the log says what was not as asked))
 {

@@ -12,6 +12,8 @@
 
 ///////////////////////////////
 #include <OpenMS/ANALYSIS/ID/VERSE/VerSEAlgorithm.h>
+#include <OpenMS/ANALYSIS/ID/VERSE/VerSEResources.h>
+#include "../../../../openms/source/ANALYSIS/ID/VERSE/VerSEParts.h"
 ///////////////////////////////
 
 #include <OpenMS/FORMAT/FileHandler.h>
@@ -284,7 +286,209 @@ START_SECTION(([EXTRA] mass partitions are refused where they would change the r
 }
 END_SECTION
 
+START_SECTION(([EXTRA] mass ranges reserve every part and decline when a skewed range exceeds its budget))
+{
+  using Internal::VerSEAlgorithmHelpers::peptideMassRangeEnds;
+  std::vector<FragmentIndex::Peptide> peptides;
+  for (Size i = 0; i < 6; ++i) { peptides.emplace_back(0, 0, std::pair<uint16_t, uint16_t>{0, 1}, 100.0f); }
+  TEST_TRUE(peptideMassRangeEnds(peptides, 3, 2) == std::vector<Size>({2, 4, 6}))
+  TEST_TRUE(peptideMassRangeEnds(peptides, 3, 1).empty())
+  TEST_TRUE(peptideMassRangeEnds(peptides, 7, 6).empty())
+  TEST_TRUE(peptideMassRangeEnds({}, 3, 6).empty())
+
+  peptides.back().precursor_mz_ = 10000.0f;
+  TEST_TRUE(peptideMassRangeEnds(peptides, 3, 4) == std::vector<Size>({4, 5, 6}))
+  TEST_TRUE(peptideMassRangeEnds(peptides, 3, 3).empty())
+  TEST_TRUE(peptideMassRangeEnds(peptides, 6, 1) == std::vector<Size>({1, 2, 3, 4, 5, 6}))
+}
+END_SECTION
+
+#ifndef _WIN32 // DatabaseParts_ is private implementation code, not an exported Windows DLL class.
+START_SECTION(([EXTRA] CPU searches reuse mass ranges across file groups and fall back when a range is too large))
+{
+  const auto db = database(9);
+  vector<std::string> files(2);
+  NEW_TMP_FILE_EXT(files[0], "_0.mzML")
+  NEW_TMP_FILE_EXT(files[1], "_1.mzML")
+  spectraFiles(db, files, 3);
+
+  struct GroupedSearch : VerSEAlgorithm
+  {
+    struct Result
+    {
+      std::vector<PeptideIdentificationList> psms;
+      std::vector<Size> last_part_proteins;
+      std::vector<ExitCodes> exit_codes;
+    };
+
+    Result run(const std::vector<FASTAFile::FASTAEntry>& db, const vector<std::string>& files, std::optional<Size> mass_limit)
+    {
+      SearchContext ctx;
+      ctx.db = db;
+      SharedSearchStats stats;
+      DatabaseParts_ parts(*this, ctx, stats, files, 1);
+      // Make the protein path release its cached peptides at the end of each pass.
+      parts.keepPeptides(std::numeric_limits<size_t>::max() / 2, 0);
+      if (mass_limit) { parts.divideByMass(1000000, *mass_limit); }
+      Result result;
+      for (Size i = 0; i < files.size(); ++i)
+      {
+        const Size end = parts.search(i, [&](Size file)
+        {
+          PeakMap spectra;
+          FileHandler().loadExperiment(files[file], spectra, {FileTypes::MZML});
+          return spectra;
+        }, [](Size) { return false; }, 1);
+        if (end != i + 1) throw std::logic_error("Expected one input per group");
+        in_parts_ = parts.take(i);
+        result.last_part_proteins.push_back(in_parts_->last_part.size());
+        PeakMap spectra = std::move(in_parts_->spectra);
+        std::vector<ProteinIdentification> proteins;
+        auto& psms = result.psms.emplace_back();
+        result.exit_codes.push_back(search(spectra, ctx, proteins, psms));
+        for (auto& psm : psms) { psm.setIdentifier(""); }
+      }
+      return result;
+    }
+  };
+
+  const bool memory_known = VerSEResources::availableMemory() > (size_t(1) << 20);
+  for (const std::string mode : {"off", "none", "curve"})
+  {
+    GroupedSearch engine;
+    configure(engine, {{"database:chunk_size", 8}, {"calibration:enabled", mode == "off" ? "false" : "true"},
+                       {"calibration:recalibrate", mode == "off" ? "none" : mode}});
+    const auto protein = engine.run(db, files, std::nullopt);
+    const auto fallback = engine.run(db, files, 1);
+    TEST_TRUE(protein.exit_codes == std::vector<VerSEAlgorithm::ExitCodes>(2, VerSEAlgorithm::ExitCodes::EXECUTION_OK))
+    ABORT_IF(protein.psms.size() != 2 || protein.psms[0].empty())
+    TEST_TRUE(fallback.exit_codes == protein.exit_codes)
+    TEST_TRUE(fallback.last_part_proteins == protein.last_part_proteins)
+    TEST_TRUE(fallback.psms == protein.psms)
+    if (memory_known)
+    {
+      const auto ranges = engine.run(db, files, 1000000);
+      TEST_TRUE(ranges.exit_codes == protein.exit_codes)
+      TEST_TRUE(ranges.last_part_proteins == std::vector<Size>(2, db.size()))
+      TEST_TRUE(ranges.psms == protein.psms)
+    }
+  }
+}
+END_SECTION
+#endif
+
+START_SECTION(([EXTRA] independent part builders preserve coordinates and propagate a failed part))
+{
+  struct IndependentParts : VerSEAlgorithm
+  {
+    using VerSEAlgorithm::gpusOfParts_;
+    using VerSEAlgorithm::indexPartsBeside_;
+    Param fragmentParameters() const { return fragmentIndexParameters_(false); }
+  } engine;
+
+  configure(engine, {{"database:chunk_size", 8}, {"calibration:enabled", "true"}, {"calibration:min_psms", 3}});
+  VerSEAlgorithm::SearchContext ctx;
+  ctx.db = database(9);
+  const Size parts = 3;
+  const std::vector<std::vector<int>> no_devices(parts);
+  const Param parameters = engine.fragmentParameters();
+  engine.indexPartsBeside_(ctx, parameters, no_devices, 0, 2, "independent CPU part builders");
+  for (Size i = 0; i < parts; ++i)
+  {
+    FragmentIndex& built = ctx.indexOfPart(i);
+    const auto proteins = ctx.proteinsOfPart(i);
+    TEST_TRUE(built.isBuiltFrom(proteins))
+    TEST_TRUE(!built.getPeptides().empty())
+    for (const auto& peptide : built.getPeptides()) { TEST_TRUE(peptide.protein_idx < proteins.size()) }
+  }
+
+  const size_t available = VerSEResources::availableMemory();
+  if (available > 0)
+  {
+    const auto devices = engine.gpusOfParts_(ctx.fragment_index, {}, 2, std::numeric_limits<size_t>::max() / 4, {});
+    TEST_TRUE(devices.empty())
+  }
+
+  // The same CPU-built indexes can be searched side by side, including the calibration pass.
+  std::string file;
+  NEW_TMP_FILE_EXT(file, ".mzML")
+  spectraFiles(ctx.db, {file}, 3);
+  PeakMap spectra;
+  FileHandler().loadExperiment(file, spectra, {FileTypes::MZML});
+  PeakMap reference_spectra = spectra;
+  VerSEAlgorithm reference;
+  configure(reference, {{"calibration:enabled", "true"}, {"calibration:min_psms", 3}});
+  std::vector<ProteinIdentification> expected_proteins, observed_proteins;
+  PeptideIdentificationList expected, observed;
+  TEST_TRUE(reference.search(reference_spectra, ctx.db, expected_proteins, expected) == VerSEAlgorithm::ExitCodes::EXECUTION_OK)
+  ctx.release_fragment_index_after_scoring = true;
+  TEST_TRUE(engine.search(spectra, ctx, observed_proteins, observed) == VerSEAlgorithm::ExitCodes::EXECUTION_OK)
+  ABORT_IF(expected.empty() || observed.size() != expected.size())
+  for (auto& id : expected) { id.setIdentifier(""); }
+  for (auto& id : observed) { id.setIdentifier(""); }
+  TEST_TRUE(observed == expected)
+  for (Size i = 0; i < parts; ++i) { TEST_FALSE(ctx.indexOfPart(i).isBuild()) }
+
+  ctx.db[8].sequence = std::string(65536, 'A'); // too long for the peptide coordinates of part 2
+  TEST_EXCEPTION(Exception::InvalidParameter, engine.indexPartsBeside_(ctx, parameters, no_devices, 0, 2, "invalid second part"))
+}
+END_SECTION
+
+START_SECTION(([EXTRA] bounded peptide lists decline before building a whole index))
+{
+  const auto db = database(4);
+  struct BoundedIndex : FragmentIndex
+  {
+    using FragmentIndex::partPeptides;
+  } index;
+  Param p = index.getParameters();
+  p.setValue("gpu", "off");
+  index.setParameters(p);
+  const auto all = index.partPeptides(db);
+  ABORT_IF(all.peptides.size() < 2)
+  const auto declined = index.partPeptides(db, all.peptides.size() - 1);
+  TEST_TRUE(declined.peptides.empty())
+  TEST_FALSE(index.isBuild())
+  const auto within_limit = index.partPeptides(db, all.peptides.size());
+  TEST_EQUAL(within_limit.peptides.size(), all.peptides.size())
+}
+END_SECTION
+
 #ifdef VERSE_GPU_TESTS
+START_SECTION(([EXTRA] a GPU setup failure keeps the peptide mass range on the CPU))
+{
+  struct RangeIndex : FragmentIndex
+  {
+    using FragmentIndex::partPeptides;
+    using FragmentIndex::buildAgain;
+    static void enableFault()
+    {
+      gpuTestHooks_().small_auto = true;
+      gpuTestHooks_().setup_fault = true;
+    }
+    ~RangeIndex() { gpuTestHooks_() = {}; }
+  } index;
+  const auto db = database(4);
+  Param p = index.getParameters();
+  p.setValue("gpu", "auto");
+  index.setParameters(p);
+  auto range = index.partPeptides(db);
+  ABORT_IF(range.peptides.size() < 2)
+  const auto retained = range.peptides.back();
+  range.peptides.assign(1, retained);
+  range.fragment_bound = 0; // the fragment bound is computed from the kept range
+  RangeIndex::enableFault();
+  index.buildAgain(db, std::move(range));
+  TEST_TRUE(index.plan().find("the GPU failed") != std::string::npos)
+  TEST_FALSE(index.isWithoutFragments())
+  TEST_TRUE(index.getNumFragments() > 0)
+  TEST_EQUAL(index.getPeptides().size(), 1)
+  ABORT_IF(index.getPeptides().empty())
+  TEST_EQUAL(index.getPeptides().front().precursor_mz_, retained.precursor_mz_)
+  TEST_EQUAL(index.getPeptides().front().protein_idx, retained.protein_idx)
+}
+END_SECTION
+
 START_SECTION(([EXTRA] parts planned for the memory of a device give the results of the same parts set by hand))
 {
   // A device of 12 or 24 GiB is told to the plan. A quarter of it holds this small database: but as the free memory holds a share of
