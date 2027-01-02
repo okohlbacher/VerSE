@@ -12,7 +12,7 @@ How much faster than ProSE a search is depends on its size: many runs in one cal
 
 Without a GPU, an unspecific search of a few files can take longer than with ProSE and `-Search:low_memory` if the free memory does not hold the whole index. With `-Search:low_memory true`, VerSE is as fast (see *Memory* below).
 
-[`benchmarks/verse`](benchmarks/verse/README.md) will contain the raw records, parameters, and scripts of the measurements with VerSE 1.0.4.
+See [benchmarks/verse](benchmarks/verse/README.md) for the status of the VerSE 1.0.5 benchmarks.
 
 ## Install
 
